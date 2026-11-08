@@ -1,6 +1,6 @@
 # 0047: Randomness on the Pi 5
 
-Track: Pi 5 · Status: active · Needs: probes/driver/REQUEST-pi5-rng.md (met) · Spec: devices.md, pi5.md
+Track: Pi 5 · Status: done · Needs: probes/driver/REQUEST-pi5-rng.md (met) · Spec: devices.md, pi5.md
 
 ## Why
 
@@ -35,7 +35,7 @@ the same random protocol.
 - [x] **The region asked of L0**:
   [probes/driver/REQUEST-pi5-rng.md](../probes/driver/REQUEST-pi5-rng.md),
   0x107D208000, 0x28 bytes.
-- [ ] **On a Pi 5**, now that L0 gives the region: the log's `rng200: an
+- [x] **On a Pi 5**, now that L0 gives the region: the log's `rng200: an
   RNG200 at 0x107d208000, serving random`, `run random 32` different
   every run and every boot, and `run http https://example.com/` over
   TLS (0048's last step).
@@ -59,3 +59,12 @@ the same random protocol.
   on a Pi 5: `make pi5-netboot` (or a card), then in the log
   `rng200: an RNG200 at 0x107d208000, serving random`, `run random 32`
   twice and after a reboot, and `run http https://example.com/`.
+- 2026-11-08: on a Pi 5: a boot's log said `rng200: an RNG200 at
+  0x107d208000, serving random`; `run random 32` twice gave different
+  bytes (2dd84d14… then 73549a18…); `run http https://example.com/`
+  answered 200 OK over TLS, as did two more sites (0048's log). Left:
+  `run random 32` after a reboot, compared with these.
+- 2026-11-08: rebooted (`tools/pi5-boot --reboot`, netbooted): the log
+  again said `rng200: an RNG200 at 0x107d208000, serving random`, at
+  1.8 s; `run random 32` twice gave 1a2e164d… and decfef86…, unlike
+  each other and the last boot's; https://example.com/ 200 OK. Done.

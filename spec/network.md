@@ -933,8 +933,8 @@ address and the PHY's ID (0x600d84a2 for this PHY's revision 2):
   critical is refused). The roots are those staged at build time, and
   the date is the board's clock's: one that says before 2024 refuses
   every certificate, and one set wrongly (ntp is not authenticated)
-  could pass an expired one. On a Pi 5 `random` is `rng200`'s, which
-  has not yet run on a board (roadmap 0047); without it `https://`
+  could pass an expired one. On a Pi 5 `random` is `rng200`'s;
+  without it `https://`
   fails, saying so.
 - **SSH is a client of a shell, a command or a file, in lines.** One
   key exchange, curve25519-sha256 alone: a server's second, which

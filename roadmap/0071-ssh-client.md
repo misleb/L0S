@@ -1,6 +1,6 @@
 # 0071: An SSH client: a shell, a command and a file on another machine
 
-Track: Network · Status: active · Needs: 0048 (its cryptography, met), 0047 (for the Pi 5) · Spec: network.md, programs.md, testing.md
+Track: Network · Status: active · Needs: 0048 (its cryptography, met), 0047 (met) · Spec: network.md, programs.md, testing.md
 
 ## Why
 

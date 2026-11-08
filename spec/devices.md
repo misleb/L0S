@@ -34,7 +34,8 @@ bit) restarts it once, as Linux's restart does; a second, or a FIFO
 empty for a second, refuses the request. L0 gives the generator as a
 region on the Pi 5 (its roadmap 0151, from
 `probes/driver/REQUEST-pi5-rng.md`); on QEMU's board there is none, and
-`rng200` says so and exits 0.
+`rng200` says so and exits 0. On a Pi 5 it has run, serving `inet` and
+`https://`.
 
 ## USB
 

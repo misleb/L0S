@@ -34,8 +34,7 @@ move independently, so several can be active at once.
 | [0037](0037-fs-serves-during-disk.md) `fs` serves other requests while a disk request is out | Storage | idea | – | – | storage.md |
 | [0040](0040-paint-at-scale-2.md) Painting at scale 2 as fast as at scale 1 | Toolkit | active | 3/5 | – | toolkit.md |
 | [0046](0046-agent-self-knowledge.md) The agent learns how it and L0S work | Agent | idea | – | 0045 (met) | agent.md |
-| [0047](0047-pi5-random.md) Randomness on the Pi 5 | Pi 5 | active | 3/4 | probes/driver/REQUEST-pi5-rng.md (met) | devices.md, pi5.md, programs.md |
-| [0048](0048-tls-client.md) A TLS 1.3 client in L0 | Network | active | 5/7 | 0041 (met), 0047 | network.md, programs.md, agent.md, testing.md |
+| [0048](0048-tls-client.md) A TLS 1.3 client in L0 | Network | active | 5/7 | 0041 (met), 0047 (met) | network.md, programs.md, agent.md, testing.md |
 | [0050](0050-hvs-crowded-lines.md) `hvs` at 4K: crowded lines and a whole-screen flash | Display | idea | – | 0038 | display.md |
 | [0053](0053-agent-on-its-own.md) The agent acts on its own: a time to wake, what it did, and a budget | Agent | idea | – | 0043 | agent.md |
 | [0057](0057-tz-database.md) Any time zone, by the tz database's rules | Desktop | idea | – | 0029 | desktop.md, fat32.md, programs.md |
@@ -46,7 +45,7 @@ move independently, so several can be active at once.
 | [0068](0068-first-stage-everywhere.md) The first stage alone, wherever a card is made | Pi 5 | idea | – | – | pi5.md, boot.md, storage.md |
 | [0069](0069-audio-server.md) An audio server: drivers that only move frames, and one place that mixes | Desktop | active | 6/7 | – | sound.md, devices.md, programs.md, demo.md, pi5.md, testing.md |
 | [0070](0070-screenshots.md) Screenshots as GNOME takes them: the screen, a window, Print Screen, a notice | Desktop | idea | – | – | desktop.md, display.md, programs.md, testing.md |
-| [0071](0071-ssh-client.md) An SSH client: a shell, a command and a file on another machine | Network | active | 8/10 | 0048 (met), 0047 | network.md, programs.md, testing.md |
+| [0071](0071-ssh-client.md) An SSH client: a shell, a command and a file on another machine | Network | active | 8/10 | 0048 (met), 0047 (met) | network.md, programs.md, testing.md |
 | [0075](0075-hid-report-descriptors.md) Keyboards that describe their reports: remotes and media keys | Pi 5 | active | 2/3 | – | devices.md, pi5.md, programs.md, testing.md |
 | [0076](0076-usb-input-holds-up.md) USB input that holds up: a lost answer, and keys on two keyboards | Pi 5 | idea | – | – | devices.md |
 | [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | active | 3/4 | – | sound.md, display.md, pi5.md |
@@ -84,9 +83,8 @@ Yeti both ways through it, is next.
 [0048](0048-tls-client.md), a TLS 1.3 client in L0, is active: its
 cryptography checked against each RFC's and NIST's vectors, RFC 8448's
 handshake byte for byte, and `http` and `agentd` speaking `https://` on
-QEMU to a local server; real servers from QEMU, then the Pi 5, are
-next. [0047](0047-pi5-random.md), randomness on the Pi 5, is active:
-`rng200` serves `random` there, and its first run on a board is next.
+QEMU to a local server, and `http` to real servers from QEMU and from
+a Pi 5; the agent straight to the API with a key, on both, is next.
 [0071](0071-ssh-client.md), an SSH client, is active: Ed25519, the
 keys, the transport (checked byte for byte against a server written in
 Python) and the connection protocol are in, and `ssh` runs a command
@@ -206,6 +204,7 @@ graph LR
 | [0043](0043-agent-loop.md) `agentd`, an agent's loop and its tools on L0S | Agent | 2026-10-30 |
 | [0044](0044-agent-home.md) The agent's home: its personality, its history, and a backup | Agent | 2026-10-30 |
 | [0045](0045-agent-app-builder.md) The agent has apps built for itself, by a Claude Code session on the host | Agent | 2026-10-31 |
+| [0047](0047-pi5-random.md) Randomness on the Pi 5 | Pi 5 | 2026-11-08 |
 | [0051](0051-wm-input-port.md) `wm` takes input on a port of its own | Desktop | 2026-11-05 |
 | [0052](0052-ops-cut-to-node.md) A node's ops cut to the node when painted | Toolkit | 2026-11-05 |
 | [0054](0054-l0-adoption.md) L0S written in the L0 of roadmap 0132 to 0144 | Tooling | 2026-10-30 |

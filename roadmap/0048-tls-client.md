@@ -1,6 +1,6 @@
 # 0048: A TLS 1.3 client in L0
 
-Track: Network · Status: active · Needs: 0041 (met), 0047 (for the Pi 5) · Spec: network.md, programs.md
+Track: Network · Status: active · Needs: 0041 (met), 0047 (met) · Spec: network.md, programs.md
 
 ## Why
 
@@ -78,3 +78,10 @@ vectors, so each is a host test before any connection is made.
   answered 401 without a key. badssl.com's hosts refuse the handshake
   (handshake_failure): they speak TLS 1.2 at most. Left for the user:
   the agent straight to the API with a key, and `fetch_url` from it.
+- 2026-11-08: step 7 begun, on a Pi 5 netbooted with `rng200` serving
+  `random`: `run http -i` fetched https://example.com/,
+  www.wikipedia.org and letsencrypt.org, each 200 OK, the status line
+  0.5 to 0.7 s after the command was sent at the serial shell (the
+  name's lookup, TCP, the handshake and the request together, timed on
+  the host's side of the UART). Left: the agent straight to the API,
+  which needs the user's key, as step 6's does.
