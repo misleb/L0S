@@ -333,6 +333,61 @@
                 (add (check_int "twice as long" (c_deadline (.conn st)) 3000000000)
                      (check_int "SND.NXT not moved" (c_nxt (.conn st)) 1006)))))))
 
+; The sizes of the segments a step sends, and where each starts.
+(def sent_sizes ((st TcpStep)) (list int)
+  (unwords (sent_sizes_of (.acts st) (nil (list int)))))
+
+(def sent_sizes_of ((as (list TcpAct)) (acc (list (list int)))) (list (list int))
+  (if (is_empty as)
+      (rev acc)
+      (match (act_seg (head as))
+        ((Some s) (sent_sizes_of (tail as) (cons (append "s" (append (digits (.seq s)) (append ":" (digits (length (.body s)))))) acc)))
+        ((None) (sent_sizes_of (tail as) acc)))))
+
+; The segment an act sends, if it sends one.
+(def act_seg ((a TcpAct)) (Option Seg)
+  (match a
+    ((SendSeg addr s) (Some s))
+    ((ConnUp) ((None Seg)))
+    ((ConnAccepted) ((None Seg)))
+    ((GotData d) ((None Seg)))
+    ((GotFin) ((None Seg)))
+    ((ConnOver) ((None Seg)))
+    ((ConnGone why) ((None Seg)))
+    ((ConnRoom n) ((None Seg)))))
+
+; 1200 bytes sent whole in one segment, as the peer's segment size 1200
+; lets them, are in flight from 1001.
+(def full_flight () Conn (.conn (tcp_send (established) 0 (repeat 1200 120))))
+
+; A hop of MTU 1000 drops it: segments of 1000 less 40 bytes of
+; headers, 960, the 1200 sent again at once as 960 then 240, from 1001
+; and 1961; SND.NXT where it was.
+(def test_too_big_cuts () int
+  (let st (tcp_too_big (full_flight) 1000)
+    (add (check_str "sent again" (sent_sizes st) "s1001:960 s1961:240")
+         (add (check_int "segment size" (tcp_segment_size (.conn st)) 960)
+              (check_int "SND.NXT" (c_nxt (.conn st)) 2201)))))
+
+; What is sent after is cut to it too: 1000 bytes more, as 960 and 40.
+(def test_too_big_after () int
+  (check_str "960 and 40" (sent_sizes (tcp_send (.conn (tcp_too_big (full_flight) 1000)) 0 (repeat 1000 120))) "s2201:960 s3161:40"))
+
+; An MTU that the segments fit already changes nothing; one under 576,
+; or none said, is taken as 576, segments of 536.
+(def test_too_big_bounds () int
+  (add (check_str "fits" (sent_sizes (tcp_too_big (full_flight) 1500)) "")
+       (add (check_int "68" (tcp_segment_size (.conn (tcp_too_big (full_flight) 68))) 536)
+            (check_int "unsaid" (tcp_segment_size (.conn (tcp_too_big (full_flight) 0))) 536))))
+
+; Only a sequence number in flight is one an ICMP error may quote: from
+; SND.UNA, 1001, up to SND.NXT, 2201.
+(def test_in_flight () int
+  (add (check_bool "first" (tcp_in_flight (full_flight) 1001) true)
+       (add (check_bool "last" (tcp_in_flight (full_flight) 2200) true)
+            (add (check_bool "SND.NXT" (tcp_in_flight (full_flight) 2201) false)
+                 (check_bool "before" (tcp_in_flight (full_flight) 1000) false)))))
+
 ; The wait doubles each time and stops at 16 seconds: 1, 2, 4, 8, 16, 16.
 (def test_backoff () int
   (let c (.conn (tcp_send (established) 0 "hello"))

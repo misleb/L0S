@@ -88,10 +88,13 @@
 #                    proxy serves to install --net and the Installer
 #                    (tools/mkrelease); WHISTLE_MODEL=FILE and
 #                    PIEEPROM=FILE use files of your own instead
-#   make agent-etc API=HOST:PORT [MODEL=NAME]  build/agent-etc: the
-#                    agent's config, naming the proxy, and the token,
-#                    which the demo's and the Pi 5's initramfs then take
-#                    as /etc/agent
+#   make agent-etc API=HOST:PORT [MODEL=NAME] [PROXY=HOST:PORT]
+#                    build/agent-etc: the agent's config, naming the
+#                    proxy, and the token, which the demo's and the Pi
+#                    5's initramfs then take as /etc/agent. With
+#                    API=https://HOST, PROXY names the proxy for install
+#                    --net and backups, with its token as proxy-token;
+#                    put the API's key in build/agent-etc/token
 #   make ssh-etc KEY=PATH [KNOWN=PATH]  build/ssh-etc: an Ed25519 key with
 #                    no passphrase, and known_hosts if given, which the
 #                    demo's and the Pi 5's initramfs then take as /etc/ssh
@@ -1070,19 +1073,24 @@ proxy: $(PROXY_VENV)/.installed $(BUILD)/proxy/token $(STRIKES) $(ICON_FACE)
 
 # The agent's etc for a board: build/agent-etc/config, naming the proxy
 # at API, HOST:PORT, and the model if MODEL names one, and the boards'
-# token beside it. While it is there, the demo's initramfs and the
-# Pi 5's take it as /etc/agent (stage_agent), and install carries it
-# onto a system volume with the rest of /etc. rm -rf build/agent-etc
-# leaves it out again.
+# token beside it; with PROXY, HOST:PORT, a proxy line naming the
+# proxy for what only it serves (install --net, agent backup), beside
+# an API that is the API itself, and the boards' token as proxy-token.
+# While it is there, the demo's initramfs and the Pi 5's take it as
+# /etc/agent (stage_agent), and install carries it onto a system
+# volume with the rest of /etc. rm -rf build/agent-etc leaves it out
+# again.
 AGENT_ETC := $(BUILD)/agent-etc
 agent-etc: $(BUILD)/proxy/token
 	@test -n "$(API)" || { echo 'make agent-etc: API=HOST:PORT names the proxy, such as API=10.0.2.2:8765'; exit 1; }
 	@rm -rf $(AGENT_ETC) && mkdir -p $(AGENT_ETC)
 	@{ echo '# made by make agent-etc: the proxy, and the model'; echo 'api $(API)'; \
-	   if [ -n '$(MODEL)' ]; then echo 'model $(MODEL)'; fi; } > $(AGENT_ETC)/config
+	   if [ -n '$(MODEL)' ]; then echo 'model $(MODEL)'; fi; \
+	   if [ -n '$(PROXY)' ]; then echo 'proxy $(PROXY)'; fi; } > $(AGENT_ETC)/config
 	@cp $(BUILD)/proxy/token $(AGENT_ETC)/token
-	@echo "make agent-etc: $(AGENT_ETC), api $(API)$(if $(MODEL), and model $(MODEL)); make initramfs or pi5-initramfs takes it as /etc/agent"
-stage_agent = if [ -d $(AGENT_ETC) ]; then mkdir -p $(1)/agent && cp $(AGENT_ETC)/config $(AGENT_ETC)/token $(1)/agent/; fi
+	@if [ -n '$(PROXY)' ]; then cp $(BUILD)/proxy/token $(AGENT_ETC)/proxy-token; fi
+	@echo "make agent-etc: $(AGENT_ETC), api $(API)$(if $(MODEL), and model $(MODEL))$(if $(PROXY), and proxy $(PROXY)); make initramfs or pi5-initramfs takes it as /etc/agent"
+stage_agent = if [ -d $(AGENT_ETC) ]; then mkdir -p $(1)/agent && cp $(AGENT_ETC)/config $(AGENT_ETC)/token $(1)/agent/ && if [ -f $(AGENT_ETC)/proxy-token ]; then cp $(AGENT_ETC)/proxy-token $(1)/agent/; fi; fi
 
 # SSH's etc for a board: build/ssh-etc/id_ed25519, the private key KEY
 # names, which must be an Ed25519 key with no passphrase, the one kind

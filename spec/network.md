@@ -49,7 +49,13 @@ requests; and gives each UDP datagram to the client bound to its port,
 answering one to a port no one is bound to with ICMP's port
 unreachable. A datagram to its own address goes no further than `inet`.
 It does not fragment, nor take fragments, so a datagram's data is at
-most 1472 bytes. Everything it sends while dealing with one message,
+most 1472 bytes, and every datagram it sends says not to fragment it:
+a router's ICMP too big (fragmentation needed, RFC 1191) about a TCP
+segment it has in flight cuts that connection's segments to the next
+hop's MTU less 40, of an MTU of at least 576, and sends what is in
+flight again at once in segments of that size. A path smaller than
+1500 bytes, as PPPoE's 1492, so takes a connection's large writes;
+without it they would be dropped on the way. Everything it sends while dealing with one message,
 frames and notices alike, waits in its state until that message is
 done, which is how its tests see it. It serves **the inet protocol**
 ([user/lib/proto/inet.l0](../user/lib/proto/inet.l0)) as `inet`:
@@ -719,9 +725,13 @@ files:
 - `/etc/agent/config`, a line each, `#` a comment: `api HOST:PORT`, the
   proxy, or `api https://HOST[:PORT]`, the API itself over TLS (one of
   them is needed); `model NAME`, `claude-sonnet-5-5` if none;
-  `max_tokens N`, 8192 if none; any other key is left for its program;
+  `max_tokens N`, 8192 if none; `proxy HOST:PORT`, the proxy for what
+  only it serves, beside an `api` that is the API itself; any other key
+  is left for its program;
 - `/etc/agent/token`, the board's token for the proxy, or for the API
-  itself its key, its first line.
+  itself its key, its first line;
+- `/etc/agent/proxy-token`, the proxy's token, its first line, when a
+  `proxy` line names it.
 
 `model_connect n np ap c` opens the connection, to the proxy, or over
 TLS to the API, its certificate checked to the board's roots.
@@ -752,8 +762,10 @@ host's LAN address too, so one proxy there serves both boards with the
 same `/etc/agent`.
 
 A board is given the proxy by `make agent-etc API=HOST:PORT
-[MODEL=NAME]`, which writes `build/agent-etc/config` (`api`, and
-`model` if given) and copies `build/proxy/token` beside it as `token`.
+[MODEL=NAME] [PROXY=HOST:PORT]`, which writes `build/agent-etc/config`
+(`api`, and `model` and `proxy` if given) and copies
+`build/proxy/token` beside it as `token`, and with `PROXY` as
+`proxy-token` too.
 While that directory is there, the demo's initramfs (`make initramfs`,
 `make demo`) and the Pi 5's (`make pi5-initramfs`, and so
 `pi5-netboot` and `pi5-card`) take it as `/etc/agent`, and `install`
@@ -768,7 +780,15 @@ stand-in's proxy takes.
 With TLS a board needs no proxy: `api https://api.anthropic.com` in
 `/etc/agent/config` and the API key as `/etc/agent/token` reach the API
 straight from the board, which then holds the key. `build_app` and the
-release's endpoints are the proxy's and do not exist there.
+release's and backup's endpoints are the proxy's and do not exist there:
+`install --net`, `agent backup` and `agent restore` ask the proxy in
+plain HTTP, so they ask the one a `proxy HOST:PORT` line names, with
+`/etc/agent/proxy-token`'s token, never the key (`model_proxy_read`).
+With no `proxy` line they refuse such a configuration before
+connecting, so the key never goes out unencrypted. `make agent-etc
+API=https://api.anthropic.com PROXY=HOST:PORT` writes both, the proxy's
+token in `token` too, which the API's key then replaces; an update
+keeps all three files (`release_kept_system`).
 
 ## The network on the Raspberry Pi 5
 
@@ -888,9 +908,12 @@ address and the PHY's ID (0x600d84a2 for this PHY's revision 2):
   is 1 second, doubled each time, whatever the round trip is, and every
   segment is acknowledged at once. There is no congestion control, no
   selective acknowledgement, window scaling, timestamps, urgent data,
-  nor simultaneous open, and no MSS but the peer's SYN's; ICMP's errors
-  do not end a connection, only the retransmissions' running out does
-  (after 47 seconds). A ring's data is told and taken whole, one notice
+  nor simultaneous open; the segment size is the peer's SYN's, cut only
+  by an ICMP too big, and never raised again for the connection (no
+  RFC 4821 probing, so a router that sends no too big still loses a
+  path smaller than 1500 bytes); ICMP's other errors do not end a
+  connection, only the retransmissions' running out does (after 47
+  seconds). A ring's data is told and taken whole, one notice
   and one `took` at a time, so a client sees no message boundary of the
   sender's, and each batch costs two messages, however small. Without a
   ring, a client whose port is full (32 messages) is given what `inet`

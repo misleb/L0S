@@ -231,7 +231,12 @@ install --net update [--boot BOOT] [--boot-order sd,net] [SYSTEM]
 
 The release is the board's that `/etc/board` names, `pi5` or `virt`
 (the Pi 5's and the demo's `/etc` say which; `virt` if there is none).
-The proxy and the board's token are `/etc/agent`'s, as for the agent. A
+The proxy and the board's token are `/etc/agent`'s, as for the agent;
+where `api` is `https://HOST`, the API itself, they are its `proxy
+HOST:PORT` line's and `/etc/agent/proxy-token`'s, and with no `proxy`
+line install refuses before connecting, since only the proxy serves
+the release. An update keeps `/etc/agent`'s config, token and
+proxy-token. A
 release has five parts, a directory each on the host, and a manifest of
 every file's part, size, SHA-256, mode and path:
 
