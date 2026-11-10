@@ -506,7 +506,9 @@ sent as `?`, and a cut moves back to where a character starts.
 [build.l0](../user/sbin/agentd/build.l0). `build_app` (`name`,
 `prompt`) has a desktop app of the agent's own written and built on
 the host, by a Claude Code session the proxy drives on a stronger model
-than the chat's ([network.md](network.md#reaching-a-models-api)): a new
+than the chat's, the proxy `api` names, or with an `api https://` the
+one its `proxy` line names
+([network.md](network.md#reaching-a-models-api)): a new
 app from what the prompt says, or, for a name built before, the same
 app changed, its session remembering it. The app is not part of L0S,
 and its source stays on the host, as does any change to L0S's

@@ -781,11 +781,14 @@ With TLS a board needs no proxy: `api https://api.anthropic.com` in
 `/etc/agent/config` and the API key as `/etc/agent/token` reach the API
 straight from the board, which then holds the key. `build_app` and the
 release's and backup's endpoints are the proxy's and do not exist there:
-`install --net`, `agent backup` and `agent restore` ask the proxy in
-plain HTTP, so they ask the one a `proxy HOST:PORT` line names, with
-`/etc/agent/proxy-token`'s token, never the key (`model_proxy_read`).
-With no `proxy` line they refuse such a configuration before
-connecting, so the key never goes out unencrypted. `make agent-etc
+`install --net`, `agent backup`, `agent restore` and `agentd`'s
+`build_app` ask the proxy in plain HTTP, so they ask the one a `proxy
+HOST:PORT` line names, with `/etc/agent/proxy-token`'s token, never the
+key (`model_proxy_read`, `model_proxy_of`); `build_app` on a
+connection of its own, given up when the build ends, so the model's
+requests never take it. With no `proxy` line they refuse such a
+configuration before connecting, so the key never goes out
+unencrypted. `make agent-etc
 API=https://api.anthropic.com PROXY=HOST:PORT` writes both, the proxy's
 token in `token` too, which the API's key then replaces; an update
 keeps all three files (`release_kept_system`).

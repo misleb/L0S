@@ -85,8 +85,10 @@
 ; board, as the system prompt names it; and the port the clock, and the
 ; servers the tools of the desktop and the clock ask, answer on, and
 ; where clock and random answer while a TLS connection is made; and the
-; port fetch_url's connection's notices come to.
-(data Setup (Setup (port int) (np int) (rport int) (mc ModelConf) (o Own) (back int) (board (list int)) (cport int) (fport int)))
+; port fetch_url's connection's notices come to; and the proxy, for
+; build_app, which is mc unless mc is the API itself, then the proxy
+; line's (model_proxy_of), or why there is none.
+(data Setup (Setup (port int) (np int) (rport int) (mc ModelConf) (o Own) (back int) (board (list int)) (cport int) (fport int) (pc (Result ModelConf (list int)))))
 
 ; Where a request's answer is: none in flight; or coming, its status (0
 ; until its head), a refusal's body so far, reversed, the event
@@ -302,11 +304,11 @@
               ((Ok token)
                 (match (model_conf_of (bytes_to_list text) (bytes_to_list token))
                   ((Err why) (complain why))
-                  ((Ok mc) (agentd_home port mc (own_of (bytes_to_list text))))))))))))
+                  ((Ok mc) (agentd_home port mc (model_proxy_of (bytes_to_list text) mc "build_app") (own_of (bytes_to_list text))))))))))))
 
 ; agentd once its configuration is read: its home's volume waited for,
 ; the home and its rules made, then served.
-(def agentd_home ((port int) (mc ModelConf) (o Own)) int
+(def agentd_home ((port int) (mc ModelConf) (pc (Result ModelConf (list int))) (o Own)) int
   (match o
     ((Own home t c k)
       (let v (home_volume home)
@@ -314,7 +316,7 @@
             (complain (append "no volume " (append v (append " for its home " home))))
             (let made (fs_mkdir home)
               (match (chdir home)
-                ((ChdirDone) (let (r (rules_made home) h (home_said (home_setup home))) (agentd_serve port mc o)))
+                ((ChdirDone) (let (r (rules_made home) h (home_said (home_setup home))) (agentd_serve port mc pc o)))
                 ((ChdirNoDir) (complain (append "cannot make its home " home)))
                 ((ChdirNotDir) (complain (append home " is a file, not a home")))
                 ((ChdirBad) (complain (append "cannot make its home " home))))))))))
@@ -356,7 +358,7 @@
 
 ; agent served on port, once the ports it waits on are set, the
 ; conversation read back and the name registered.
-(def agentd_serve ((port int) (mc ModelConf) (o Own)) int
+(def agentd_serve ((port int) (mc ModelConf) (pc (Result ModelConf (list int))) (o Own)) int
   (let (np (port_new)
         rp (port_new)
         cp (port_new)
@@ -365,7 +367,7 @@
       ((PortSetNotYours) (complain "cannot wait on its ports"))
       ((PortSetSize) (complain "cannot wait on its ports"))
       ((PortSetMade)
-        (let (u (Setup port np rp mc o (back_terminal) (board_text (machine)) cp fp)
+        (let (u (Setup port np rp mc o (back_terminal) (board_text (machine)) cp fp pc)
               k (conv_loaded (conv_path u))
               why (name_register_or_why port "agent"))
           (if (not (is_empty why))
@@ -833,9 +835,11 @@
       (match (tool_str input "prompt")
         ((None) (tool_answered s tid (tool_failed "build_app needs a prompt")))
         ((Some prompt)
-          (if (build_name_ok name)
-              (build_ask s tid (build_new name) (build_request (.mc (.u s)) name prompt) "POST")
-              (tool_answered s tid (tool_failed (append name ": an app's name is lowercase letters, digits and -, a letter first, at most 32")))))))))
+          (if (not (build_name_ok name))
+              (tool_answered s tid (tool_failed (append name ": an app's name is lowercase letters, digits and -, a letter first, at most 32")))
+              (match (.pc (.u s))
+                ((Err why) (tool_answered s tid (tool_failed why)))
+                ((Ok p) (build_ask s tid (build_new name) (build_request p name prompt) "POST")))))))))
 
 ; The request req of build b, by method, sent to the proxy on the kept
 ; connection or a new one, the turn waiting on it; a connection that
@@ -847,13 +851,33 @@
         (match nt
           ((NoInet why) (tool_answered (build_cleared (Agentd u hear l began n doing nt conn)) tid (tool_failed why)))
           ((Inet ip irp)
-            (match (connection u nt conn)
+            (match (build_connection u nt conn)
               ((Err why) (tool_answered (build_cleared (Agentd u hear l began n doing nt ((None HttpConn)))) tid (tool_failed (append "the proxy: " why))))
               ((Ok c)
                 (let (dl (add (clock_ns) (build_idle_ns))
                       al (alarm_at (.np u) dl))
                   (match (http_send_as c method req)
                     ((HttpGot c2 parts) (build_parts (build_now (Agentd u hear l began n doing nt (Some c2)) tid (.dl b dl)) parts))))))))))))
+
+; Whether build_app's proxy is apart from the model, which is then the
+; API itself, over TLS, so neither may take the other's connection.
+(def build_apart ((u Setup)) bool (.tls (.mc u)))
+
+; The connection for a build's request: the model's, kept or new
+; (connection), when the model is the proxy; else a new one to the
+; proxy, the model's kept one given up, or why there is no proxy.
+(def build_connection ((u Setup) (nt Inet) (conn (Option HttpConn))) (Result HttpConn (list int))
+  (if (not (build_apart u))
+      (connection u nt conn)
+      (match (.pc u)
+        ((Err why) ((Err HttpConn (list int)) why))
+        ((Ok p) (let c0 (conn_reset conn) (model_connect nt (.np u) (.cport u) p))))))
+
+; s once a build's response has ended: its connection given up when it
+; is the proxy's apart from the model, whose next request must not
+; take it; kept otherwise.
+(def build_conn_done ((s Agentd)) Agentd
+  (if (build_apart (.u s)) (.conn s (conn_reset (.conn s))) s))
 
 ; s with build b, of the use tid, as the tool running.
 (def build_now ((s Agentd) (tid bytes) (b Build)) Agentd
@@ -917,7 +941,7 @@
               (match (sse_more (.sse b) d 0 (bytes_len d))
                 ((SseMore s2 es) (build_events s tid (.sse b s2) es)))
               (build_now s tid (.pieces b (cons d (.pieces b))))))
-        ((HttpEnd keep) (build_ended (build_cleared s) tid b))
+        ((HttpEnd keep) (build_ended (build_conn_done (build_cleared s)) tid b))
         ((HttpBad why) (build_lost s tid why))
         ((HttpFailed why) (build_lost s tid why))))))
 
@@ -980,7 +1004,10 @@
                 (tool_failed (append "apps/" (append name (append ": " why)))))))
         (match (.done b)
           ((None) (tool_answered s tid (tool_failed (if (is_empty (.why b)) "the build ended without a result" (.why b)))))
-          ((Some t) (build_ask s tid (Build name true 0 (sse_new) (nil bytes) (Some t) (nil int) 0) (image_request (.mc (.u s)) name) "GET"))))))
+          ((Some t)
+            (match (.pc (.u s))
+              ((Err why) (tool_answered s tid (tool_failed why)))
+              ((Ok p) (build_ask s tid (Build name true 0 (sse_new) (nil bytes) (Some t) (nil int) 0) (image_request p name) "GET"))))))))
 
 ; A build's connection lost, why: reset, and the use failed.
 (def build_lost ((s Agentd) (tid bytes) (why (list int))) Agentd
