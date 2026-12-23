@@ -1,6 +1,6 @@
 # 0072: `hvs`'s display lists pinned by tests, and its bring-up in a file of its own
 
-Track: Display · Status: active · Needs: – · Spec: programs.md
+Track: Display · Status: done · Needs: – · Spec: programs.md
 
 ## Why
 
@@ -37,7 +37,7 @@ picture is seen without a board.
 - [x] **The bring-up moved**, unchanged and in order, into `bringup.l0`:
   the stages, the firmware's guard, the IOMMU's setup and the writing of
   lists.
-- [ ] **A Pi 5 booted** with the merged code, the desktop shown.
+- [x] **A Pi 5 booted** with the merged code, the desktop shown.
 
 ## Spec changes
 
@@ -61,3 +61,14 @@ picture is seen without a board.
   `virtio-gpu` failed in some runs and passed in others, on the same
   programs. `fs_test`'s `test_write_big_volume` was left out,
   as it takes more memory than the Mac has.
+- 2026-12-23: done. Merged as `efc1904`, and that tree booted on a Pi 5
+  of 8 GB from a card of `make pi5-card PI5_RAM_GB=8
+  PI5_CONFIG=uart_2ndstage=1`'s files: `hvs` drove the monitor at
+  1920x1080 at 60 Hz, `wm` started with its 10 apps, and the user moved
+  the pointer and opened the launcher. Every change was shown, 25 of 25
+  at frame 15000. Two gaps between ends of frame were said, 209 and 142
+  ms, a kind 0038 saw before this. HDMI sound did not start: the
+  firmware had left M2MC off, and `hvs` brings it up only to set a
+  mode, which it had no need to, the monitor's own being the 1920x1080
+  the firmware had set. That is no part of this goal, whose change does
+  not reach it.

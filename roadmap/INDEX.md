@@ -47,13 +47,9 @@ move independently, so several can be active at once.
 | [0069](0069-audio-server.md) An audio server: drivers that only move frames, and one place that mixes | Desktop | active | 6/7 | – | sound.md, devices.md, programs.md, demo.md, pi5.md, testing.md |
 | [0070](0070-screenshots.md) Screenshots as GNOME takes them: the screen, a window, Print Screen, a notice | Desktop | idea | – | – | desktop.md, display.md, programs.md, testing.md |
 | [0071](0071-ssh-client.md) An SSH client: a shell, a command and a file on another machine | Network | active | 8/10 | 0048 (met), 0047 | network.md, programs.md, testing.md |
-| [0072](0072-hvs-bring-up.md) `hvs`'s display lists pinned by tests, and its bring-up in a file of its own | Display | active | 2/3 | – | programs.md |
 
 ## Ready
 
-[0072](0072-hvs-bring-up.md), `hvs`'s bring-up in a file of its own, is
-active: its display lists are pinned by tests on the host and the code
-is moved; a boot of the desktop on a Pi 5 is next.
 [0060](0060-speech-to-text.md), Whistle in L0, is active: its
 container, tokenizer, front end, stem, encoder and decoder are in,
 checked against the reference rebuilt from `whistle.cact` (the same
@@ -190,6 +186,7 @@ graph LR
 | [0056](0056-time-zones.md) Time zones: the clock in UTC, shown in US Pacific time | Desktop | 2026-10-30 |
 | [0058](0058-agent-reach.md) The agent's reach: where a prompt came from, and the desktop, the files and the clock | Agent | 2026-10-31 |
 | [0059](0059-usb-microphone.md) A USB microphone | Pi 5 | 2026-11-01 |
+| [0072](0072-hvs-bring-up.md) `hvs`'s display lists pinned by tests, and its bring-up in a file of its own | Display | 2026-12-23 |
 
 ## Template
 
