@@ -154,13 +154,14 @@ run_case() {
      grep -rqs '@PORT@' "$dir/etc"; then
     port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
   fi
-  # @PORT@ in the case's etc made the port, in a copy, as in typed.
+  # @PORT@ in the case's etc made the port, in a copy, as in typed. The
+  # names end in NULs by --null, as macOS's grep takes -Z to decompress.
   if grep -rqs '@PORT@' "$dir/etc"; then
     if [ "$etc" = "$dir/etc" ]; then
       etc="$BUILD/e2e/$name.etc"
       rm -rf "$etc" && cp -R "$dir/etc" "$etc"
     fi
-    grep -rlZ '@PORT@' "$etc" | xargs -0 sed -i.bak "s/@PORT@/$port/g"
+    grep -rl --null '@PORT@' "$etc" | xargs -0 sed -i.bak "s/@PORT@/$port/g"
     find "$etc" -name '*.bak' -delete
   fi
   if [ -f "$dir/filler" ]; then

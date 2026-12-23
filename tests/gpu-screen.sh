@@ -54,7 +54,7 @@ shows() {
     rm -f "$dump"
     printf 'screendump %s\n' "$dump" | tools/qsock "$sock" > /dev/null 2>&1
     # Until the driver sets its mode, QEMU's screen is a smaller one.
-    [ -s "$dump" ] && [ "$(wc -c < "$dump")" = $((16 + 1280 * 800 * 3)) ] || continue
+    [ -s "$dump" ] && [ "$(wc -c < "$dump")" -eq $((16 + 1280 * 800 * 3)) ] || continue
     ok=1; got=""
     for p in "$@"; do
       read -r px py r g b <<< "$p"
