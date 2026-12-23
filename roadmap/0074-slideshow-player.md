@@ -1,6 +1,6 @@
 # 0074: A slideshow player, with a sample show, on QEMU
 
-Track: Display · Status: blocked · Needs: 0073 · Spec: slideshow.md (new), display.md, programs.md, testing.md, README.md
+Track: Display · Status: ready · Needs: 0073 (met) · Spec: slideshow.md (new), display.md, programs.md, testing.md, README.md
 
 ## Why
 

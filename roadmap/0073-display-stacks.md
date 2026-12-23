@@ -1,6 +1,6 @@
 # 0073: The display protocol says what a driver can do, and places, fades and scales
 
-Track: Display · Status: ready · Needs: – · Spec: display.md, programs.md
+Track: Display · Status: done · Needs: – · Spec: display.md, programs.md
 
 ## Why
 
@@ -37,14 +37,13 @@ serves it, and subsurfaces and a shared title bar buffer stay 0007's.
 
 ## Steps
 
-- [ ] **Abilities**: `Abilities`, `abilities_of`, `can_do` and
+- [x] **Abilities**: `Abilities`, `abilities_of`, `can_do` and
   `display_abilities`, reading `hz MHZ` and `can WORD ...`. `info_of`
   reads the longer reply as it read the shorter.
-- [ ] **Stacks**: `stack` and `stackfine` by `display_stack` and
+- [x] **Stacks**: `stack` and `stackfine` by `display_stack` and
   `display_stack_fine`; the numbered `stackdone` and `stackfinedone`,
-  their ticket and the `stk` notice; opacities from a client's own
-  range (`opacity_in`).
-- [ ] **Buffers and the ground**: `premult`, `nv12` and `background`,
+  their ticket and the `stk` notice.
+- [x] **Buffers and the ground**: `premult`, `nv12` and `background`,
   and `virtio-gpu`'s test that it refuses `nv12`.
 
 ## Spec changes
@@ -62,3 +61,12 @@ serves it, and subsurfaces and a shared title bar buffer stay 0007's.
   driver that serves it; what moves here is the part the player calls.
   Requests for video (128-byte columns, clips) are left for the goal
   that brings a decoder.
+- 2026-12-23: the three steps in, in one change. Opacities from a
+  client's own range (`opacity_in`), which the second step named, are
+  left out: the player counts them 0 to 4095 itself, and nothing else
+  asks. The player builds over this `display.l0` unchanged, and `wm`,
+  the only program here that links it, builds to the same bytes as
+  before. Every suite but `make test-virt` was run on a Mac: what failed
+  there is what 0072 found of `main` there, three of the API proxy's
+  tests, `agent_build`, `ssh` and `gpu-screen` always, and `args`,
+  `kill` and `virtio-gpu` now and then.
