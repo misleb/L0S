@@ -49,7 +49,7 @@ move independently, so several can be active at once.
 | [0071](0071-ssh-client.md) An SSH client: a shell, a command and a file on another machine | Network | active | 8/10 | 0048 (met), 0047 | network.md, programs.md, testing.md |
 | [0075](0075-hid-report-descriptors.md) Keyboards that describe their reports: remotes and media keys | Pi 5 | active | 2/3 | – | devices.md, pi5.md, programs.md, testing.md |
 | [0076](0076-usb-input-holds-up.md) USB input that holds up: a lost answer, and keys on two keyboards | Pi 5 | idea | – | – | devices.md |
-| [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | idea | – | – | sound.md, display.md, pi5.md |
+| [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | active | 1/3 | – | sound.md, display.md, pi5.md |
 
 ## Ready
 
@@ -96,6 +96,9 @@ reports, is active: `usb-hid` reads a keyboard that is not a boot
 interface by its report descriptor, its consumer keys as Linux's codes,
 and a G20S Pro remote's keys have been seen on a Pi 5; a mouse that is
 not a boot mouse, the remote's own, is next.
+[0077](0077-hdmi-sound-firmware-mode.md), HDMI sound at the firmware's
+own mode, is active: the clocks turned on by hand on a Pi 5 were enough,
+with no blink; `hvs` turning them on itself is next.
 Every
 other goal left is an `idea`, without steps. On
 the display,

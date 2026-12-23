@@ -1,6 +1,6 @@
 # 0077: HDMI sound when the firmware's mode is already the monitor's
 
-Track: Pi 5 · Status: idea · Needs: – · Spec: sound.md, display.md, pi5.md
+Track: Pi 5 · Status: active · Needs: – · Spec: sound.md, display.md, pi5.md
 
 ## Why
 
@@ -29,21 +29,23 @@ its card boots had sound. By the same code a boot with `hdmi=boot`, with
 no EDID, or with no timing `hvs` can set would have none either, if the
 firmware left M2MC off; none of these has been tried.
 
+## The clocks alone are enough
+
+Tried on that board and monitor on 2026-12-23, the desktop showing and
+M2MC off since boot, with nothing changed but what was typed at the shell:
+
+- `run hvs hdmi` turned M2MC on at 648 MHz and PIXEL_BVB at 324 MHz, and
+  set no mode. Its read of HDMI0 after gave the values 0063 records
+  (HORZA `0x0058c780`, VERTA0 `0x05000438`, SCHEDULER_CONTROL
+  `0x000cb00b`). The user, watching, saw the picture stay steady.
+- `run hdmi-audio` 20 s later attached `hdmi0` at 48 kHz, and the chime
+  was heard. The picture stayed steady then too.
+
 ## Not known
 
-- Whether turning the clocks on is enough. 0063 read HDMI0 on such a boot
-  and found everything but the clocks set up, but `hvs` then set a mode
-  before any sound played. `hdmi-audio` also needs HDMI0 to send HDMI and
-  not DVI, which it cannot read until M2MC runs.
-- Whether turning them on under a picture already showing disturbs it.
+- Whether another monitor stays as steady: this is one run on one.
 - Why the firmware left M2MC off. These cards had `uart_2ndstage=1`, with
   which 0063's boots had it on.
-- Whether this monitor plays sound over HDMI at all. Its EDID as `hvs`
-  says it does not tell.
-
-A boot with `hdmi=60` would answer much of this with no change: a rate
-asked for makes `hvs` set the mode, and so the clocks, even at the size
-the firmware chose. It has not been tried.
 
 ## Done when
 
@@ -56,9 +58,9 @@ the firmware chose. It has not been tried.
 
 ## Steps
 
-- [ ] Boot with `hdmi=60` on that monitor, to learn whether the clocks and
-      a mode set are enough for sound.
-- [ ] Decide who turns the clocks on when no mode is set: `hvs`, before it
+- [x] The clocks turned on by themselves on that monitor, to learn whether
+      they are enough for sound, and whether the picture blinks.
+- [ ] Decide who turns them on when no mode is set: `hvs`, before it
       serves `display`, which `hdmi-audio` waits for, is the likely one,
       as it does so already for a mode.
 - [ ] That change, and a run of each kind of monitor on a board.
@@ -75,3 +77,5 @@ the firmware chose. It has not been tried.
 - 2026-12-23: found on the boot that finished
   [0072](0072-hvs-bring-up.md), and seen again on two later builds.
   Written up; no code changed.
+- 2026-12-23: the clocks turned on by hand, beside the running desktop:
+  no blink, and the chime heard. No code changed.
