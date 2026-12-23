@@ -47,12 +47,15 @@ move independently, so several can be active at once.
 | [0069](0069-audio-server.md) An audio server: drivers that only move frames, and one place that mixes | Desktop | active | 6/7 | – | sound.md, devices.md, programs.md, demo.md, pi5.md, testing.md |
 | [0070](0070-screenshots.md) Screenshots as GNOME takes them: the screen, a window, Print Screen, a notice | Desktop | idea | – | – | desktop.md, display.md, programs.md, testing.md |
 | [0071](0071-ssh-client.md) An SSH client: a shell, a command and a file on another machine | Network | active | 8/10 | 0048 (met), 0047 | network.md, programs.md, testing.md |
+| [0074](0074-slideshow-player.md) A slideshow player, with a sample show, on QEMU | Display | ready | 0/4 | 0073 (met) | slideshow.md, display.md, programs.md, testing.md, README.md |
 | [0075](0075-hid-report-descriptors.md) Keyboards that describe their reports: remotes and media keys | Pi 5 | active | 2/3 | – | devices.md, pi5.md, programs.md, testing.md |
 | [0076](0076-usb-input-holds-up.md) USB input that holds up: a lost answer, and keys on two keyboards | Pi 5 | idea | – | – | devices.md |
 | [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | active | 1/3 | – | sound.md, display.md, pi5.md |
 
 ## Ready
 
+[0074](0074-slideshow-player.md), a slideshow player over 0073's
+requests, is ready, once it is agreed that it belongs in L0S.
 [0060](0060-speech-to-text.md), Whistle in L0, is active: its
 container, tokenizer, front end, stem, encoder and decoder are in,
 checked against the reference rebuilt from `whistle.cact` (the same
@@ -142,6 +145,7 @@ graph LR
   0047[0047 Pi 5 random] --> 0048
   0048 --> 0071[0071 SSH client]
   0047 --> 0071
+  0073[0073 display stacks] --> 0074[0074 slideshow player]
 ```
 
 ## Done
@@ -198,6 +202,7 @@ graph LR
 | [0058](0058-agent-reach.md) The agent's reach: where a prompt came from, and the desktop, the files and the clock | Agent | 2026-10-31 |
 | [0059](0059-usb-microphone.md) A USB microphone | Pi 5 | 2026-11-01 |
 | [0072](0072-hvs-bring-up.md) `hvs`'s display lists pinned by tests, and its bring-up in a file of its own | Display | 2026-12-23 |
+| [0073](0073-display-stacks.md) The display protocol says what a driver can do, and places, fades and scales | Display | 2026-12-23 |
 
 ## Template
 

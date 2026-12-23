@@ -25,7 +25,7 @@ pixels, and draw the pointer as a top layer.
 | `capture ID X Y W H` | the screen's pixels in X Y W H, its own, as it shows them, copied into buffer ID, a buffer the driver has, from its top left, rows its stride apart: the layers bottom first, each row less what its corners cut, over black, as the screen composes them, read from their buffers' pages; the pointer, the device's own, left out. Refused for a rectangle off the screen or bigger than the buffer, and for a buffer in the layers. What `wm`'s `capture` and its frozen screen ask ([desktop.md](desktop.md)). `virtio-gpu`, in both modes, and `hvs` serve it alike, by `display_server.l0`'s `captured_into`; on the Pi 5 the HVS only reads the pages, so the CPU's view of them is what it shows, and the pixels a rounded layer's corners cut, whose alpha `hvs` writes 0, are the layer beneath's |
 
 The reply is `ok`, `display W H cursor scale S` for `info`, or
-`error: WHY`.
+`error: WHY`; a numbered stack's, below, is `stack N DONE`.
 
 **The notices** are sent from the driver to each port `frames` named,
 as notices are, a tag of three bytes and u32s, little-endian
@@ -52,6 +52,59 @@ pages. The driver counts the screen's own pixels; once `info` has
 said the scale, the client side, `display.l0`, counts the desktop's, and
 makes every place, rectangle, top row and radius the screen's on the way.
 A buffer's ID is from 0 to 1,000,000.
+
+### Placing, fading and scaling
+
+A driver that can do more than `layers` says so in `info`, after the
+scale: `hz MHZ`, the mode's rate in millihertz (59940 for 59.94 Hz, 0 if
+it does not know it), then `can` and a word for each of these it does on
+the hardware it runs on:
+
+| Ability | What it stands for |
+|---|---|
+| `stack` | `stack` |
+| `alpha` | an opacity in a stack other than 0 and 4095, and `premult` |
+| `resize` | a layer of a stack whose part of its buffer is not the size it is shown at |
+| `fine` | `stackfine` |
+| `stackdone` | `stackdone`, and with `fine`, `stackfinedone` |
+| `background` | `background` |
+| `yuv` | `nv12` |
+
+`display 1920 1080 scale 1 hz 59940 can stack alpha` is such a reply.
+Every word after `can` is an ability, so a new one needs no new reading
+(`abilities_of`, `can_do`), and `info_of` reads the reply as it reads the
+shorter. A driver that lists none refuses these requests, as it does any
+it does not know: `virtio-gpu` says `error: no request stack`, and of
+`nv12`, whose last word is no number, `error: nv12's arguments must be
+numbers`. A client asks only for what is listed.
+
+| Request | Does |
+|---|---|
+| `stack ID X Y W H A SX SY SW SH ...` | the screen, bottom first, ten numbers a layer: the part SX SY SW SH of buffer ID, in its own pixels, shown in the screen's rectangle X Y W H, which may go past its edges, at opacity A, from 0, nothing shown, to 4095, the layer whole: A/4095 of it over the rest of what is beneath. A buffer left out is released, as from `layers`; one at opacity 0 is not. Refused, the screen unchanged, for an unknown buffer, an A outside 0 to 4095, an empty rectangle, a part outside its buffer, or what the driver cannot show: without `alpha` an A but 0 and 4095, without `resize` a part that is not W by H |
+| `stackfine ID X Y W H A SX SY SW SH FX FY ...` | a `stack`, twelve numbers a layer: its part starts FX and FY 64ths of a pixel, 0 to 63, past SX SY, its pixels made between the buffer's by a filter, so that a slow move need not go by whole pixels. FX and FY of -1 -1 are a layer not filtered, as `stack` shows it. Refused as `stack` is, for any other FX or FY, and for a part that ends within a pixel its buffer does not have |
+| `stackdone PORT ...`, `stackfinedone PORT ...` | `stack` and `stackfine`, numbered: the reply is `stack N DONE`, N this screen's ticket, a u32 counting from 1, and DONE the last ticket finished before it. That it is accepted is not that it is shown, which PORT is told, below. One refused takes no ticket |
+| `premult ID W H VA N S` | a buffer, as `buffer`'s, whose pixels' fourth bytes are their alpha, 0 to 255, and whose colors are already multiplied by it, as a caption is. A stack shows what is beneath through it, by its own alpha and by the layer's opacity both |
+| `background R G B` | the color under every layer, each part 0 to 255 |
+| `nv12 ID W H VA N YS CS COFF 709 full` | a buffer of a picture in YUV 4:2:0, by BT.709 with every byte's range, the only kind there is: W by H pixels, both even, in the N pages at VA. Its luma is a byte a pixel, rows YS bytes apart from the pages' start; its chroma a Cb and a Cr byte for each 2 by 2 pixels, rows CS bytes apart, CS even, from byte COFF. Refused for a side that is odd, a pitch under W, a COFF before YS × H, or chroma past the pages; the driver then gives up its mapping of them, unless another buffer is in them |
+
+A stack takes the place of the screen before it, whether `layers` or
+another stack made that, as a `layers` after it takes its place. Its
+buffers are then on the screen: none of them can be forgotten or captured
+into. It counts as a frame as a `layers` does. The driver's wallpaper is
+not put under it: what it leaves uncovered is the background, black until
+one is asked.
+
+A ticket is finished once its screen, or a later one of the same client's,
+has been shown. The PORT its request named, and no other, is then told
+`stk` and two u32s, the client's pid and the highest ticket finished,
+every one before it finished too (`display_stack_done_of`). It says nothing of the buffers, which are still
+the `release` notice's.
+
+On the client's side these are `display_stack`, of `Stacked` layers,
+`display_stack_fine`, of `StackedFine` ones, `display_stack_numbered`,
+`display_premult_at`, `display_background` and `display_nv12`. A stack's
+places and sizes are made the screen's at the scale, as `layers`'s are;
+the part of a buffer is in the buffer's own pixels and is left as it is.
 
 **The first frame is the wallpaper.** As soon as its mode is set, a
 driver registers `display`, so that a client finds it at once and its
@@ -456,6 +509,9 @@ of them could be confirmed from Linux's source:
 
 ## Limits
 
+- **No driver places, fades or scales.** Neither `virtio-gpu` nor `hvs`
+  lists any of the abilities, and no program asks for them: only the
+  client's side of those requests is here, tested on the host.
 - **The wallpaper is drawn at two sizes**, 1920×1080 and 3840×2160, at
   the build. A screen of another size shows the one its scale picks,
   centered and cut, or on its corner's color where the screen is the
