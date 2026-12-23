@@ -1,0 +1,563 @@
+; report.l0 -- HID report descriptors (HID 1.11, 6.2.2), purely: a
+; keyboard or consumer control that is not a boot keyboard, read from
+; what it says of its reports, and each report made the presses and
+; releases hid.l0 makes of a boot keyboard's. A descriptor that is
+; malformed, or has nothing in it this can use, is refused with why.
+;
+; Read: usages and usage ranges, 32-bit ones with a page of their own
+; too, in the order given; the logical range, signed if its minimum is
+; below 0; report size, count and id; push and pop; variable and array
+; inputs. A value outside the logical range is no key. Physical ranges,
+; units, designators and string indices place no field, and are passed
+; over. A long item, a delimiter and a reserved item are refused, since
+; what they say might place one.
+;
+; All its work is done once, as the descriptor is read: each field keeps
+; only the keys it can say, as Linux's codes, hid_keys_max of them in all,
+; so a report costs little whatever the device says of itself.
+
+; ---------------------------------------------------------------- limits
+
+; The most bytes a report descriptor is fetched as, a control transfer's.
+(def hid_desc_max () int 2048)
+
+; The most keys and array slots all of a descriptor's fields may have.
+; A keyboard of 256 keys with a consumer control has about half.
+(def hid_keys_max () int 1024)
+
+; How many global states Push can save. One more is refused.
+(def hid_stack_max () int 4)
+
+; ----------------------------------------------------------------- types
+
+; Usages lo to hi of page, or, if page is -1, of the usage page at the
+; main item that takes them: one Usage item, or a Minimum and a Maximum.
+(data HidSpan (HidSpan (page int) (lo int) (hi int)))
+
+; A usage that is a key: which of its field's usages it is, from 0, and
+; its code, Linux's, or hid_rollover.
+(data HidKey (HidKey (at int) (code int)))
+
+; Where a field is in its report, its first bit, and its controls' size
+; in bits, how many there are, and the values that mean something.
+(data HidField (HidField (bit int) (size int) (count int) (lmin int) (lmax int)))
+
+; A field that says keys. A variable one has a control for each of its
+; usages, on or off. An array's controls each say the number of a usage,
+; from the logical minimum; its codes are by that number, from 0.
+(data HidUse (HidVariable HidField (list HidKey)) (HidArray HidField (Map int int)))
+
+; One input report: its id, 0 when the descriptor names none; its bits;
+; its fields that say which keys are held; and its relative ones, as a
+; volume knob's, that say a key was struck. Each newest first while it is
+; read.
+(data HidRep (HidRep (id int) (bits int) (uses (list HidUse)) (taps (list HidUse))))
+
+; A descriptor that can be used: whether every report starts with an id
+; byte, and each report.
+(data HidMap (HidMap (ids bool) (reps (list HidRep))))
+
+; The codes the last report of an id held down, in the order it said.
+(data HidDown (HidDown (id int) (codes (list int))))
+
+; A keyboard read from its descriptor, and what each report last held.
+(data HidKeys (HidKeys (map HidMap) (down (list HidDown))))
+
+; The presses and releases one report made, and the keyboard after it.
+(data HidStep (HidStep (cs (list KeyChange)) (keys HidKeys)))
+
+; The global items that place a field, which Push saves and Pop puts
+; back. The logical maximum is kept both ways, signed and not, as which
+; it is depends on the minimum.
+(data HidGlobals
+  (HidGlobals (page int) (lmin int) (lmax int) (lmaxu int) (size int) (count int) (id int)))
+
+; The reading of a descriptor: the globals; those Push saved, newest
+; first; the locals: a usage range's ends so far, as hid_usage_word has
+; them, -1 for none, and the usages, newest first; how many collections
+; are open; whether a report id was named; the reports; how many keys
+; and slots their fields have; whether any is a key, not only a rollover;
+; why it is refused, empty while it is not;
+; the endpoint's packet; and the Keyboard page's codes.
+(data HidScan
+  (HidScan
+    (g HidGlobals)
+    (stack (list HidGlobals))
+    (umin int)
+    (umax int)
+    (spans (list HidSpan))
+    (depth int)
+    (ids bool)
+    (reps (list HidRep))
+    (named int)
+    (keyed bool)
+    (why (list int))
+    (packet int)
+    (table (array int))))
+
+; The reading at a descriptor's start, for an endpoint of packet bytes.
+(def hid_scan_new ((packet int)) HidScan
+  (HidScan (HidGlobals 0 0 0 0 0 0 0) (nil HidGlobals) -1 -1 (nil HidSpan) 0 false (nil HidRep) 0 false "" packet (usage_codes)))
+
+; ----------------------------------------------------------------- codes
+
+; What stands for ErrorRollOver among an array's codes.
+(def hid_rollover () int -1)
+
+; Linux's key code of a consumer-page usage, as Linux's hid-input maps
+; the ones a remote sends; 0 for one it does not name.
+(def consumer_code ((u int)) int
+  (if (eq u 65) 353
+      (eq u 547) 172
+      (eq u 548) 158
+      (eq u 226) 113
+      (eq u 233) 115
+      (eq u 234) 114
+      (eq u 205) 164
+      (eq u 181) 163
+      (eq u 182) 165
+      (eq u 207) 582
+      0))
+
+; The code of usage u of page: the Keyboard page's as a boot keyboard's,
+; from table, usage_codes, its usage 1 hid_rollover; the consumer page's;
+; and of generic desktop's, system power, 0x81, and system sleep, 0x82.
+; 0 for any other.
+(def page_code ((table (array int)) (page int) (u int)) int
+  (if (eq page 7)
+      (if (eq u (usage_rollover)) (hid_rollover)
+          (lt u (array_len table)) (array_get table u)
+          (ge u 224) (usage_code u)
+          0)
+      (eq page 12) (consumer_code u)
+      (and (eq page 1) (eq u 129)) 116
+      (and (eq page 1) (eq u 130)) 142
+      0))
+
+; The last usage of page page_code may have a code for, or -1.
+(def page_last ((page int)) int
+  (if (eq page 7) 231 (eq page 12) 548 (eq page 1) 130 -1))
+
+; The keys among the usages of spans, before the first n usages end, a
+; short usage being of page: each with its number from i on, onto acc,
+; newest first.
+(def hid_keys_named ((table (array int)) (page int) (spans (list HidSpan)) (i int) (n int) (acc (list HidKey))) (list HidKey)
+  (if (or (is_empty spans) (ge i n))
+      acc
+      (let (sp (head spans)
+            p (if (lt (.page sp) 0) page (.page sp))
+            last (min (min (.hi sp) (page_last p)) (add (.lo sp) (sub (sub n i) 1))))
+        (hid_keys_named table page (tail spans) (add i (add 1 (sub (.hi sp) (.lo sp)))) n
+          (hid_span_named table p (.lo sp) last i acc)))))
+
+; hid_keys_named's for usages u to last of page, u's number i.
+(def hid_span_named ((table (array int)) (page int) (u int) (last int) (i int) (acc (list HidKey))) (list HidKey)
+  (if (gt u last)
+      acc
+      (let c (page_code table page u)
+        (hid_span_named table page (add u 1) last (add i 1) (if (eq c 0) acc (cons (HidKey i c) acc))))))
+
+; How many usages spans has.
+(def hid_spans_count ((spans (list HidSpan)) (acc int)) int
+  (if (is_empty spans) acc
+      (hid_spans_count (tail spans) (add acc (add 1 (sub (.hi (head spans)) (.lo (head spans))))))))
+
+; Code c for each number from i up to n, onto acc: a variable field's last
+; usage is every control's past its usages (HID 1.11, 6.2.2.8). None if c
+; is no key.
+(def hid_keys_repeated ((c int) (i int) (n int) (acc (list HidKey))) (list HidKey)
+  (if (or (le c 0) (ge i n)) acc (hid_keys_repeated c (add i 1) n (cons (HidKey i c) acc))))
+
+; ks without the rollover error, which only an array says; reversed.
+(def hid_keys_real ((ks (list HidKey)) (acc (list HidKey))) (list HidKey)
+  (if (is_empty ks) acc (hid_keys_real (tail ks) (if (gt (.code (head ks)) 0) (cons (head ks) acc) acc))))
+
+; ks as a map from number to code.
+(def hid_keys_map ((ks (list HidKey)) (m (Map int int))) (Map int int)
+  (if (is_empty ks) m (hid_keys_map (tail ks) (map_put m (.at (head ks)) (.code (head ks))))))
+
+; ------------------------------------------------------------ main items
+
+; The locals a main item ends.
+(def hid_clear ((s HidScan)) HidScan
+  (.spans (.umin (.umax s -1) -1) (nil HidSpan)))
+
+; The report of id among rs, or a new empty one.
+(def hid_reps_get ((rs (list HidRep)) (id int)) HidRep
+  (if (is_empty rs) (HidRep id 0 (nil HidUse) (nil HidUse))
+      (eq (.id (head rs)) id) (head rs)
+      (hid_reps_get (tail rs) id)))
+
+; rs with r in place of the report of its id, or at the end.
+(def hid_reps_put ((rs (list HidRep)) (r HidRep) (acc (list HidRep))) (list HidRep)
+  (if (is_empty rs) (rev (cons r acc))
+      (eq (.id (head rs)) (.id r)) (rev_onto acc (cons r (tail rs)))
+      (hid_reps_put (tail rs) r (cons (head rs) acc))))
+
+; How many bytes r is on the wire, the id byte counted when ids is set.
+(def hid_nbytes ((r HidRep) (ids bool)) int
+  (add (div (add (.bits r) 7) 8) (if ids 1 0)))
+
+; An input of flags. One of no bits, or wider than the packet, is
+; refused. The bits of a constant one, bit 0, and of buffered bytes, bit
+; 8, which are no controls' values, are only counted.
+(def hid_input ((s HidScan) (flags int)) HidScan
+  (let (size (.size (.g s)) count (.count (.g s)) most (mul (.packet s) 8))
+    (if (le size 0) (.why s "an input of size 0")
+        (le count 0) (.why s "an input of count 0")
+        (or (gt size most) (or (gt count most) (gt (mul size count) most)))
+        (.why s "a field is wider than the endpoint's packet")
+        (let (rep (hid_reps_get (.reps s) (.id (.g s))) bits (mul size count))
+          (if (not (eq (bit_and flags 257) 0))
+              (hid_stored s (.bits rep (add (.bits rep) bits)))
+              (or (ge (.umin s) 0) (ge (.umax s) 0))
+              (.why s "a usage range with one end")
+              (hid_field s rep bits flags))))))
+
+; An input of flags that is no constant, of bits, onto rep: kept if it
+; says keys, among those struck if it is relative, bit 2.
+(def hid_field ((s HidScan) (rep HidRep) (bits int) (flags int)) HidScan
+  (let (g (.g s)
+        variable (eq (bit_and flags 2) 2)
+        spans (rev (.spans s))
+        f (HidField (.bits rep) (.size g) (.count g) (.lmin g) (if (lt (.lmin g) 0) (.lmax g) (.lmaxu g)))
+        n (if variable (.count g) (hid_selectors f))
+        ks (hid_keys_named (.table s) (.page g) spans 0 n (nil HidKey))
+        real (hid_keys_real (if variable (hid_field_rest s g ks) ks) (nil HidKey))
+        keyed (or (.keyed s) (not (is_empty real)))
+        kept (if variable real ks)
+        rep2 (.bits rep (add (.bits rep) bits)))
+    (if (is_empty kept) (hid_stored s rep2)
+        (gt (.size f) 32) (.why s "a key's field is past 32 bits")
+        (gt (.lmin f) (.lmax f)) (.why s "a logical range upside down")
+        (let (named (add (.named s) (add (length kept) (if variable 0 (.count g))))
+              use (if variable (HidVariable f real) (HidArray f (hid_keys_map ks ((MapEmpty int int))))))
+          (if (gt named (hid_keys_max))
+              (.why s "more keys than a keyboard has")
+              (hid_stored (.keyed (.named s named) keyed) (if (eq (bit_and flags 4) 4) (.taps rep2 (cons use (.taps rep2))) (.uses rep2 (cons use (.uses rep2))))))))))
+
+; How many usages, from the first, an array slot of f can say: those up
+; to its logical maximum, or to the greatest its bits hold. All, for a
+; range upside down, which hid_field refuses.
+(def hid_selectors ((f HidField)) int
+  (let (lmin (.lmin f) bits (if (lt lmin 0) (sub (.size f) 1) (.size f)))
+    (if (gt lmin (.lmax f)) 65536
+        (add 1 (sub (min (.lmax f) (sub (bit_shl 1 (min bits 32)) 1)) lmin)))))
+
+; A variable field's keys ks, with its last usage's for the controls past
+; its usages.
+(def hid_field_rest ((s HidScan) (g HidGlobals) (ks (list HidKey))) (list HidKey)
+  (if (is_empty (.spans s))
+      ks
+      (let (sp (head (.spans s)) p (if (lt (.page sp) 0) (.page g) (.page sp)))
+        (hid_keys_repeated (page_code (.table s) p (.hi sp)) (hid_spans_count (.spans s) 0) (.count g) ks))))
+
+; s with rep, unless it is past the packet.
+(def hid_stored ((s HidScan) (rep HidRep)) HidScan
+  (let (n (hid_nbytes rep (.ids s)) packet (.packet s))
+    (if (gt n packet)
+        (.why s (append "a report of " (append (digits n) (append " bytes is past the endpoint's " (digits packet)))))
+        (.reps s (hid_reps_put (.reps s) rep (nil HidRep))))))
+
+; A main item: an input is kept, a collection opened or closed, and an
+; output or a feature only ends the locals. A reserved one is refused.
+(def hid_main ((s HidScan) (tag int) (v int)) HidScan
+  (if (eq tag 8) (hid_clear (hid_input s v))
+      (or (eq tag 9) (eq tag 11)) (hid_clear s)
+      (eq tag 10) (hid_clear (.depth s (add (.depth s) 1)))
+      (not (eq tag 12)) (.why s "a main item is not handled")
+      (le (.depth s) 0) (.why s "end collection with none open")
+      (hid_clear (.depth s (sub (.depth s) 1)))))
+
+; ---------------------------------------------------------- global items
+
+; v, an item of len bytes, as a signed number.
+(def hid_signed ((v int) (len int)) int
+  (hid_signed_bits v (mul len 8)))
+
+; v, of bits bits, as a signed number.
+(def hid_signed_bits ((v int) (bits int)) int
+  (if (or (le bits 0) (ge bits 64)) v
+      (eq (bit_and (bit_shr v (sub bits 1)) 1) 1) (sub v (bit_shl 1 bits))
+      v))
+
+; A report id of v. 0 is reserved, and one past a byte has no place in a
+; report.
+(def hid_set_id ((s HidScan) (v int)) HidScan
+  (if (eq v 0) (.why s "a report id of 0")
+      (gt v 255) (.why s "a report id past one byte")
+      (.ids (.g s (.id (.g s) v)) true)))
+
+; Push: the globals saved.
+(def hid_push ((s HidScan)) HidScan
+  (if (ge (length (.stack s)) (hid_stack_max))
+      (.why s "global push past the stack")
+      (.stack s (cons (.g s) (.stack s)))))
+
+; Pop: the globals last saved, put back.
+(def hid_pop ((s HidScan)) HidScan
+  (if (is_empty (.stack s))
+      (.why s "global pop with none pushed")
+      (let (g (head (.stack s)) rest (tail (.stack s)))
+        (.stack (.g s g) rest))))
+
+; A global item. Tags 3 to 6, the physical range and the unit, are passed
+; over; a reserved one is refused.
+(def hid_global ((s HidScan) (tag int) (v int) (len int)) HidScan
+  (if (eq tag 0) (.g s (.page (.g s) v))
+      (eq tag 1) (.g s (.lmin (.g s) (hid_signed v len)))
+      (eq tag 2) (.g s (.lmaxu (.lmax (.g s) (hid_signed v len)) v))
+      (and (ge tag 3) (le tag 6)) s
+      (eq tag 7) (.g s (.size (.g s) v))
+      (eq tag 8) (hid_set_id s v)
+      (eq tag 9) (.g s (.count (.g s) v))
+      (eq tag 10) (hid_push s)
+      (eq tag 11) (hid_pop s)
+      (.why s "a global item is not handled")))
+
+; ----------------------------------------------------------- local items
+
+; A usage item's value v of len bytes as one word: the usage in its low
+; 16 bits, and above them 0, or, for a 32-bit item, whose high half is its
+; page, 1 more than that page.
+(def hid_usage_word ((v int) (len int)) int
+  (if (eq len 4) (add v 65536) v))
+
+; The span from word a to word b, of one page.
+(def hid_span ((a int) (b int)) HidSpan
+  (HidSpan (sub (bit_shr a 16) 1) (bit_and a 65535) (bit_and b 65535)))
+
+; s once an end of a usage range is told: with both, the range joins the
+; usages.
+(def hid_ranged ((s HidScan)) HidScan
+  (let (a (.umin s) b (.umax s))
+    (if (or (lt a 0) (lt b 0)) s
+        (not (eq (bit_shr a 16) (bit_shr b 16))) (.why s "a usage range across pages")
+        (gt a b) (.why s "a usage range upside down")
+        (.spans (.umin (.umax s -1) -1) (cons (hid_span a b) (.spans s))))))
+
+; Whether a local item of tag comes before a usage range begun is ended:
+; a usage, or the same end again.
+(def hid_range_cut ((s HidScan) (tag int)) bool
+  (let (a (ge (.umin s) 0) b (ge (.umax s) 0))
+    (or (and (eq tag 0) (or a b)) (or (and (eq tag 1) a) (and (eq tag 2) b)))))
+
+; A local item. A designator's and a string's, tags 3 to 5 and 7 to 9, are
+; passed over; a delimiter and a reserved one are refused.
+(def hid_local ((s HidScan) (tag int) (v int) (len int)) HidScan
+  (let u (hid_usage_word v len)
+    (if (hid_range_cut s tag) (.why s "a usage range with one end")
+        (eq tag 0) (.spans s (cons (hid_span u u) (.spans s)))
+        (eq tag 1) (hid_ranged (.umin s u))
+        (eq tag 2) (hid_ranged (.umax s u))
+        (eq tag 10) (.why s "a delimiter")
+        (or (eq tag 6) (gt tag 9)) (.why s "a local item is not handled")
+        s)))
+
+; ------------------------------------------------------- the descriptor
+
+; One short item of type, tag and value v, len bytes.
+(def hid_item ((s HidScan) (type int) (tag int) (v int) (len int)) HidScan
+  (if (eq type 0) (hid_main s tag v)
+      (eq type 1) (hid_global s tag v len)
+      (eq type 2) (hid_local s tag v len)
+      (.why s "a reserved item")))
+
+; The little-endian number of the len bytes of d at i, onto acc from
+; byte k.
+(def hid_le ((d (array int)) (i int) (len int) (k int) (acc int)) int
+  (if (ge k len) acc
+      (hid_le d i len (add k 1) (bit_or acc (bit_shl (array_get d (add i k)) (mul k 8))))))
+
+; The items of d from i, until one is refused.
+(def hid_scan ((s HidScan) (d (array int)) (i int)) HidScan
+  (if (or (ge i (array_len d)) (not (is_empty (.why s))))
+      s
+      (let (b (array_get d i)
+            long (eq b 254)
+            len (if (eq (bit_and b 3) 3) 4 (bit_and b 3))
+            next (hid_next d i len long))
+        (if (gt next (array_len d)) (.why s "an item runs past the descriptor")
+            long (.why s "a long item")
+            (hid_scan (hid_item s (bit_and (bit_shr b 2) 3) (bit_shr b 4) (hid_le d (add i 1) len 0 0) len) d next)))))
+
+; Where the item at i ends, a short one of len bytes, or a long one,
+; whose second byte is its data's length.
+(def hid_next ((d (array int)) (i int) (len int) (long bool)) int
+  (if (not long) (add i (add 1 len))
+      (ge (add i 1) (array_len d)) (add i 3)
+      (add i (add 3 (array_get d (add i 1))))))
+
+; Each report's fields in the descriptor's order.
+(def hid_reps_ordered ((rs (list HidRep)) (acc (list HidRep))) (list HidRep)
+  (if (is_empty rs) (rev acc)
+      (hid_reps_ordered (tail rs) (cons (.taps (.uses (head rs) (rev (.uses (head rs)))) (rev (.taps (head rs)))) acc))))
+
+; The map d describes, for an endpoint of packet bytes, or why it cannot
+; be used.
+(def hid_parse ((d (list int)) (packet int)) (Result HidMap (list int))
+  (if (le packet 0) ((Err HidMap (list int)) "no endpoint packet")
+      (is_empty d) ((Err HidMap (list int)) "empty report descriptor")
+      (gt (length d) (hid_desc_max)) ((Err HidMap (list int)) "a report descriptor is past 2048 bytes")
+      (hid_finish (hid_scan (hid_scan_new packet) (array_from d 0) 0))))
+
+; The map of a descriptor read to its end, or why not.
+(def hid_finish ((s HidScan)) (Result HidMap (list int))
+  (if (not (is_empty (.why s))) ((Err HidMap (list int)) (.why s))
+      (gt (.depth s) 0) ((Err HidMap (list int)) "a collection is not ended")
+      (and (.ids s) (gt (.bits (hid_reps_get (.reps s) 0)) 0))
+      ((Err HidMap (list int)) "a report id and a report with none")
+      (not (.keyed s)) ((Err HidMap (list int)) "no key it has a code for")
+      ((Ok HidMap (list int)) (HidMap (.ids s) (hid_reps_ordered (.reps s) (nil HidRep))))))
+
+; The map of bs, which the configuration said was len bytes. A transfer
+; that came short is refused, though what came might read as whole.
+(def hid_fetched ((bs (list int)) (len int) (packet int)) (Result HidMap (list int))
+  (if (lt (length bs) len)
+      ((Err HidMap (list int)) "a report descriptor shorter than the configuration said")
+      (hid_parse bs packet)))
+
+; ------------------------------------------------------- reports to keys
+
+; The value of control i of field f in report r, whose payload is past
+; off bits.
+(def hid_value ((f HidField) (r (array int)) (off int) (i int)) int
+  (let v (hid_bits r (add off (add (.bit f) (mul i (.size f)))) (.size f) 0 0)
+    (if (lt (.lmin f) 0) (hid_signed_bits v (.size f)) v)))
+
+; The size bits of r at bit, from bit k on, onto acc.
+(def hid_bits ((r (array int)) (bit int) (size int) (k int) (acc int)) int
+  (if (ge k size) acc
+      (let at (add bit k)
+        (hid_bits r bit size (add k 1)
+          (bit_or acc (bit_shl (bit_and (bit_shr (array_get r (div at 8)) (mod at 8)) 1) k))))))
+
+; Whether f gives v a meaning.
+(def hid_means ((f HidField) (v int)) bool
+  (and (ge v (.lmin f)) (le v (.lmax f))))
+
+; Code c onto the codes acc, unless it is none or there already.
+(def hid_code_onto ((c int) (acc (list int))) (list int)
+  (if (or (eq c 0) (any_eq c acc)) acc (cons c acc)))
+
+; The codes of ks whose controls of f are on, onto acc.
+(def hid_variable_codes ((f HidField) (ks (list HidKey)) (r (array int)) (off int) (acc (list int))) (list int)
+  (if (is_empty ks) acc
+      (let v (hid_value f r off (.at (head ks)))
+        (hid_variable_codes f (tail ks) r off
+          (if (and (not (eq v 0)) (hid_means f v)) (hid_code_onto (.code (head ks)) acc) acc)))))
+
+; The codes the slots of f name, from slot i, onto acc.
+(def hid_array_codes ((f HidField) (codes (Map int int)) (r (array int)) (off int) (i int) (acc (list int))) (list int)
+  (if (ge i (.count f)) acc
+      (let v (hid_value f r off i)
+        (hid_array_codes f codes r off (add i 1)
+          (if (not (hid_means f v)) acc
+              (match (map_get codes (sub v (.lmin f)))
+                ((None) acc)
+                ((Some c) (hid_code_onto c acc))))))))
+
+; The codes every field of us says are down, onto acc.
+(def hid_codes ((us (list HidUse)) (r (array int)) (off int) (acc (list int))) (list int)
+  (if (is_empty us) acc
+      (hid_codes (tail us) r off
+        (match (head us)
+          ((HidVariable f ks) (hid_variable_codes f ks r off acc))
+          ((HidArray f codes) (hid_array_codes f codes r off 0 acc))))))
+
+; The report of id among rs, or none.
+(def hid_rep_id ((rs (list HidRep)) (id int)) (Option HidRep)
+  (if (is_empty rs) ((None HidRep))
+      (eq (.id (head rs)) id) (Some (head rs))
+      (hid_rep_id (tail rs) id)))
+
+; ds with d in place of the one of its id, or at the end.
+(def hid_down_put ((ds (list HidDown)) (d HidDown) (acc (list HidDown))) (list HidDown)
+  (if (is_empty ds) (rev (cons d acc))
+      (eq (.id (head ds)) (.id d)) (rev_onto acc (cons d (tail ds)))
+      (hid_down_put (tail ds) d (cons (head ds) acc))))
+
+; Every code ds hold, once each, in their order, after the reversed acc.
+(def hid_all_down ((ds (list HidDown)) (acc (list int))) (list int)
+  (if (is_empty ds) (rev acc) (hid_all_down (tail ds) (hid_codes_onto (.codes (head ds)) acc))))
+
+; Each of cs onto acc, those there already passed over.
+(def hid_codes_onto ((cs (list int)) (acc (list int))) (list int)
+  (if (is_empty cs) acc (hid_codes_onto (tail cs) (hid_code_onto (head cs) acc))))
+
+; The keys of xs not in ys, each as a change to value; modifiers aside.
+(def hid_turned ((xs (list int)) (ys (list int)) (value int) (acc (list KeyChange))) (list KeyChange)
+  (if (is_empty xs) (rev acc)
+      (hid_turned (tail xs) ys value
+        (if (or (any_eq (head xs) ys) (any_eq (head xs) (modifier_codes))) acc (cons (KeyChange (head xs) value) acc)))))
+
+; The modifiers that changed, in the modifier byte's order.
+(def hid_mods_turned ((was (list int)) (now (list int)) (codes (list int)) (acc (list KeyChange))) (list KeyChange)
+  (if (is_empty codes) (rev acc)
+      (let (c (head codes) a (any_eq c was) b (any_eq c now))
+        (hid_mods_turned was now (tail codes) (if (eq a b) acc (cons (KeyChange c (if b 1 0)) acc))))))
+
+; The changes from the codes was to now, in the order a boot keyboard's
+; are told: keys let go, modifiers, keys pressed.
+(def hid_changes ((was (list int)) (now (list int))) (list KeyChange)
+  (append (hid_turned was now 0 (nil KeyChange))
+          (append (hid_mods_turned was now (modifier_codes) (nil KeyChange))
+                  (hid_turned now was 1 (nil KeyChange)))))
+
+; Each key of cs struck, a press and a release, onto the reversed acc.
+(def hid_struck ((cs (list int)) (acc (list KeyChange))) (list KeyChange)
+  (if (is_empty cs) (rev acc)
+      (hid_struck (tail cs)
+        (if (gt (head cs) 0) (cons (KeyChange (head cs) 0) (cons (KeyChange (head cs) 1) acc)) acc))))
+
+; What report changed of the keys k holds, and then the keys it struck, a key two reports hold being
+; let go once neither does. None, and what was held stays, for a report of
+; an id k has not, one shorter than its descriptor says, or a rollover.
+(def hid_step ((k HidKeys) (report (list int))) (Option HidStep)
+  (let (m (.map k) down (.down k) ids (.ids (.map k)))
+    (if (is_empty report)
+        ((None HidStep))
+        (match (hid_rep_id (.reps m) (if ids (head report) 0))
+          ((None) ((None HidStep)))
+          ((Some rep)
+            (if (lt (length report) (hid_nbytes rep ids))
+                ((None HidStep))
+                (let (r (array_from report 0)
+                      off (if ids 8 0)
+                      codes (rev (hid_codes (.uses rep) r off (nil int)))
+                      struck (hid_struck (rev (hid_codes (.taps rep) r off (nil int))) (nil KeyChange)))
+                  (if (any_eq (hid_rollover) codes)
+                      ((None HidStep))
+                      (let now (hid_down_put down (HidDown (.id rep) codes) (nil HidDown))
+                        (Some (HidStep (append (hid_changes (hid_all_down down (nil int)) (hid_all_down now (nil int))) struck)
+                                       (HidKeys m now))))))))))))
+
+; Every key k holds let go, as unplugging a boot keyboard does.
+(def hid_let_go ((k HidKeys)) (list KeyChange)
+  (hid_changes (hid_all_down (.down k) (nil int)) (nil int)))
+
+; ------------------------------------------------- in the configuration
+
+; The length of interface n's report descriptor, in its setting 0, from the HID class
+; descriptor after it in the configuration cfg; none if it has none, or
+; lists more than it has room for.
+(def hid_report_len ((cfg (list int)) (n int)) (Option int)
+  (hid_len_at cfg -1 n))
+
+; hid_report_len's loop: cfg from one of its descriptors on, iface the
+; interface it belongs to.
+(def hid_len_at ((cfg (list int)) (iface int) (n int)) (Option int)
+  (if (lt (length (take cfg 2)) 2)
+      ((None int))
+      (let (l (head cfg) t (nth cfg 1) d (take cfg (head cfg)))
+        (if (or (lt l 2) (lt (length d) l)) ((None int))
+            (and (eq t (usb_desc_hid)) (and (ge l 9) (eq iface n)))
+            (if (lt l (add 6 (mul 3 (nth d 5)))) ((None int)) (hid_class_at (drop d 6) (nth d 5)))
+            (hid_len_at (drop cfg l) (if (and (eq t (usb_desc_interface)) (ge l 9)) (if (eq (nth d 3) 0) (nth d 2) -1) iface) n)))))
+
+; The length of the report descriptor among the count class descriptors a
+; HID descriptor lists, its bytes ds from the first's type; or none.
+(def hid_class_at ((ds (list int)) (count int)) (Option int)
+  (if (or (le count 0) (lt (length ds) 3)) ((None int))
+      (eq (head ds) (usb_desc_report)) (Some (bit_or (nth ds 1) (bit_shl (nth ds 2) 8)))
+      (hid_class_at (drop ds 3) (sub count 1))))

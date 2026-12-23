@@ -105,6 +105,19 @@ requests waiting served 128 before another's, a volume's request after
 15 of another pid's writes, each request's cost, and the bound: a
 ninth request of a pid refused, and never a `close` or a notice.
 
+`report_test.l0`, beside `usb-hid`, reads report descriptors and the keys
+their reports press and let go. The G20S Pro's interface 2 is three
+reports, a keyboard of 9 bytes, one consumer usage and system power, and
+each button read there on Raspberry Pi OS is the Linux code `hid-input`
+gives, an unknown consumer usage dropped. A boot keyboard's descriptor
+agrees with the boot protocol's press and release. The other ways HID
+has of saying keys are each read: 32-bit usages, usages and ranges
+mixed, a last usage repeated, arrays of listed usages, signed and
+shifted logical ranges, values that mean nothing, a bit a key, and a key
+in two reports. Each reason to refuse a descriptor has a case. And
+`usb-hid_test.l0` hands such a keyboard's reports to the driver beside a
+boot keyboard's and mouse's, and unplugs it with keys held.
+
 Each case of `tests/e2e/` is a directory:
 - `etc/`, with its `inittab` and any other files;
 - `expected`, its standard output; or `pattern`, for output that
