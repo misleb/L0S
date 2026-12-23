@@ -49,6 +49,7 @@ move independently, so several can be active at once.
 | [0071](0071-ssh-client.md) An SSH client: a shell, a command and a file on another machine | Network | active | 8/10 | 0048 (met), 0047 | network.md, programs.md, testing.md |
 | [0075](0075-hid-report-descriptors.md) Keyboards that describe their reports: remotes and media keys | Pi 5 | active | 2/3 | – | devices.md, pi5.md, programs.md, testing.md |
 | [0076](0076-usb-input-holds-up.md) USB input that holds up: a lost answer, and keys on two keyboards | Pi 5 | idea | – | – | devices.md |
+| [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | idea | – | – | sound.md, display.md, pi5.md |
 
 ## Ready
 
