@@ -1,0 +1,206 @@
+# Slideshows
+
+`showoff` ([user/bin/showoff](../user/bin/showoff/showoff.l0)) plays a
+slideshow full screen: photographs one after another, with fades, pushes,
+captions, pans and zooms where the display driver serves them. The show is
+a folder on a volume, a **show bundle**, as ShowOff, an app for the Mac,
+writes one: its photographs are already fitted to the screen, and stored
+as raw pixels, so nothing is decoded or scaled here.
+
+It is a command, not an app of the desktop. It has no window, and is the
+display driver's one client, so it runs in place of `wm`, never beside
+it. No inittab of the demo or of the Pi 5 starts it. `make showoff` boots
+it on QEMU with a sample show ([below](#the-sample-show)).
+
+## The bundle
+
+```
+catalog.json                the shows, the screen they are for, their grid
+shows/ID/show.json          each show's manifest
+assets/xx/DIGEST.raw        the raw images both name
+```
+
+[format/showbundle.l0](../user/lib/format/showbundle.l0) and
+[format/showextras.l0](../user/lib/format/showextras.l0) read the JSON,
+with the program's `files.l0` opening the files. A field not named here is
+passed over. A file is refused if it is not JSON, is over its limit, nests
+deeper than 16, or gives an object the same field twice.
+
+An **asset's path** is `assets/xx/DIGEST.raw`: DIGEST 32 lowercase hex
+digits, `xx` its first two. A **show's ID** is 1 to 64 of `a` to `z`, `0`
+to `9` and `-`, and its manifest is at `shows/ID/show.json` and nowhere
+else. No other path is taken, so none leads out of the folder. That a
+file's contents have the digest it is named by is not checked: the CRCs in
+the image are.
+
+`catalog.json`, at most 256 KB:
+
+| Field | Meaning |
+|---|---|
+| `format`, `version` | `"showoff-catalog"`, 1 |
+| `screen` | `width` and `height`, the pixels every image is fitted to; the display's mode must be the same |
+| `selected` | the ID of the show that plays unless another is chosen |
+| `shows` | at most 1,000 of `{"id": ID, "show": PATH}`; the one played must be there once, by its own path |
+| `grid` | optional, the slideshows screen: `columns` and `rows` (1 to 32), `x`, `y`, `width` and `height` of the first tile, `stepX` and `stepY` from one to the next, and `pages`, the assets drawn behind them, one for each `columns * rows` shows |
+
+A grid's tiles must have 8 clear pixels round each, for the box that marks
+one. A grid that is wrong here is said, and the selected show plays; a
+page's image that cannot be read ends the player.
+
+`show.json`, at most 1 MB:
+
+| Field | Meaning |
+|---|---|
+| `format`, `version`, `id` | `"showoff-show"`, 1, the ID the catalog has |
+| `background` | `"#RRGGBB"`, the color round a photograph smaller than the screen |
+| `loop` | `true` or `false` |
+| `defaultDurationMs` | how long a slide without its own time is shown |
+| `transition` | how each slide comes unless it says |
+| `captionDelayMs` | how long into a slide its caption appears, and not before its transition has ended; 180 without it, and no captions at all if it is no such number. A slide that ends sooner shows none |
+| `items` | the slides, 1 to 5,000 |
+
+and each item:
+
+| Field | Meaning |
+|---|---|
+| `image` | the asset of its photograph |
+| `durationMs` | how long it is shown; 0, until a key |
+| `transition` | `{"kind": "cut"}`; `{"kind": "fade", "durationMs": MS}`; or `{"kind": "push", "durationMs": MS, "direction": D, "easing": "smooth"}`, D `left`, `right`, `up` or `down`; MS at most 10,000 |
+| `caption` | `{"image": ASSET, "x": X, "y": Y}`: an image with its text drawn in it, and where on the screen its top left goes, off the edge if it says so |
+| `panSource` | `{"image": ASSET, "from": VIEW, "to": VIEW, "durationMs": MS, "easing": "linear"}`: a larger photograph, and the part of it on the screen as the slide begins and once MS have gone, a VIEW being `x`, `y`, `width` and `height` in its pixels with at most two decimals. Views the size of the screen pan; others zoom |
+
+What is wrong in a field of the show, an `image` or a `durationMs` refuses
+the show, with why. What is wrong in a transition, caption or pan leaves
+only that out: the show's own transition, or a cut; no caption; the fitted
+photograph, still. An item's `kind` is not read: a video's `image` is a
+still picture of it, which is shown for the item's time, or for the show's
+`defaultDurationMs` if it gives none.
+
+## The raw images
+
+[format/rawimage.l0](../user/lib/format/rawimage.l0) reads both kinds. A
+header is a magic of 8 bytes and then 32-bit numbers, least significant
+byte first, the last of them the CRC-32 of the header before it. The
+pixels follow, rows from the top with nothing between them, and end the
+file. A side is 1 to 8,192 pixels, and the pixels at most 64 MiB.
+
+`GL0WRAW1`, packed pixels, a header of 48 bytes:
+
+| At | Number |
+|---|---|
+| 8 | 48 |
+| 12, 16 | width, height |
+| 20 | bytes from a row to the next: width * 4 |
+| 24 | 1, a photograph: blue, green, red, 255. 3, a caption: blue, green, red, alpha, the colors already multiplied by alpha |
+| 28 | 1, upright |
+| 32 | the pixels' bytes |
+| 36 | the pixels' CRC-32 |
+| 40 | a second CRC, not read here |
+| 44 | the header's CRC-32 |
+
+`GL0WRAW2`, NV12, a photograph's only, its width and height even, a header
+of 96 bytes. After the luma, a byte a pixel, comes the chroma, a pair Cb,
+Cr for each 2 by 2 pixels:
+
+| At | Number |
+|---|---|
+| 8 | 96 |
+| 12, 16 | width, height |
+| 20 to 40 | 1, NV12; 1, upright; 709, BT.709's matrix; 1, full range; 1, chroma centered between its pixels; 1, encoded as sRGB |
+| 44 to 64 | the luma: its offset in the file, 96; width; height; bytes a row, width; its bytes; its CRC-32 |
+| 68 to 88 | the chroma: its offset; width / 2; height / 2; bytes a row, width; its bytes; its CRC-32 |
+| 92 | the header's CRC-32 |
+
+## The player
+
+```
+showoff DIR [slides=N] [zero=MS] [serial=no] [end=restart|off]
+        [pans=whole|compare] [browse=no] [show=ID] [start=selected]
+```
+
+| Word | Meaning |
+|---|---|
+| `DIR` | the folder of `catalog.json`; waited for up to 20 s, while its volume is mounted |
+| `slides=N` | end once the Nth slide shown has had its time |
+| `zero=MS` | show a slide of duration 0 for MS instead |
+| `serial=no` | leave the serial line to a shell |
+| `end=restart`, `end=off` | restart the board, or stop it as Shut Down does, once the player ends, however it does |
+| `pans=whole`, `pans=compare` | pans by whole pixels, or every other slide's so; by 64ths of one otherwise, where the driver can |
+| `browse=no` | no slideshows screen |
+| `show=ID` | play that show at once |
+| `start=selected` | open the slideshows screen as if Enter were pressed on the selected show |
+
+It asks the driver what it can do ([The display](display.md)). With
+`stack` and `alpha`, slides fade and push and have captions; with `yuv`
+an NV12 photograph goes to the screen as it is, and with all three slides
+pan, by 64ths of a pixel with `fine`, and zoom with `resize`; with
+`background` the ground is the show's color. Without them slides are cut,
+uncaptioned and still, on black, and NV12 is made packed pixels here.
+
+Where the catalog has a grid and the driver serves `stack`, it opens on
+the **slideshows screen**: a page of the grid with a gold box on a tile.
+Enter plays the show boxed, and Esc from it comes back. Otherwise the
+selected show plays.
+
+Three photographs' buffers and three captions' are made once, 40 MiB and 2
+MB each, and shared with the driver: the slide on the screen, the one just
+left, which the driver may still be reading, and the next, read ahead.
+`owners.l0` keeps whose each is, by the driver's replies and `release`
+notices, and no byte is written to one that is not the player's.
+
+| Key | In a show | On the slideshows screen | In the menu |
+|---|---|---|---|
+| Right, a remote's Next, Page Down | next | Right: box right | |
+| Left, a remote's Previous, Page Up | the one before | Left: box left | |
+| Up, Down | next, the one before | box up, down | up, down |
+| Enter | next | play | choose |
+| Space, a remote's OK or Play/Pause | pause, and go on | OK, Play/Pause: play | OK: choose |
+| Esc, a remote's Back | the slideshows screen, if it opened the show (so does a remote's Home), or the menu | the menu | close it |
+| Q | end | end | end |
+
+The serial line takes the same as words, a line each: `next`, `prev`,
+`pause`, `quit`, `up`, `down`, `left`, `right`, `enter`, `esc`. The menu
+is Back to Raspberry Pi OS, which asks the Pi's firmware to boot its
+other system once and restarts, Restart, and Power off. Where the driver
+serves no `stack` there is no menu, and Esc ends the player.
+
+What it does it says on standard output, each line beginning `PLAYER `:
+the slides as they are read and shown, how late, each fade's frames and
+those missed, reckoned at 60 a second, and
+
+- `refused: K of N, FILE: WHY` for a photograph that is not what its
+  header says, or cannot be read: a CRC that is wrong, a file that ends
+  early or has more after its pixels, a size larger than the screen. It is
+  left out from then on, and the slide before stays up meanwhile;
+- `caption left out:` and `pan left out:` the same way, the slide shown
+  without;
+- `result: PASS`, status 0; `result: FAIL`, 1, a start that failed
+  included; `result: BLOCKED-SAFE`, 3, the driver having told no frame for
+  2 s, the screen then left as it is.
+
+## The sample show
+
+`make showoff` boots the player on QEMU, on a screen of 1920×1080, in
+place of the desktop ([demo/showoff/etc](../demo/showoff/etc/inittab)),
+with a show [tools/mkshow](../tools/mkshow) makes on a FAT32 disk,
+`build/showoff.img`: eight slides of color bars, one of a duration of 0,
+three of them damaged on purpose, a CRC, an end cut short and a byte too
+many. The five others go round until Q. `tests/showoff.sh`
+([testing.md](testing.md)) plays the same show.
+
+## Limits
+
+- **On QEMU slides are cut**, with no captions, pans, slideshows screen or
+  menu, and on black whatever `background` says: `virtio-gpu` lists none
+  of the abilities they need, and no other driver here lists them yet.
+  What is asked of a driver that does is tested on the host.
+- **A photograph of 1920×1080, 3 MB, takes some 7 s to read on QEMU**, so
+  slides there come later than their times. The player says how much.
+- **No start on a screen 4096 wide by 2160** where the driver has no
+  `yuv`: a photograph's buffer there would be past the 64 MiB a process
+  can share at once, and the player says so and ends.
+- **Videos are not played**: their still pictures are.
+- **One size of screen.** A show for another size than the display's mode
+  is refused, not scaled.
+- **Nothing tells of a volume mounted**, so the folder is looked for every
+  100 ms.

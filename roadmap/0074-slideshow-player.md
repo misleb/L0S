@@ -1,6 +1,6 @@
 # 0074: A slideshow player, with a sample show, on QEMU
 
-Track: Display · Status: ready · Needs: 0073 (met) · Spec: slideshow.md (new), display.md, programs.md, testing.md, README.md
+Track: Display · Status: done · Needs: 0073 (met) · Spec: slideshow.md (new), display.md, programs.md, testing.md, README.md
 
 ## Why
 
@@ -45,12 +45,12 @@ its still picture.
 
 ## Steps
 
-- [ ] **The files a show is made of**, as libraries in
+- [x] **The files a show is made of**, as libraries in
   `user/lib/format/`, pure, reading bytes they are given: raw images,
   packed and NV12, and the catalog and manifest, with the limits each is
   held to and their tests. They open no file; that is the player's. They
   keep their magics, `GL0WRAW1` and `GL0WRAW2`, which ShowOff writes.
-- [ ] **`showoff`**, `user/bin/showoff/`: opening a show's files, the
+- [x] **`showoff`**, `user/bin/showoff/`: opening a show's files, the
   slides, the slideshows screen, the menu, the keyboard and the serial
   line, and the buffers' ownership, with their tests and the fixture
   show they read. The five e2e cases' expected output with it, each
@@ -58,10 +58,10 @@ its still picture.
   `mkinitramfs` refuses past `INITRAMFS_MAX`. Written as L0S is on the
   way in: a start that fails gives 1, and each of its three short sleeps
   is a wait on a port or a name, or says why it cannot be.
-- [ ] **The sample show**, `tools/mkshow`, in Python with nothing to
+- [x] **The sample show**, `tools/mkshow`, in Python with nothing to
   install, and `make showoff`: the show on a FAT32 disk image, an
   initramfs whose `inittab` starts the player, and QEMU.
-- [ ] **The screen test**, `tests/showoff.sh`, in `SCREEN_TESTS`.
+- [x] **The screen test**, `tests/showoff.sh`, in `SCREEN_TESTS`.
 
 ## Spec changes
 
@@ -82,3 +82,15 @@ its still picture.
   was built over L0S at `418e9ce` with 0073's protocol additions, and
   played the sample show on QEMU to `PLAYER result: PASS`, five slides
   shown and three refused.
+- 2026-12-23: the four steps in, in one change, its place in L0S agreed.
+  What was not needed here was left behind: the clips' schedule and
+  reader, and a few functions only the tests used. `show.json` and
+  `catalog.json` are read by libraries of their own, `showbundle.l0` and
+  `showextras.l0`, the second for what is left out, not refused, when it
+  is wrong. The three sleeps stay, each saying why: the kernel tells
+  nobody of a mount, nor that another process's queue has room, and a
+  buffer's release is told to a port a show is reading. `showoff` is 471
+  KB, and the demo's initramfs goes from 21.6 to 22.1 MB, of the 50.3
+  `INITRAMFS_MAX` allows. `virtio-gpu` serves no `background` either, so
+  a slide smaller than the screen lies on black on QEMU, which the spec's
+  limits now say and `tests/showoff.sh` checks.

@@ -1,0 +1,213 @@
+; rawimage.l0 -- the raw images a show is made of (spec/slideshow.md):
+; GL0WRAW1, packed pixels, a photograph's or a caption's, and GL0WRAW2,
+; NV12, a photograph's. Either is a header and then one or two planes of
+; rows. Read here from bytes, purely: a header's every number is checked
+; before a pixel is taken; where each plane goes in a buffer, which piece
+; of the file goes where in it, and whether a plane came whole. Whoever
+; links this does the reading and the copying. The headers' numbers are
+; 32-bit, least significant byte first, and the CRCs are crc32.l0's.
+; Linked with crc32.l0, as RAWIMAGE in the Makefile.
+
+; ---------------------------------------------------------------- limits
+
+; The widest or tallest image taken, in pixels.
+(def raw_max_side () int 8192)
+
+; The most bytes of pixels a file may have: 64 MiB, the most that can be
+; shared at once.
+(def raw_max_payload () int 67108864)
+
+; The bytes a row is rounded up to in a buffer.
+(def row_round () int 32)
+
+; n rounded up to a multiple of k.
+(def round_up ((n int) (k int)) int (mul (div (add n (sub k 1)) k) k))
+
+; -------------------------------------------------------------- pictures
+
+; A plane: how many bytes a row has and how many rows there are, where its
+; first row goes in the buffer, how far apart the rows are there, and the
+; CRC-32 of its bytes.
+(data Plane (Plane (row int) (rows int) (at int) (pitch int) (crc int)))
+
+; A picture: its size in pixels, whether it is NV12, how long the file's
+; header is, and its planes. A packed one's second plane has no rows.
+(data Picture (Picture (w int) (h int) (yuv bool) (head int) (a Plane) (b Plane)))
+
+; The second plane of a picture that has one.
+(def plane_none () Plane (Plane 1 0 0 1 0))
+
+; GL0WRAW1's header length, and GL0WRAW2's.
+(def packed_head () int 48)
+(def planar_head () int 96)
+
+; GL0WRAW1's pixel formats: b, g, r, 255; and b, g, r, a, the colors
+; already multiplied by a, a caption's.
+(def raw_opaque () int 1)
+(def raw_premult () int 3)
+
+; How many bytes of a file starting with b are needed to know its picture:
+; 8 for the magic, then the header.
+(def picture_need ((b bytes)) int
+  (if (lt (bytes_len b) 8) 8
+      (is_planar b) (planar_head)
+      (packed_head)))
+
+; Whether b starts with GL0WRAW2's magic.
+(def is_planar ((b bytes)) bool
+  (and (ge (bytes_len b) 8) (bytes_is_at b 0 "GL0WRAW2")))
+
+; The photograph the file starting with b holds, placed in a buffer from
+; byte base, or why not; b has picture_need's bytes unless the file is
+; shorter.
+(def picture_of ((b bytes) (base int)) (Result Picture (list int))
+  (if (is_planar b) (planar_of b base) (packed_of b base (raw_opaque))))
+
+; The caption the file starting with b holds, or why not. It goes at its
+; buffer's start, which has room bytes. That no color is over its a is
+; not checked.
+(def caption_of ((b bytes) (room int)) (Result Picture (list int))
+  (match (packed_of b 0 (raw_premult))
+    ((Err why) ((Err Picture (list int)) why))
+    ((Ok p)
+      (if (gt (picture_end p) room)
+          ((Err Picture (list int)) (append (picture_size p) " is larger than the room for a caption"))
+          ((Ok Picture (list int)) p)))))
+
+; Picture p's size in words.
+(def picture_size ((p Picture)) (list int)
+  (append (digits (.w p)) (append "x" (digits (.h p)))))
+
+; The bytes of a buffer p fills, from the buffer's start.
+(def picture_end ((p Picture)) int
+  (max (plane_end (.a p)) (if (.yuv p) (plane_end (.b p)) 0)))
+
+; Where plane pl ends in its buffer.
+(def plane_end ((pl Plane)) int (add (.at pl) (mul (.pitch pl) (.rows pl))))
+
+; ---------------------------------------------------------------- packed
+
+; The GL0WRAW1 picture b's header says, its pixels in format f, or the
+; first rule it breaks.
+(def packed_of ((b bytes) (base int) (f int)) (Result Picture (list int))
+  (let why (packed_why b f)
+    (if (not (is_empty why)) ((Err Picture (list int)) why)
+        (let (w (le_u32 b 12) h (le_u32 b 16) row (mul w 4))
+          ((Ok Picture (list int))
+            (Picture w h false (packed_head)
+              (Plane row h base (round_up row (row_round)) (le_u32 b 36))
+              (plane_none)))))))
+
+; What is wrong with b as a GL0WRAW1 header of format f, or empty: first
+; what says it is one, then its fields.
+(def packed_why ((b bytes) (f int)) (list int)
+  (if (lt (bytes_len b) (packed_head)) (short_why b (packed_head))
+      (not (bytes_is_at b 0 "GL0WRAW1")) "not a raw image: bad magic"
+      (not (eq (le_u32 b 8) (packed_head))) (head_why b (packed_head))
+      (not (eq (le_u32 b 44) (crc32 b 0 44))) "the header's CRC is wrong"
+      (packed_fields_why b f (le_u32 b 12) (le_u32 b 16))))
+
+; What is wrong with the fields of a w by h packed picture's header b, its
+; CRC right, or empty. The CRC at 40, of the pixels without padding, is
+; the payload's own here, as a show's rows have none, and is not read.
+(def packed_fields_why ((b bytes) (f int) (w int) (h int)) (list int)
+  (let (sides (sides_why w h) row (mul w 4) n (le_u32 b 32))
+    (if (not (is_empty sides)) sides
+        (not (eq (le_u32 b 20) row)) (append "the rows are " (append (digits (le_u32 b 20)) (append " bytes apart, not width * 4, " (digits row))))
+        (not (eq (le_u32 b 24) f)) (append "pixel format " (append (digits (le_u32 b 24)) (append ", not " (digits f))))
+        (not (eq (le_u32 b 28) 1)) (append "orientation " (append (digits (le_u32 b 28)) ": only 1, upright"))
+        (gt n (raw_max_payload)) "the pixels are over 64 MiB"
+        (not (eq n (mul row h))) (append "the pixels are " (append (digits n) (append " bytes, not " (digits (mul row h)))))
+        "")))
+
+; Why b, too short for a header of n bytes, is refused.
+(def short_why ((b bytes) (n int)) (list int)
+  (append "short header: " (append (digits (bytes_len b)) (append " of " (append (digits n) " bytes")))))
+
+; Why b, whose header says another length than n, is refused.
+(def head_why ((b bytes) (n int)) (list int)
+  (append "header length " (append (digits (le_u32 b 8)) (append ", not " (digits n)))))
+
+; What is wrong with a picture's sides, or empty.
+(def sides_why ((w int) (h int)) (list int)
+  (if (or (lt w 1) (gt w (raw_max_side))) (append "width " (append (digits w) " out of 1 to 8192"))
+      (or (lt h 1) (gt h (raw_max_side))) (append "height " (append (digits h) " out of 1 to 8192"))
+      ""))
+
+; ------------------------------------------------------------------ NV12
+
+; The GL0WRAW2 picture b's header says, or the first rule it breaks. Its
+; second plane starts on a page of its own.
+(def planar_of ((b bytes) (base int)) (Result Picture (list int))
+  (let why (planar_why b)
+    (if (not (is_empty why)) ((Err Picture (list int)) why)
+        (let (w (le_u32 b 12) h (le_u32 b 16) ys (round_up w (row_round)) crow (le_u32 b 80))
+          ((Ok Picture (list int))
+            (Picture w h true (planar_head)
+              (Plane w h base ys (le_u32 b 64))
+              (Plane crow (le_u32 b 76) (add base (round_up (mul ys h) (page_size))) (round_up crow (row_round)) (le_u32 b 88))))))))
+
+; What is wrong with b as a GL0WRAW2 header, or empty: first what says it
+; is one, then its fields.
+(def planar_why ((b bytes)) (list int)
+  (if (lt (bytes_len b) (planar_head)) (short_why b (planar_head))
+      (not (eq (le_u32 b 8) (planar_head))) (head_why b (planar_head))
+      (not (eq (le_u32 b 92) (crc32 b 0 92))) "the header's CRC is wrong"
+      (planar_fields_why b (le_u32 b 12) (le_u32 b 16))))
+
+; What is wrong with the fields of a w by h photograph's header b, its CRC
+; right, or empty.
+(def planar_fields_why ((b bytes) (w int) (h int)) (list int)
+  (let (sides (sides_why w h) cw (div (add w 1) 2) ch (div (add h 1) 2))
+    (if (not (is_empty sides)) sides
+        (not (eq (le_u32 b 20) 1)) "unsupported layout: only NV12"
+        (not (eq (le_u32 b 24) 1)) "unsupported orientation: only upright"
+        (not (eq (le_u32 b 28) 709)) "unsupported matrix: only BT.709"
+        (not (eq (le_u32 b 32) 1)) "unsupported range: only full"
+        (not (eq (le_u32 b 36) 1)) "unsupported chroma siting: only centered"
+        (not (eq (le_u32 b 40) 1)) "unsupported source encoding: only sRGB"
+        (not (and (eq (le_u32 b 48) w) (eq (le_u32 b 52) h))) "the luma's size is not the photograph's"
+        (not (and (eq (le_u32 b 72) cw) (eq (le_u32 b 76) ch))) "the chroma's size is not half the photograph's"
+        (not (and (eq (le_u32 b 56) w) (eq (le_u32 b 80) (mul 2 cw)))) "the rows have padding"
+        (not (eq (le_u32 b 60) (mul w h))) "the luma's length is wrong"
+        (not (eq (le_u32 b 84) (mul (mul 2 cw) ch))) "the chroma's length is wrong"
+        (gt (add (le_u32 b 60) (le_u32 b 84)) (raw_max_payload)) "the pixels are over 64 MiB"
+        (not (eq (le_u32 b 44) (planar_head))) "the luma's offset is wrong"
+        (not (eq (le_u32 b 68) (add (planar_head) (le_u32 b 60)))) "the chroma's offset is wrong"
+        "")))
+
+; --------------------------------------------------------------- copying
+
+; Bytes i up to j of a piece of a file, copied to a buffer from dest.
+(data RawSeg (RawSeg (i int) (j int) (dest int)))
+
+; How far into a file's planes a load is: the plane, 0 or 1, or 2 past
+; both; the bytes of it so far; and their CRC, not yet turned over.
+(data Stream (Stream (plane int) (off int) (crc int)))
+
+; The start of a file's first plane.
+(def stream_new () Stream (Stream 0 0 4294967295))
+
+; The plane s is in.
+(def stream_plane ((p Picture) (s Stream)) Plane (if (eq (.plane s) 0) (.a p) (.b p)))
+
+; The bytes left of the plane s is in; 0 past both.
+(def stream_left ((p Picture) (s Stream)) int
+  (if (gt (.plane s) 1) 0
+      (let pl (stream_plane p s) (sub (mul (.row pl) (.rows pl)) (.off s)))))
+
+; s past every plane it has all of, or why not: a CRC that is wrong.
+(def stream_settled ((p Picture) (s Stream)) (Result Stream (list int))
+  (if (or (gt (.plane s) 1) (gt (stream_left p s) 0)) ((Ok Stream (list int)) s)
+      (and (gt (.off s) 0) (not (eq (bit_xor (.crc s) 4294967295) (.crc (stream_plane p s)))))
+      ((Err Stream (list int)) (if (eq (.plane s) 0) "the first plane's CRC is wrong" "the second plane's CRC is wrong"))
+      (stream_settled p (Stream (add (.plane s) 1) 0 4294967295))))
+
+; The copies bytes i up to j of a piece make, its first byte byte off of
+; plane pl: each row's part to its place, onto acc, the last first.
+(def plane_segs ((pl Plane) (off int) (i int) (j int) (acc (list RawSeg))) (list RawSeg)
+  (if (ge i j) acc
+      (eq (.row pl) (.pitch pl)) (cons (RawSeg i j (add (.at pl) off)) acc)
+      (let (col (mod off (.row pl)) n (min (sub j i) (sub (.row pl) col)))
+        (plane_segs pl (add off n) (add i n) j
+          (cons (RawSeg i (add i n) (add (.at pl) (add (mul (div off (.row pl)) (.pitch pl)) col))) acc)))))

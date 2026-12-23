@@ -1,0 +1,248 @@
+; reading.l0 -- the next photograph, and its caption, read ahead a message
+; at a time and handed to the driver.
+
+; How many reads are asked of the file server at once, each of a message;
+; and how many replies nobody wants may be on their way before more is
+; asked. Together they are fewer than the 8 requests fs lets a process have
+; waiting: it refuses one past them at once, before it answers the others,
+; and replies are told apart only by their order.
+(def reads_ahead () int 4)
+(def stale_most () int 3)
+
+; l said, or, as a pan moves, kept to be said after it.
+(def play_says ((p Play) (l (list int))) Play
+  (if (play_moving p (clock_ns)) (play_noted p l) (let z (told (cons l (nil (list int)))) p)))
+
+; ------------------------------------------------------------------ reading
+
+; Item k's pan; none if it has none, or it cannot be shown.
+(def pan_of ((e Env) (p Play) (k int)) PanRef
+  (if (map_has (.nopan p) k) (pan_ref_none) (array_get (.pans (.x e)) k)))
+
+; The reading of item k begun, into an empty buffer: its pan's photograph,
+; if it has one, or its fitted one.
+(def play_begun ((e Env) (p Play) (k int)) Play
+  (if (gt (length (.stale p)) (stale_most)) (play_waited e p (clock_ns))
+      (let (i (set_to_load (.pool p) (.held p) 0) ref (pan_of e p k) pans (not (is_empty (.path ref))))
+        (match (pool_load (.pool p) i k)
+          ((PoolRefused q why) (play_over (.pool p q) 1 why))
+          ((PoolGranted q)
+            (play_opening e (.pool p q) (Load k i -1 0 (bytes_from_list (nil int)) ((None Picture)) (stream_new) (clock_ns) ((None Picture)) pans)
+              (if pans (.path ref) (nth (.assets (.show e)) k))))))))
+
+; The file at path asked to be opened for l, which nothing has been asked
+; for yet.
+(def play_opening ((e Env) (p Play) (l Load) (path (list int))) Play
+  (if (fs_asked e (fs_open_body path)) (.load p (Some (.out l 1)))
+      (play_unread e p l "the file server took no request")))
+
+; Whether the file server took request body, its reply to come on e's port.
+(def fs_asked ((e Env) (body (list int))) bool
+  (match (port_send (.fsp e) (request (.rd e) body))
+    ((Sent) true)
+    ((SendNoPort) false)
+    ((SendFull) false)
+    ((SendTooBig) false)))
+
+; More of l's file asked for, if it is open and few enough reads are on
+; their way; or a message waited for.
+(def play_piece ((e Env) (p Play) (l Load) (now int)) Play
+  (if (or (lt (.h l) 0) (or (ge (.out l) (reads_ahead)) (gt (length (.stale p)) (stale_most)))) (play_waited e p now)
+      (fs_asked e (fs_read_body (.h l) (fs_read_most))) (.load p (Some (.out l (add (.out l) 1))))
+      (play_unread e p l "the file server took no request")))
+
+; p with nothing being read: l's file closed, and its replies still to come
+; not wanted. The file server answers in the order it is asked.
+(def load_left ((e Env) (p Play) (l Load)) Play
+  (let (z (if (lt (.h l) 0) 0 (fs_close_told (.fsp e) (.h l)))
+        late (stale_for (lt (.h l) 0) (.out l) (nil bool)))
+    (.load (.stale p (append (.stale p) late)) ((None Load)))))
+
+; n replies nobody wants, an open's or reads', before acc.
+(def stale_for ((open bool) (n int) (acc (list bool))) (list bool)
+  (if (le n 0) acc (stale_for open (sub n 1) (cons open acc))))
+
+; The file server's reply m taken in: one nobody wants, its file closed if
+; it opened one; or the next of what is being read.
+(def play_replied ((e Env) (p Play) (m Message)) Play
+  (match (fs_read_of m)
+    ((FsRead w b i j)
+      (if (not (is_empty (.stale p)))
+          (let z (if (and (head (.stale p)) (ge w 0)) (fs_close_told (.fsp e) w) 0) (.stale p (tail (.stale p))))
+          (match (.load p)
+            ((None) p)
+            ((Some l0)
+              (let l (.out l0 (sub (.out l0) 1))
+                (if (lt w 0) (play_unread e p l (append (if (lt (.h l) 0) "cannot open: code " "read failed: code ") (digits w)))
+                    (lt (.h l) 0) (.load p (Some (.h l w)))
+                    (eq w 0) (play_file_over e p l)
+                    (match (load_put e l (bytes_slice b i j))
+                      ((Err why) (play_unread e p l why))
+                      ((Ok l2) (.load p (Some l2))))))))))))
+
+; l's file has ended: the photograph or the caption given to the driver, if
+; it is all there.
+(def play_file_over ((e Env) (p Play) (l Load)) Play
+  (match (.pic l)
+    ((None) (play_unread e p l "the file ends within its header"))
+    ((Some pic)
+      (if (lt (.plane (.st l)) 2) (play_unread e p l "the file ends early")
+          (load_cap l) (play_cap_given e p l pic)
+          (play_given e p l pic)))))
+
+; l with b, the next bytes of its file, put in place; or why not. Until the
+; header is whole they are kept.
+(def load_put ((e Env) (l Load) (b bytes)) (Result Load (list int))
+  (match (.pic l)
+    ((Some pic) (load_put_at e l pic b 0))
+    ((None)
+      (let (all (bytes_concat (cons (.head l) (cons b (nil bytes)))) room (mul (.pages (slide_mem e (.slot l) false)) (page_size)))
+        (if (lt (bytes_len all) (picture_need all)) ((Ok Load (list int)) (.head l all))
+            (match (if (load_cap l) (caption_of all (cap_room)) (picture_of all (nv12_base e all)))
+              ((Err why) ((Err Load (list int)) why))
+              ((Ok pic)
+                (let why (if (load_cap l) "" (.pan l) (pan_show_why (.pan (array_get (.pans (.x e)) (.k l))) pic (.w e) (.h e) room) (picture_why pic (.w e) (.h e)))
+                  (if (is_empty why) (load_put_at e (.pic l (Some pic)) pic all (.head pic))
+                      ((Err Load (list int)) why))))))))))
+
+; l, whose picture is pic, with bytes i on of b put in place, or why not.
+(def load_put_at ((e Env) (l Load) (pic Picture) (b bytes) (i int)) (Result Load (list int))
+  (match (piece_put (slot_q e (.slot l) (load_cap l)) (.t e) pic (.st l) b i)
+    ((Err why) ((Err Load (list int)) why))
+    ((Ok st) ((Ok Load (list int)) (.st l st)))))
+
+; Where slot i's photograph's bytes go, or its caption's if cap.
+(def slot_q ((e Env) (i int) (cap bool)) IoRegion (.q (slide_mem e i cap)))
+
+; Set i's photograph, or its caption when cap.
+(def slide_mem ((e Env) (i int) (cap bool)) Mem
+  (array_get (if cap (.caps (.slides e)) (.photos (.slides e))) i))
+
+; Where in a buffer the planes of a file starting with b go: at the start,
+; or, NV12 that is converted here, past the packed pixels it becomes.
+(def nv12_base ((e Env) (b bytes)) int
+  (if (or (.yuv e) (not (eq (picture_need b) (planar_head)))) 0 (packed_bytes (.w e) (.h e))))
+
+; Bytes i on of piece b of picture pic put in q where they go, from s0 on;
+; or why not: a plane's CRC, or bytes past the last. A plane just filled is
+; checked at once.
+(def piece_put ((q IoRegion) (t (array int)) (pic Picture) (s0 Stream) (b bytes) (i int)) (Result Stream (list int))
+  (match (stream_settled pic s0)
+    ((Err why) ((Err Stream (list int)) why))
+    ((Ok s)
+      (let n (min (sub (bytes_len b) i) (stream_left pic s))
+        (if (ge i (bytes_len b)) ((Ok Stream (list int)) s)
+            (eq n 0) ((Err Stream (list int)) "bytes after the last plane")
+            (let (z (segs_put q b (plane_segs (stream_plane pic s) (.off s) i (add i n) (nil RawSeg)))
+                  c (crc32_from t b i (add i n) (.crc s)))
+              (piece_put q t pic (Stream (.plane s) (add (.off s) n) c) b (add i n))))))))
+
+; Each copy of ss made from b into q: 0.
+(def segs_put ((q IoRegion) (b bytes) (ss (list RawSeg))) int
+  (if (is_empty ss)
+      0
+      (match (head ss)
+        ((RawSeg i j dest) (let z (put_bytes_range q dest b i j) (segs_put q b (tail ss)))))))
+
+; Whether l is reading its item's caption.
+(def load_cap ((l Load)) bool (match (.photo l) ((None) false) ((Some pic) true)))
+
+; The reading l given up, and why: its slide left out, or only its caption
+; or its pan.
+(def play_unread ((e Env) (p0 Play) (l Load) (why (list int))) Play
+  (let p (load_left e p0 l)
+    (match (.photo l)
+      ((None) (if (.pan l) (play_pan_refused e p l why) (play_refused e p (.k l) (.slot l) why)))
+      ((Some pic) (play_uncaptioned e p (.k l) (.slot l) pic (.t0 l) why)))))
+
+; The reading l of a pan's photograph given up, and why: its slide's fitted
+; photograph is read instead.
+(def play_pan_refused ((e Env) (p Play) (l Load) (why (list int))) Play
+  (let p1 (play_says p (append "pan left out: " (append (item_text e (.k l)) (append ": " why))))
+    (play_emptied (.nopan p1 (map_put (.nopan p1) (.k l) true)) (.slot l))))
+
+; Item k ready without its caption, and why said.
+(def play_uncaptioned ((e Env) (p Play) (k int) (i int) (pic Picture) (t0 int) (why (list int))) Play
+  (play_readied e (play_says p (append "caption left out: " (append (item_text e k) (append ": " why)))) k i pic (NoCap) t0))
+
+; Item k, loading into slot i, refused: said, its buffer empty again, and
+; left out from now on. A move that wanted it goes on past it.
+(def play_refused ((e Env) (p0 Play) (k int) (i int) (why (list int))) Play
+  (let (p (play_emptied (play_says p0 (append "refused: " (append (item_text e k) (append ": " why)))) i)
+        n (.refused (.c p))
+        p1 (.c p (.refused (.c p) (add n 1)))
+        p2 (.bad p1 (map_put (.bad p1) k true)))
+    (if (eq (.want p2) k) (play_past e p2 k) p2)))
+
+; The item wanted, k, cannot be shown: the next in the same direction is
+; wanted instead. With none left, the show ends, or stays where it is if
+; the move was back.
+(def play_past ((e Env) (p Play) (k int)) Play
+  (let next (item_after k (.dir p) (.n e) (.loop (.show e)) (.bad p))
+    (if (ge next 0) (.want p next)
+        (lt (.cur p) 0) (play_over p 1 "no photograph of the show could be shown")
+        (eq (.dir p) 1) (play_over p 0 "the show's end")
+        (.want p -1))))
+
+; l's photograph, read whole, given to the driver as its slot's buffer; then
+; its caption's reading begun, if it has one and the display shows them.
+(def play_given ((e Env) (p0 Play) (l Load) (pic Picture)) Play
+  (let (p (load_left e p0 l)
+        k (.k l)
+        i (.slot l)
+        why (buffer_given e (photo_id i) (slide_mem e i false) pic)
+        ref (array_get (.caps (.x e)) k))
+    (if (not (is_empty why)) (if (.pan l) (play_pan_refused e p l why) (play_refused e p k i why))
+        (or (not (.fades e)) (is_empty (.path ref))) (play_readied e p k i pic (NoCap) (.t0 l))
+        (play_opening e p (Load k i -1 0 (bytes_from_list (nil int)) ((None Picture)) (stream_new) (.t0 l) (Some pic) false) (.path ref)))))
+
+; l's caption, read whole, given to the driver as its slot's, and its slide
+; ready.
+(def play_cap_given ((e Env) (p0 Play) (l Load) (c Picture)) Play
+  (let (p (load_left e p0 l)
+        k (.k l)
+        i (.slot l)
+        m (slide_mem e i true)
+        ref (array_get (.caps (.x e)) k)
+        photo (match (.photo l) ((Some pic) pic) ((None) c))
+        why (display_premult_at (.d e) (cap_id i) (.w c) (.h c) (div (.pitch (.a c)) 4) (.there m) (.pages m)))
+    (if (is_empty why)
+        (play_readied e p k i photo (CapAt (.w c) (.h c) (.x ref) (.y ref)) (.t0 l))
+        (play_uncaptioned e p k i photo (.t0 l) why))))
+
+; Item k, in slot i, ready to be shown: photograph pic and caption cap, its
+; reading begun at t0.
+(def play_readied ((e Env) (p Play) (k int) (i int) (pic Picture) (cap Cap) (t0 int)) Play
+  (match (pool_loaded (.pool p) i true)
+    ((PoolRefused q why) (play_over (.pool p q) 1 why))
+    ((PoolGranted q)
+      (let (ns (sub (clock_ns) t0)
+            l (join_with "" (cons "read: " (cons (item_text e k) (cons ", " (cons (picture_text pic) (cons (match cap ((NoCap) "") ((CapAt w h x y) ", a caption"))
+                (cons " in " (cons (ms_text ns) (nil (list int))))))))))
+            c (.c p)
+            c2 (.load_sum (.load_max (.loads c (add (.loads c) 1)) (max (.load_max c) ns)) (add (.load_sum c) ns)))
+        (.c (.ready (.load (.pool (play_says p l) q) ((None Load))) (Some (Ready k i pic cap))) c2)))))
+
+; Picture pic, in mem, given to the driver as buffer id: empty, or why not.
+; The driver cleans the pages out of the caches each time it is given them.
+(def buffer_given ((e Env) (id int) (mem Mem) (pic Picture)) (list int)
+  (let (a (.a pic) b (.b pic) stride (round_up (.w pic) 8))
+    (if (not (.yuv pic)) (display_buffer_at (.d e) id (.w pic) (.h pic) (div (.pitch a) 4) (.there mem) (.pages mem))
+        (.yuv e)
+        (match (display_ask (.d e) (nv12_request (Nv12Buffer id (.w pic) (.h pic) (.va mem) (.pages mem) (.pitch a) (.pitch b) (.at b)) (.there mem)))
+          ((Reply d r) (reply_error r)))
+        (let z (rows_converted (.q mem) pic (mul stride 4) 0)
+          (display_buffer_at (.d e) id (.w pic) (.h pic) stride (.there mem) (.pages mem))))))
+
+; Rows y on of NV12 picture pic in q made packed at its start, pitch bytes
+; apart: 0.
+(def rows_converted ((q IoRegion) (pic Picture) (pitch int) (y int)) int
+  (if (ge y (.h pic))
+      0
+      (let (a (.a pic)
+            b (.b pic)
+            ys (get_bytes_in q (add (.at a) (mul y (.pitch a))) (.row a))
+            cs (get_bytes_in q (add (.at b) (mul (div y 2) (.pitch b))) (.row b))
+            row (bytes_from_list (rgb_row ys cs (sub (.w pic) 1) (nil int)))
+            z (put_bytes_range q (mul y pitch) row 0 (bytes_len row)))
+        (rows_converted q pic pitch (add y 1)))))

@@ -39,6 +39,7 @@ only so far. A goal that lifts a limit links to it.
 | [desktop.md](desktop.md) | The compositor `wm`: buffers and layers, the compositor protocol, the top bar, the status menu, screenshots, the launcher, frames, input; a large screen at scale 2 |
 | [toolkit.md](toolkit.md) | The toolkit in `user/lib/ui`: its files, the Elm-style loop, scrolling, entries, the HIG as encoded |
 | [display.md](display.md) | The display protocol, `virtio-gpu`'s 2D and 3D modes, shaped layers and batched damage, `hvs` on the Raspberry Pi 5 |
+| [slideshow.md](slideshow.md) | `showoff`, the slideshow player: the show bundle and the raw images it reads, field by field; its words, keys and lines; the sample show |
 | [speech.md](speech.md) | Whistle's container, tokenizer, front end, stem, encoder and decoder, in L0; the speech service, which says what it hears to the agent |
 | [sound.md](sound.md) | The audio server: its protocol, the settings, mixing and conversion, the chime; the audio device protocol its drivers speak; sound on the Pi 5's HDMI0; USB microphones and speakers, `rec`, `sound` |
 | [storage.md](storage.md) | Disks and their drivers, partitions, volumes and L0FS, `fs` |

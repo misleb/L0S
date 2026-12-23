@@ -1,0 +1,265 @@
+; showbundle.l0 -- a show bundle's JSON (spec/slideshow.md): the catalog,
+; which names the shows in the folder, the one selected and the grid they
+; are chosen from; and a show's manifest, its photographs in order and
+; how long each is shown. Pure: it is given values json.l0 read, checks
+; each field it uses, and opens no file. A path is taken only in the one
+; form the bundle gives it, so none leads out of the folder. A show's
+; captions, transitions and pans are showextras.l0's. Linked with
+; json.l0, as SHOWBUNDLE in the Makefile.
+
+; ---------------------------------------------------------------- limits
+
+; The most bytes catalog.json may be, and a show.json.
+(def catalog_most () int 262144)
+(def manifest_most () int 1048576)
+
+; The most shows a catalog may list, and the most items a show may have.
+(def shows_most () int 1000)
+(def items_most () int 5000)
+
+; How deep objects and arrays may nest.
+(def nest_most () int 16)
+
+; ----------------------------------------------------------------- types
+
+; A show: the screen it is made for, its background as a number, RRGGBB,
+; whether it loops, and its photographs' files and how long each is
+; shown, in ms, 0 for until a key, both in the show's order.
+(data Bundle (Bundle (width int) (height int) (background int) (loop bool) (assets (list (list int))) (durations (array int))))
+
+; The catalog's screen, and the ID of a show it has.
+(data BundleSelection (BundleSelection (width int) (height int) (id (list int))))
+
+; The numbers and page paths of a grid, before the geometry is checked.
+(data GridRaw (GridRaw (columns int) (rows int) (x int) (y int) (width int) (height int) (step_x int) (step_y int) (pages (list (list int)))))
+
+; What a catalog says about its grid: nothing, a shape that is refused,
+; or the fields.
+(data GridGot (GridOff) (GridBad (list int)) (GridHave GridRaw))
+
+; The catalog: its screen, the selected show, every show's id in order, and
+; its grid.
+(data Catalog (Catalog (width int) (height int) (selected (list int)) (shows (list (list int))) (grid GridGot)))
+
+; ---------------------------------------------------------------- fields
+
+; Whether value, depth containers deep, nests no deeper than nest_most
+; and names no field of an object twice, where which one counts would be
+; a guess.
+(def bundle_json_valid ((value Json) (depth int)) bool
+  (match value
+    ((JArr xs) (and (lt depth (nest_most)) (bundle_array_valid xs (add depth 1))))
+    ((JObj fs) (and (lt depth (nest_most)) (bundle_object_valid fs (add depth 1) ((MapEmpty bytes bool)))))
+    ((JNull) true)
+    ((JBool b) true)
+    ((JInt n) true)
+    ((JNum n) true)
+    ((JStr s) true)))
+
+; Whether each of xs, elements of an array, is valid at depth.
+(def bundle_array_valid ((xs (list Json)) (depth int)) bool
+  (if (is_empty xs) true
+      (not (bundle_json_valid (head xs) depth)) false
+      (bundle_array_valid (tail xs) depth)))
+
+; Whether each of fs, fields of an object, is valid at depth and none is
+; one of seen.
+(def bundle_object_valid ((fs (list JField)) (depth int) (seen (Map bytes bool))) bool
+  (if (is_empty fs) true
+      (match (head fs)
+        ((JField name value)
+          (if (or (map_has seen name) (not (bundle_json_valid value depth))) false
+              (bundle_object_valid (tail fs) depth (map_put seen name true)))))))
+
+; A field's JSON value, or null when absent.
+(def bundle_field ((o Json) (key (list int))) Json
+  (match (json_get o key)
+    ((Some v) v)
+    ((None) (JNull))))
+
+; A string field, or empty when missing or of another type.
+(def bundle_text ((o Json) (key (list int))) (list int)
+  (match (json_text (bundle_field o key))
+    ((Some b) (bytes_to_list b))
+    ((None) "")))
+
+; A whole number field, or -1 when missing or of another type.
+(def bundle_int ((o Json) (key (list int))) int
+  (match (json_int (bundle_field o key))
+    ((Some v) v)
+    ((None) -1)))
+
+; Whether o says it is version 1 of format.
+(def bundle_is ((o Json) (format (list int))) bool
+  (and (eq (bundle_text o "format") format) (eq (bundle_int o "version") 1)))
+
+; ----------------------------------------------------------------- paths
+
+; Whether id may be a show's: 1 to 64 lowercase letters, digits and
+; hyphens.
+(def bundle_id_ok ((id (list int))) bool
+  (and (and (not (is_empty id)) (le (length id) 64)) (bundle_id_chars id)))
+
+; Whether each character of id is one a show's ID may have.
+(def bundle_id_chars ((id (list int))) bool
+  (if (is_empty id) true
+      (let c (head id)
+        (if (or (eq c 45) (or (and (ge c 48) (le c 57)) (and (ge c 97) (le c 122))))
+            (bundle_id_chars (tail id))
+            false))))
+
+; The one path a catalog may give show id's manifest.
+(def bundle_show_path ((id (list int))) (list int)
+  (append "shows/" (append id "/show.json")))
+
+; Whether path is assets/xx/DIGEST.raw, DIGEST 32 lowercase hex digits and
+; xx its first two.
+(def bundle_asset_ok ((path (list int))) bool
+  (if (not (and (eq (length path) 46) (starts_with path "assets/"))) false
+      (let (p (drop_n path 7) digest (drop_n p 3))
+        (and (and (eq (nth p 2) 47) (eq (head p) (head digest)))
+             (and (eq (nth p 1) (nth digest 1)) (bundle_digest_ok digest 32))))))
+
+; Whether s is n lowercase hex digits and then .raw.
+(def bundle_digest_ok ((s (list int)) (n int)) bool
+  (if (eq n 0) (eq s ".raw")
+      (let c (head s)
+        (if (or (and (ge c 48) (le c 57)) (and (ge c 97) (le c 102)))
+            (bundle_digest_ok (tail s) (sub n 1))
+            false))))
+
+; --------------------------------------------------------------- catalog
+
+; Catalog o's screen and its selected show, or why not.
+(def bundle_catalog ((o Json)) (Result BundleSelection (list int))
+  (bundle_named o (bundle_text o "selected") "selected"))
+
+; Catalog o's screen and its show id, or why not.
+(def bundle_pick ((o Json) (id (list int))) (Result BundleSelection (list int))
+  (bundle_named o id "show"))
+
+; Catalog o's screen and its show id, or why not, the ID called what: the
+; catalog must list it once, with the one path it may have.
+(def bundle_named ((o Json) (id (list int)) (what (list int))) (Result BundleSelection (list int))
+  (let (screen (bundle_field o "screen")
+        w (bundle_int screen "width")
+        h (bundle_int screen "height")
+        shows (json_items (bundle_field o "shows")))
+    (if (not (bundle_is o "showoff-catalog")) ((Err BundleSelection (list int)) "expected a version-1 showoff-catalog")
+        (or (le w 0) (le h 0)) ((Err BundleSelection (list int)) "invalid catalog screen dimensions")
+        (not (bundle_id_ok id)) ((Err BundleSelection (list int)) (append "invalid " (append what " ID")))
+        (gt (length shows) (shows_most)) ((Err BundleSelection (list int)) "too many catalog shows")
+        (not (bundle_selected shows id (bundle_show_path id) false))
+        ((Err BundleSelection (list int)) (append "the " (append what " ID must have exactly one entry with its canonical show path")))
+        ((Ok BundleSelection (list int)) (BundleSelection w h id)))))
+
+; Whether shows have exactly one entry of id, and its path is path; found
+; says one has been met already.
+(def bundle_selected ((shows (list Json)) (id (list int)) (path (list int)) (found bool)) bool
+  (if (is_empty shows) found
+      (not (eq (bundle_text (head shows) "id") id)) (bundle_selected (tail shows) id path found)
+      (or found (not (eq (bundle_text (head shows) "show") path))) false
+      (bundle_selected (tail shows) id path true)))
+
+; Catalog o, or why its selected show is refused. A grid that is wrong
+; refuses only itself.
+(def catalog_from ((o Json)) (Result Catalog (list int))
+  (match (bundle_catalog o)
+    ((Err why) ((Err Catalog (list int)) why))
+    ((Ok sel)
+      ((Ok Catalog (list int))
+        (Catalog (.width sel) (.height sel) (.id sel) (bundle_show_ids (json_items (bundle_field o "shows")) (nil (list int))) (catalog_grid o))))))
+
+; Every show's id, in catalog order, after acc reversed.
+(def bundle_show_ids ((shows (list Json)) (acc (list (list int)))) (list (list int))
+  (if (is_empty shows) (rev acc) (bundle_show_ids (tail shows) (cons (bundle_text (head shows) "id") acc))))
+
+; Catalog o's grid field, or that it has none.
+(def catalog_grid ((o Json)) GridGot
+  (let v (bundle_field o "grid")
+    (if (eq v (JNull)) (GridOff)
+        (not (json_is_object v)) (GridBad "the grid must be an object")
+        (match (grid_raw v) ((Err why) (GridBad why)) ((Ok raw) (GridHave raw))))))
+
+; Whether v is an object, and whether it is an array.
+(def json_is_object ((v Json)) bool
+  (match v ((JObj fs) true) ((JArr xs) false) ((JNull) false) ((JBool b) false) ((JInt n) false) ((JNum n) false) ((JStr s) false)))
+(def json_is_array ((v Json)) bool
+  (match v ((JArr xs) true) ((JObj fs) false) ((JNull) false) ((JBool b) false) ((JInt n) false) ((JNum n) false) ((JStr s) false)))
+
+; Grid o's fields, or the first one that is missing or of the wrong shape.
+(def grid_raw ((o Json)) (Result GridRaw (list int))
+  (match (grid_ints o (split_spaces "columns rows x y width height stepX stepY") (nil int))
+    ((Err why) ((Err GridRaw (list int)) why))
+    ((Ok ns)
+      (if (not (json_is_array (bundle_field o "pages")))
+          ((Err GridRaw (list int)) "the grid's pages must be a list of asset paths")
+          (match (grid_pages (json_items (bundle_field o "pages")) (nil (list int)))
+            ((Err why) ((Err GridRaw (list int)) why))
+            ((Ok paths)
+              ((Ok GridRaw (list int))
+                (GridRaw (nth ns 0) (nth ns 1) (nth ns 2) (nth ns 3) (nth ns 4) (nth ns 5) (nth ns 6) (nth ns 7) paths))))))))
+
+; The whole numbers keys name, in that order, or the first that is not one.
+(def grid_ints ((o Json) (keys (list (list int))) (acc (list int))) (Result (list int) (list int))
+  (if (is_empty keys) ((Ok (list int) (list int)) (rev acc))
+      (match (json_int (bundle_field o (head keys)))
+        ((None) ((Err (list int) (list int)) (append "the grid's " (append (head keys) " is not a whole number"))))
+        ((Some n) (grid_ints o (tail keys) (cons n acc))))))
+
+; Page paths, each an asset's, or why not.
+(def grid_pages ((xs (list Json)) (acc (list (list int)))) (Result (list (list int)) (list int))
+  (if (is_empty xs) ((Ok (list (list int)) (list int)) (rev acc))
+      (match (json_text (head xs))
+        ((None) ((Err (list (list int)) (list int)) "a grid page must be an asset path"))
+        ((Some b)
+          (let path (bytes_to_list b)
+            (if (bundle_asset_ok path) (grid_pages (tail xs) (cons path acc))
+                ((Err (list (list int)) (list int)) "a grid page must be an asset path")))))))
+
+; ------------------------------------------------------------------ show
+
+; Show id for a screen w by h, from its manifest show, its files under
+; root; or why not.
+(def bundle_show ((root (list int)) (w int) (h int) (id (list int)) (show Json)) (Result Bundle (list int))
+  (let (bg (bundle_background (bundle_text show "background"))
+        time (bundle_int show "defaultDurationMs")
+        items (json_items (bundle_field show "items"))
+        n (length items))
+    (if (not (bundle_is show "showoff-show")) ((Err Bundle (list int)) "expected a version-1 showoff-show")
+        (not (eq (bundle_text show "id") id)) ((Err Bundle (list int)) "the show's ID differs from the catalog's")
+        (lt bg 0) ((Err Bundle (list int)) "invalid show background")
+        (not (bundle_duration_ok time)) ((Err Bundle (list int)) "invalid defaultDurationMs")
+        (or (eq n 0) (gt n (items_most))) ((Err Bundle (list int)) "show must have 1 to 5000 items")
+        (match (json_bool (bundle_field show "loop"))
+          ((None) ((Err Bundle (list int)) "show loop must be a boolean"))
+          ((Some loop)
+            (bundle_items root items time 0 (Bundle w h bg loop (nil (list int)) (array_new n 0))))))))
+
+; Whether ms is a duration: 0 or more, and no more than 2^53 - 1, past
+; which other readers of JSON no longer hold every whole number.
+(def bundle_duration_ok ((ms int)) bool (and (ge ms 0) (le ms 9007199254740991)))
+
+; b with items, the show's from item i on, taken in, each lasting its own
+; time or else time; or the first that is wrong. The assets are b's
+; reversed until the last is in. Of an item's kind nothing is asked: every
+; kind has a still photograph.
+(def bundle_items ((root (list int)) (items (list Json)) (time int) (i int) (b Bundle)) (Result Bundle (list int))
+  (if (is_empty items) ((Ok Bundle (list int)) (.assets b (rev (.assets b))))
+      (let (item (head items)
+            path (bundle_text item "image")
+            ms (match (json_get item "durationMs") ((None) time) ((Some value) (bundle_int item "durationMs"))))
+        (if (not (bundle_asset_ok path)) ((Err Bundle (list int)) (append "invalid image path at item " (digits (add i 1))))
+            (not (bundle_duration_ok ms)) ((Err Bundle (list int)) (append "invalid durationMs at item " (digits (add i 1))))
+            (bundle_items root (tail items) time (add i 1)
+              (.durations (.assets b (cons (append root (append "/" path)) (.assets b))) (array_set (.durations b) i ms)))))))
+
+; The color s is, #RRGGBB, as a number; -1 for anything else.
+(def bundle_background ((s (list int))) int
+  (if (and (eq (length s) 7) (eq (head s) 35)) (bundle_color_digits (tail s) 0) -1))
+
+; rgb with the hex digits s after it, or -1 at one that is none.
+(def bundle_color_digits ((s (list int)) (rgb int)) int
+  (if (is_empty s) rgb
+      (let n (hex_val (head s))
+        (if (lt n 0) -1 (bundle_color_digits (tail s) (add (mul rgb 16) n))))))

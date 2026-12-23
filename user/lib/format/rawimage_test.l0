@@ -1,0 +1,187 @@
+; rawimage_test.l0 -- raw images' headers, good and bad: some made by
+; Python, whose CRCs are its zlib's and not this code's, the others made
+; here; and where their rows go in a buffer.
+
+; ------------------------------------------------------------- the makers
+
+; The bytes the hex digits s say.
+(def unhex ((s (list int))) (list int)
+  (if (is_empty s) (nil int)
+      (cons (add (mul 16 (hex_val (head s))) (hex_val (head (tail s)))) (unhex (tail (tail s))))))
+
+; The four bytes of each of ns, least significant first.
+(def words_le ((ns (list int))) (list int)
+  (if (is_empty ns) (nil int) (append (u32_le (head ns)) (words_le (tail ns)))))
+
+; A header of magic and the numbers ns, its CRC right.
+(def header_with ((magic (list int)) (ns (list int))) bytes
+  (let b (append magic (words_le ns))
+    (bytes_from_list (append b (u32_le (crc32_list b))))))
+
+; ns with the one at i made v.
+(def with_at ((ns (list int)) (i int) (v int)) (list int)
+  (if (eq i 0) (cons v (tail ns)) (cons (head ns) (with_at (tail ns) (sub i 1) v))))
+
+; A GL0WRAW1 header's numbers for a w by h image in format f, its two CRCs
+; 7 and 9: its length, sides, stride, format, orientation and pixels.
+(def packed_numbers ((w int) (h int) (f int)) (list int)
+  (cons 48 (cons w (cons h (cons (mul w 4) (cons f (cons 1 (cons (mul (mul w 4) h) (cons 7 (cons 9 (nil int)))))))))))
+
+; A 4 by 2 photograph's, with the one at i made v.
+(def packed_bad ((i int) (v int)) bytes (header_with "GL0WRAW1" (with_at (packed_numbers 4 2 1) i v)))
+
+; A GL0WRAW2 header's numbers for a w by h photograph, w and h even, its
+; planes' CRCs 7 and 9, with the one at i made v; none if i is -1.
+(def planar_bad ((w int) (h int) (i int) (v int)) bytes
+  (let ns (words_of (cons 96 (cons w (cons h (cons 1 (cons 1 (cons 709 (cons 1 (cons 1 (cons 1 (nil int))))))))))
+                    (cons 96 (cons w (cons h (cons w (cons (mul w h) (cons 7 (nil int)))))))
+                    (cons (add 96 (mul w h)) (cons (div w 2) (cons (div h 2) (cons w (cons (div (mul w h) 2) (cons 9 (nil int))))))))
+    (header_with "GL0WRAW2" (if (lt i 0) ns (with_at ns i v)))))
+
+; a, b and c as one list.
+(def words_of ((a (list int)) (b (list int)) (c (list int))) (list int) (append a (append b c)))
+
+; The picture r is in words, or why there is none: its size, its header's
+; length, and each plane's row, rows, place and pitch.
+(def picture_said ((r (Result Picture (list int)))) (list int)
+  (match r
+    ((Err why) why)
+    ((Ok p)
+      (append (picture_size p) (append (if (.yuv p) " NV12 " " packed ")
+        (append (digits (.head p)) (append (plane_said (.a p)) (if (.yuv p) (plane_said (.b p)) ""))))))))
+
+; Plane l's numbers but its CRC.
+(def plane_said ((l Plane)) (list int)
+  (append "; " (unwords (numbers_words (cons (.row l) (cons (.rows l) (cons (.at l) (cons (.pitch l) (nil int)))))))))
+
+; ---------------------------------------------------------------- headers
+
+; A 6 by 4 NV12 file's header, made by Python.
+(def small_head () bytes
+  (bytes_from_list (unhex "474c3057524157326000000006000000040000000100000001000000c50200000100000001000000010000006000000006000000040000000600000018000000ad2dd88d780000000300000002000000060000000c000000a999da3ef21b5794")))
+
+; Its rows are 32 bytes apart, and its second plane starts on a page of
+; its own, past the packed pixels too.
+(def test_planar_layout () int
+  (add (check_str "at 0" (picture_said (picture_of (small_head) 0)) "6x4 NV12 96; 6 4 0 32; 6 2 4096 32")
+       (check_str "further on" (picture_said (picture_of (small_head) 8192)) "6x4 NV12 96; 6 4 8192 32; 6 2 12288 32")))
+
+; The same header's planes' CRCs, as Python wrote them, and one made here
+; as it is.
+(def test_planar_crcs () int
+  (match (picture_of (small_head) 0)
+    ((Err why) (fail_because "read" why))
+    ((Ok p) (add (check_int "luma" (.crc (.a p)) 2379754925)
+                 (add (check_int "chroma" (.crc (.b p)) 1054513577)
+                      (check_str "made here" (picture_said (picture_of (planar_bad 6 4 -1 0) 0)) "6x4 NV12 96; 6 4 0 32; 6 2 4096 32"))))))
+
+; A header with a byte changed, and one cut short.
+(def test_planar_damaged () int
+  (let (b (small_head)
+        changed (bytes_concat (cons (bytes_slice b 0 12) (cons (bytes_from_list (cons 7 (nil int))) (cons (bytes_slice b 13 96) (nil bytes))))))
+    (add (check_str "short" (picture_said (picture_of (bytes_slice b 0 95) 0)) "short header: 95 of 96 bytes")
+         (check_str "changed" (picture_said (picture_of changed 0)) "the header's CRC is wrong"))))
+
+; Why a 6 by 4 photograph's header is refused with number i made v.
+(def planar_said ((i int) (v int)) (list int) (picture_said (picture_of (planar_bad 6 4 i v) 0)))
+
+; Each number out of place is refused, by name.
+(def test_planar_fields () int
+  (add (add (check_str "length" (planar_said 0 95) "header length 95, not 96")
+            (add (check_str "width" (planar_said 1 0) "width 0 out of 1 to 8192") (check_str "height" (planar_said 2 8193) "height 8193 out of 1 to 8192")))
+       (add (add (check_str "layout" (planar_said 3 2) "unsupported layout: only NV12") (check_str "turned" (planar_said 4 6) "unsupported orientation: only upright"))
+            (add (check_str "matrix" (planar_said 5 601) "unsupported matrix: only BT.709") (check_str "range" (planar_said 6 2) "unsupported range: only full")))))
+
+; The rest of what the colors are, and the planes' sizes.
+(def test_planar_planes () int
+  (add (add (check_str "siting" (planar_said 7 2) "unsupported chroma siting: only centered") (check_str "encoding" (planar_said 8 2) "unsupported source encoding: only sRGB"))
+       (add (add (check_str "luma size" (planar_said 10 8) "the luma's size is not the photograph's") (check_str "chroma size" (planar_said 17 1) "the chroma's size is not half the photograph's"))
+            (add (check_str "luma rows" (planar_said 12 8) "the rows have padding") (check_str "chroma rows" (planar_said 18 8) "the rows have padding")))))
+
+; The planes' lengths, and where they start in the file.
+(def test_planar_places () int
+  (add (add (check_str "luma length" (planar_said 13 25) "the luma's length is wrong") (check_str "chroma length" (planar_said 19 11) "the chroma's length is wrong"))
+       (add (check_str "luma place" (planar_said 9 100) "the luma's offset is wrong") (check_str "chroma place" (planar_said 15 121) "the chroma's offset is wrong"))))
+
+; 8192 by 6000 is 70 MiB of NV12: over the limit, though each side is not.
+(def test_planar_large () int
+  (check_str "large" (picture_said (picture_of (planar_bad 8192 6000 -1 0) 0)) "the pixels are over 64 MiB"))
+
+; A packed photograph's rows are 32 bytes apart; one 8 pixels wide needs
+; no space between them.
+(def test_packed () int
+  (add (check_str "4 wide" (picture_said (picture_of (header_with "GL0WRAW1" (packed_numbers 4 2 1)) 0)) "4x2 packed 48; 16 2 0 32")
+       (check_str "8 wide" (picture_said (picture_of (header_with "GL0WRAW1" (packed_numbers 8 2 1)) 64)) "8x2 packed 48; 32 2 64 32")))
+
+; Why a 4 by 2 packed photograph's header is refused with number i made v.
+(def packed_said ((i int) (v int)) (list int) (picture_said (picture_of (packed_bad i v) 0)))
+
+; Each number out of place is refused, by name.
+(def test_packed_fields () int
+  (add (add (check_str "length" (packed_said 0 64) "header length 64, not 48")
+            (add (check_str "width" (packed_said 1 0) "width 0 out of 1 to 8192") (check_str "height" (packed_said 2 8193) "height 8193 out of 1 to 8192")))
+       (add (add (check_str "stride" (packed_said 3 24) "the rows are 24 bytes apart, not width * 4, 16") (check_str "format" (packed_said 4 2) "pixel format 2, not 1"))
+            (add (check_str "turned" (packed_said 5 6) "orientation 6: only 1, upright") (check_str "pixels" (packed_said 6 33) "the pixels are 33 bytes, not 32")))))
+
+; Not a raw image at all, a header cut short, and a byte changed.
+(def test_packed_damaged () int
+  (let (b (header_with "GL0WRAW1" (packed_numbers 4 2 1))
+        changed (bytes_concat (cons (bytes_slice b 0 12) (cons (bytes_from_list (cons 5 (nil int))) (cons (bytes_slice b 13 48) (nil bytes))))))
+    (add (check_str "text" (picture_said (picture_of (bytes_from_list "a text file, not a photograph, long enough for a header") 0)) "not a raw image: bad magic")
+         (add (check_str "short" (picture_said (picture_of (bytes_slice b 0 47) 0)) "short header: 47 of 48 bytes")
+              (check_str "changed" (picture_said (picture_of changed 0)) "the header's CRC is wrong")))))
+
+; 8192 by 2049 is over 64 MiB of packed pixels.
+(def test_packed_large () int
+  (check_str "large" (picture_said (picture_of (header_with "GL0WRAW1" (packed_numbers 8192 2049 1)) 0)) "the pixels are over 64 MiB"))
+
+; How much of a file must be read to know its picture: 8, then its header.
+(def test_need () int
+  (add (check_int "nothing" (picture_need (bytes_slice (small_head) 0 3)) 8)
+       (add (check_int "planar" (picture_need (bytes_slice (small_head) 0 8)) 96)
+            (check_int "packed" (picture_need (bytes_from_list "GL0WRAW1")) 48))))
+
+; A 2 by 1 caption's header, made by Python.
+(def cap_head () bytes
+  (bytes_from_list (unhex "474c30575241573130000000020000000100000008000000030000000100000008000000613e7bda613e7bda87a15a5d")))
+
+; A caption's rows are 32 bytes apart too; one larger than its room is
+; refused, and so is a photograph.
+(def test_caption () int
+  (add (check_str "taken" (picture_said (caption_of (cap_head) 32)) "2x1 packed 48; 8 1 0 32")
+       (add (check_str "no room" (picture_said (caption_of (cap_head) 31)) "2x1 is larger than the room for a caption")
+            (check_str "a photograph" (picture_said (caption_of (header_with "GL0WRAW1" (packed_numbers 4 2 1)) 999)) "pixel format 1, not 3"))))
+
+; The bytes of a buffer a picture fills.
+(def test_picture_end () int
+  (match (picture_of (small_head) 0)
+    ((Err why) (fail_because "read" why))
+    ((Ok p) (check_int "end" (picture_end p) 4160))))
+
+; ---------------------------------------------------------------- copying
+
+; ss as from-to>where words, in order.
+(def segs_said ((ss (list RawSeg)) (acc (list (list int)))) (list int)
+  (if (is_empty ss) (unwords acc)
+      (match (head ss)
+        ((RawSeg i j d) (segs_said (tail ss) (cons (append (digits i) (append "-" (append (digits j) (append ">" (digits d))))) acc))))))
+
+; A piece that starts in a row's middle goes to the rows it touches; rows
+; with nothing between them go in one copy.
+(def test_segs () int
+  (add (check_str "apart" (segs_said (plane_segs (Plane 6 4 100 32 0) 4 10 21 (nil RawSeg)) (nil (list int))) "10-12>104 12-18>132 18-21>164")
+       (check_str "together" (segs_said (plane_segs (Plane 32 4 100 32 0) 4 10 90 (nil RawSeg)) (nil (list int))) "10-90>104")))
+
+; A stream's plane and place, or why it stopped.
+(def stream_said ((r (Result Stream (list int)))) (list int)
+  (match r ((Err why) why) ((Ok s) (unwords (numbers_words (cons (.plane s) (cons (.off s) (nil int))))))))
+
+; A plane is left only once it is full and its CRC right: "abcd" is
+; ED82CD11. A packed file's empty second plane is passed at once.
+(def test_settled () int
+  (let (a (Plane 2 2 0 2 3984772369)
+        p (Picture 2 2 false 48 a (plane_none))
+        c (crc32_from (crc32_table) (bytes_from_list "abcd") 0 4 4294967295))
+    (add (check_str "part" (stream_said (stream_settled p (Stream 0 3 0))) "0 3")
+         (add (check_str "full" (stream_said (stream_settled p (Stream 0 4 c))) "2 0")
+              (check_str "wrong" (stream_said (stream_settled p (Stream 0 4 (add c 1)))) "the first plane's CRC is wrong")))))

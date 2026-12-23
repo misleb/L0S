@@ -1,0 +1,362 @@
+; menu.l0 -- the menu Esc opens where it would otherwise end the player. Up
+; and Down move, Enter chooses, Esc closes it. The three choices are Back to
+; Raspberry Pi OS, Restart and Power off. Back to Raspberry Pi OS sets the
+; firmware's try-once flag, SET_REBOOT_FLAGS (0x00038064) value 1, over the
+; VideoCore mailbox, and then the board restarts. The gold box is the
+; slideshows screen's. The titles are menutext.l0's letters.
+
+; What a key does to the menu.
+(data MenuStep (MenuAt int) (MenuChoose int) (MenuClose) (MenuQuit) (MenuIgnore))
+
+; The buffers the menu shows, or why they could not be made.
+(data MenuGfx
+  (MenuGfx (panel Mem) (why Mem) (top Mem) (bottom Mem) (left Mem) (right Mem))
+  (MenuNoGfx (why (list int)) (kept int)))
+
+; How many choices the menu has.
+(def menu_count () int 3)
+
+; The status a choice of Power off returns, so the end is not also applied.
+(def menu_off () int 6)
+
+; The status a choice of Restart returns.
+(def menu_restart () int 7)
+
+; The status a choice of Back to Raspberry Pi OS returns, once the flag is set.
+(def menu_os () int 8)
+
+; The status the slideshows screen uses while the menu is still to open.
+(def menu_asked () int 9)
+
+; Whether s is a menu choice the player has already committed to.
+(def menu_end ((s int)) bool
+  (or (eq s (menu_off)) (or (eq s (menu_restart)) (eq s (menu_os)))))
+
+; The choice i shows. i is taken to be one of the three.
+(def menu_name ((i int)) (list int)
+  (if (eq i 0) "Back to Raspberry Pi OS"
+      (eq i 1) "Restart"
+      "Power off"))
+
+; The status choice i ends the player with.
+(def menu_status ((i int)) int
+  (if (eq i 0) (menu_os) (eq i 1) (menu_restart) (menu_off)))
+
+; i moved by d, kept inside the menu.
+(def menu_move ((i int) (d int)) int
+  (let n (add i d)
+    (if (lt n 0) 0 (ge n (menu_count)) (sub (menu_count) 1) n)))
+
+; What key k does to the choice at i. A release or a repeat does nothing.
+; Q quits the player. Esc and a remote's Back close the menu. Enter and a
+; remote's OK choose.
+(def menu_step ((i int) (k KeyEvent)) MenuStep
+  (let c (.code k)
+    (if (not (eq (.value k) 1)) (MenuIgnore)
+        (eq c 103) (MenuAt (menu_move i -1))
+        (eq c 108) (MenuAt (menu_move i 1))
+        (any_eq c (cons 28 (cons (key_select) (nil int)))) (MenuChoose i)
+        (any_eq c (cons 1 (cons (key_back) (nil int)))) (MenuClose)
+        (eq c 16) (MenuQuit)
+        (MenuIgnore))))
+
+; What typed command c does to the choice at i. quit ends the player.
+; esc closes the menu. up, down and enter are the keys.
+(def menu_cmd ((i int) (c Cmd)) MenuStep
+  (match c
+    ((CmdUp) (MenuAt (menu_move i -1)))
+    ((CmdDown) (MenuAt (menu_move i 1)))
+    ((CmdEnter) (MenuChoose i))
+    ((CmdEsc) (MenuClose))
+    ((CmdQuit) (MenuQuit))
+    ((CmdNext) (MenuIgnore))
+    ((CmdPrev) (MenuIgnore))
+    ((CmdPause) (MenuIgnore))
+    ((CmdNone) (MenuIgnore))
+    ((CmdLeft) (MenuIgnore))
+    ((CmdRight) (MenuIgnore))))
+
+; --------------------------------------------------------------- the flag
+
+; SET_REBOOT_FLAGS, 0x00038064. Value 1 is the try-once flag, which Linux
+; sends for reboot "0 tryboot".
+(def tag_set_reboot_flags () int 229476)
+
+; A buffer of one tag with the value words vs, as mailbox.l0 sends it: its
+; bytes, its code 0, the tag, the value's bytes, their code 0, the value and
+; the end tag.
+(def fw_request ((tag int) (vs (list int))) (list int)
+  (let n (length vs)
+    (cons (mul 4 (add n 6)) (cons 0 (cons tag (cons (mul 4 n) (cons 0 (append vs (cons 0 (nil int))))))))))
+
+; The try-once flag, one value word of 1.
+(def tryboot_request () (list int)
+  (fw_request (tag_set_reboot_flags) (cons 1 (nil int))))
+
+; The mailbox a menu may hold. FwNone until Back to Raspberry Pi OS is
+; chosen, so an Esc that only closes the menu takes no DMA page. It is
+; opened then and reused for every retry. FwShut is why it could not be
+; opened. That open is not tried again.
+(data Fw (FwNone) (FwOpen Mailbox) (FwShut (list int)))
+
+; No mailbox yet. Showing the menu does not open one.
+(def fw_none () Fw (FwNone))
+
+; The mailbox opened once, or why not.
+(def fw_open () Fw
+  (match (mailbox_open)
+    ((NoMbox why) (FwShut why))
+    ((MboxOpen mb) (FwOpen mb))))
+
+; fw, opened now if it has not been. A failed open is kept.
+(def fw_need ((fw Fw)) Fw
+  (match fw
+    ((FwNone) (fw_open))
+    ((FwOpen mb) fw)
+    ((FwShut why) fw)))
+
+; The firmware's code in a property reply: the buffer's second word.
+(def fw_code ((ws (list int))) int
+  (if (lt (length ws) 2) 0 (nth ws 1)))
+
+; What a property reply means. Empty when the firmware accepted it.
+; No reply is not a refusal. A reply that is not a success names its code.
+(def fw_reply ((r (Option (list int)))) (list int)
+  (match r
+    ((None) "the firmware did not answer")
+    ((Some ws) (if (property_answered ws) "" (append "the firmware refused: code " (digits (fw_code ws)))))))
+
+; The flag set with fw, or why it was not. Empty when the firmware accepted
+; it. Nothing restarts here. fw is the mailbox already opened, not a new one.
+(def tryboot_with ((fw Fw)) (list int)
+  (match fw
+    ((FwNone) "the mailbox is not open")
+    ((FwShut why) why)
+    ((FwOpen mb)
+      (let ws (tryboot_request)
+        (fw_reply (mailbox_ask mb ws (length ws)))))))
+
+; The mailbox after an ask, and why the flag was not set. Empty why when
+; the firmware accepted it.
+(data FwAsk (FwAsk (fw Fw) (why (list int))))
+
+; The flag set, opening the mailbox on the first Back to Raspberry Pi OS.
+; Retries reuse that mailbox. The ask, and the mailbox it used.
+(def tryboot_now ((fw Fw)) FwAsk
+  (let held (fw_need fw)
+    (FwAsk held (tryboot_with held))))
+
+; The choice the screen shows after a move from i to j. why is the redraw's
+; refusal, empty if it was taken. A refused redraw keeps i, so Enter acts
+; on the choice the screen still shows.
+(def menu_shown ((i int) (j int) (why (list int))) int
+  (if (is_empty why) j i))
+
+; -------------------------------------------------------------- drawing
+
+; How large a title's pixel is.
+(def menu_scale () int 3)
+
+; A title line's height, the glyph and a cell of margin.
+(def menu_line_h () int (mul (menu_scale) 9))
+
+; The gap between two title lines.
+(def menu_gap () int 10)
+
+; How far the next title line starts.
+(def menu_step_px () int (add (menu_line_h) (menu_gap)))
+
+; How wide the panel is, in characters of the scale. The longest refusal
+; the mailbox names fits on it.
+(def menu_cols () int 54)
+
+; The panel's width.
+(def menu_w () int (mul (menu_scale) (add (mul (menu_cols) 6) 1)))
+
+; The three titles' height.
+(def menu_h () int (add (mul 3 (menu_line_h)) (mul 2 (menu_gap))))
+
+; The panel's row stride, in pixels.
+(def menu_stride () int (round_up (menu_w) 8))
+
+; The title buffer, the refusal line, and the four gold strips.
+(def menu_panel_id () int 501)
+(def menu_why_id () int 502)
+(def menu_gold_top () int 511)
+(def menu_gold_bottom () int 512)
+(def menu_gold_left () int 513)
+(def menu_gold_right () int 514)
+
+; Where a panel of n pixels sits on a screen of s, clear of the box.
+(def menu_at ((s int) (n int)) int
+  (max (box_thick) (div (sub s n) 2)))
+
+; How tall the menu is when the refusal line is shown.
+(def menu_span ((why_on bool)) int
+  (if why_on (add (add (menu_h) (menu_gap)) (menu_line_h)) (menu_h)))
+
+; A dark pixel, b, g, r and opaque.
+(def menu_bg () (list int) (cons 16 (cons 18 (cons 24 (cons 255 (nil int))))))
+
+; A white pixel, as a word the buffer stores little-endian.
+(def menu_fg () int 4294967295)
+
+; A row of n dark pixels.
+(def menu_row ((n int)) bytes (bytes_from_list (repeated (menu_bg) n (nil int))))
+
+; q filled dark, h rows of sd pixels: 0.
+(def menu_fill ((q IoRegion) (sd int) (h int)) int
+  (rows_filled q (menu_row sd) (mul sd 4) 0 h))
+
+; A text buffer: the pages, or why not and how many mappings stayed.
+(data TextBuf (TextOk Mem) (TextNo (why (list int)) (kept int)))
+
+; A text buffer id, w by h. Titles are painted when titles is set.
+; The buffer, or why not and how many mappings stayed.
+(def text_buf ((d Display) (id int) (w int) (h int) (titles bool)) TextBuf
+  (match (buf_share d (pages_for (packed_bytes w h)) (append "buffer " (digits id)))
+    ((Err why) (TextNo why 0))
+    ((Ok m)
+      (let (z (menu_fill (.q m) (menu_stride) h)
+            z2 (if titles (paint_titles (.q m) (menu_stride)) 0))
+        (match (buf_register d m id w h (menu_stride))
+          ((BufListed m2) (TextOk m2))
+          ((BufRefused why kept) (TextNo why kept)))))))
+
+; g's refusal line painted with why: 0. It is not on the screen yet.
+(def menu_paint_why ((g MenuGfx) (why (list int))) int
+  (match g
+    ((MenuNoGfx w k) 0)
+    ((MenuGfx panel wb top bottom left right)
+      (paint_text (.q wb) (menu_stride) why (menu_scale) (menu_scale)))))
+
+; No menu buffers. why is why they could not be made. kept stayed mapped.
+(def menu_bare ((why (list int)) (kept int)) MenuGfx
+  (MenuNoGfx why kept))
+
+; The gold strips beside the two text buffers. A failure gives back what
+; was made. kept is how many mappings stayed, the gold strips' included.
+(def menu_golds ((d Display) (panel Mem) (wb Mem)) MenuGfx
+  (let (gw (add (menu_w) (mul (box_thick) 2))
+        gh (box_thick)
+        sw (box_thick)
+        sh (menu_line_h))
+    (match (two_given d (pages_for (packed_bytes gw gh)) gw gh (menu_gold_top) (menu_gold_bottom) true)
+      ((TwoMiss why kept)
+        (menu_bare why (add kept (add (buf_back d (menu_panel_id) panel) (buf_back d (menu_why_id) wb)))))
+      ((TwoGot bars)
+        (match (two_given d (pages_for (packed_bytes sw sh)) sw sh (menu_gold_left) (menu_gold_right) true)
+          ((TwoMiss why kept)
+            (menu_bare why (add kept (add (pair_back d (menu_gold_top) (menu_gold_bottom) bars)
+              (add (buf_back d (menu_panel_id) panel) (buf_back d (menu_why_id) wb))))))
+          ((TwoGot sides)
+            (MenuGfx panel wb (array_get bars 0) (array_get bars 1) (array_get sides 0) (array_get sides 1))))))))
+
+; The menu's buffers, made and painted. A failure keeps the count of
+; mappings that stayed, and the menu is not opened.
+(def menu_made ((d Display)) MenuGfx
+  (match (text_buf d (menu_panel_id) (menu_w) (menu_h) true)
+    ((TextNo why kept) (menu_bare why kept))
+    ((TextOk panel)
+      (match (text_buf d (menu_why_id) (menu_w) (menu_line_h) false)
+        ((TextNo why kept) (menu_bare why (add kept (buf_back d (menu_panel_id) panel))))
+        ((TextOk wb) (menu_golds d panel wb))))))
+
+; Buffer id at x, y, w by h, opaque, the whole of itself.
+(def menu_layer ((id int) (x int) (y int) (w int) (h int)) Stacked
+  (Stacked id x y w h 4095 0 0 w h))
+
+; The gold strip of id over rectangle r.
+(def menu_gold ((id int) (r Rect)) Stacked
+  (match r ((Rect x y w h) (menu_layer id x y w h))))
+
+; The gold around the title at i, whose top left on the screen is x, y.
+(def menu_box ((x int) (y int) (i int)) (list Stacked)
+  (let (ry (add y (mul i (menu_step_px))) w (menu_w) h (menu_line_h))
+    (cons (menu_gold (menu_gold_top) (box_top x ry w h))
+      (cons (menu_gold (menu_gold_bottom) (box_bottom x ry w h))
+        (cons (menu_gold (menu_gold_left) (box_left x ry w h))
+          (cons (menu_gold (menu_gold_right) (box_right x ry w h)) (nil Stacked)))))))
+
+; The layers of the menu on a screen sw by sh, choice i, the refusal line
+; when why_on. Bottom first.
+(def menu_layers ((sw int) (sh int) (i int) (why_on bool)) (list Stacked)
+  (let (x (menu_at sw (menu_w)) y (menu_at sh (menu_span why_on))
+        titles (cons (menu_layer (menu_panel_id) x y (menu_w) (menu_h)) (menu_box x y i)))
+    (if why_on
+        (cons (menu_layer (menu_why_id) x (add (add y (menu_h)) (menu_gap)) (menu_w) (menu_line_h)) titles)
+        titles)))
+
+; The menu asked of the display, over under, which stays so its buffers are
+; not released. Empty, or why it was refused. No buffers means nothing to ask.
+(def menu_place ((d Display) (g MenuGfx) (sw int) (sh int) (i int) (why_on bool) (under (list Stacked))) (list int)
+  (match g
+    ((MenuNoGfx w k) "")
+    ((MenuGfx panel wb top bottom left right)
+      (display_stack d (append under (menu_layers sw sh i why_on))))))
+
+; Why g's buffers could not be made. Empty when they were.
+(def menu_gfx_why ((g MenuGfx)) (list int)
+  (match g
+    ((MenuNoGfx why kept) why)
+    ((MenuGfx panel wb top bottom left right) "")))
+
+; Why the menu is not drawn. The buffers' reason wins. Otherwise the
+; stack's. Empty when both succeeded, and the menu is on the screen.
+(def menu_block ((gfx (list int)) (stack (list int))) (list int)
+  (if (not (is_empty gfx)) gfx stack))
+
+; The line said once when the menu is not drawn.
+(def menu_hidden_line ((why (list int))) (list int)
+  (append "menu: not shown: " why))
+
+; why said once, as menu_hidden_line. 0.
+(def menu_not_shown ((why (list int))) int
+  (told (cons (menu_hidden_line why) (nil (list int)))))
+
+; A key acts on the menu only once it is drawn. Otherwise it is ignored.
+(def menu_key ((shown bool) (s MenuStep)) MenuStep
+  (if shown s (MenuIgnore)))
+
+; How many of g's buffers are still held. A menu that was drawn has six.
+(def menu_held ((g MenuGfx)) int
+  (match g
+    ((MenuNoGfx why kept) kept)
+    ((MenuGfx panel wb top bottom left right) 6)))
+
+; The refusal painted when it is new. Whether it has been painted.
+(def menu_painted ((g MenuGfx) (why (list int)) (painted bool)) bool
+  (if (or painted (is_empty why)) painted
+      (let z (menu_paint_why g why) true)))
+
+; A refusal from the display said once. Whether it has been said.
+(def menu_note ((why (list int)) (noted bool)) bool
+  (if (or noted (is_empty why)) noted
+      (let z (told (cons "menu refused: " (cons why (nil (list int))))) true)))
+
+; The screen cleared, or why the display refused.
+(def menu_clear ((d Display)) (list int)
+  (display_layers d (nil Placed)))
+
+; The menu's buffers given back. How many stayed. Each forget is asked
+; again, up to forget_tries times. A menu that was never drawn returns
+; the mappings it already kept.
+(def menu_free ((d Display) (g MenuGfx)) int
+  (match g
+    ((MenuNoGfx why kept) kept)
+    ((MenuGfx panel wb top bottom left right)
+      (add (buf_back d (menu_panel_id) panel)
+        (add (buf_back d (menu_why_id) wb)
+          (add (buf_back d (menu_gold_top) top)
+            (add (buf_back d (menu_gold_bottom) bottom)
+              (add (buf_back d (menu_gold_left) left)
+                (buf_back d (menu_gold_right) right)))))))))
+
+; The menu's buffers given back after a clear. A refused clear keeps
+; every buffer: it is still on the screen, and it is not forgotten.
+; How many stayed.
+(def menu_release ((d Display) (g MenuGfx) (why (list int))) int
+  (if (not (is_empty why))
+      (let z (told (cons "clear refused: " (cons why (nil (list int)))))
+        (menu_held g))
+      (menu_free d g)))
