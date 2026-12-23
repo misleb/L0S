@@ -1,0 +1,184 @@
+; showextras.l0 -- what a show's manifest asks beyond its photographs
+; (spec/slideshow.md): captions, transitions from one slide to the next,
+; and pans across a photograph larger than the screen. Pure. What is
+; wrong in one of these is left out, and the show still plays, where
+; what showbundle.l0 reads refuses the show. Linked with showbundle.l0,
+; as SHOWBUNDLE in the Makefile.
+
+; A caption's file and where its top left pixel goes; no file, no caption.
+(data CapRef (CapRef (path (list int)) (x int) (y int)))
+
+; How a photograph lies behind the screen: from its first pixel; moving, its
+; view's top left from x0, y0 to x1, y1 in hundredths, over ms; or stopped
+; at x, y, in 64ths of a pixel; either of them fine, going by 64ths, or by
+; whole pixels. A zoom moves by its four edges, left, top, right and
+; bottom, from one view to the other, in hundredths, or is stopped on whole
+; pixels; unity is whether a frame whose part is the size shown is asked
+; filtered. A manifest gives the first two that move, never fine and with
+; no unity: what the display can do decides those.
+(data Pan (PanNone)
+           (PanBy (x0 int) (y0 int) (x1 int) (y1 int) (ms int) (fine bool))
+           (PanHeld (x int) (y int) (fine bool))
+           (ZoomBy (x0 int) (y0 int) (r0 int) (b0 int) (x1 int) (y1 int) (r1 int) (b1 int) (ms int) (unity bool))
+           (ZoomHeld (x int) (y int) (r int) (b int) (unity bool)))
+
+; A slide's pan and its larger photograph's file; no file, no pan.
+(data PanRef (PanRef (path (list int)) (pan Pan)))
+
+; No pan.
+(def pan_ref_none () PanRef (PanRef "" (PanNone)))
+
+; What a show asks beyond its photographs: the captions' delay in ms, -1 to
+; leave them out; each item's transition's length in ms, 0 for a cut, and
+; which way it pushes, way_fade for a fade; each item's caption; and its
+; pan.
+(data Extras (Extras (delay int) (fades (array int)) (ways (array int)) (caps (array CapRef)) (pans (array PanRef))))
+
+; The extras of a show of n items, fades, captions and pans all none.
+(def extras_none ((n int)) Extras
+  (Extras -1 (array_new n 0) (array_new n (way_fade)) (array_new n (CapRef "" 0 0)) (array_new n (pan_ref_none))))
+
+; The extras of manifest show, of n items, its assets under root, on a
+; screen w by h. A zoom is kept when resize.
+(def extras_of ((root (list int)) (show Json) (n int) (w int) (h int) (resize bool)) Extras
+  (let (t (trans_of (bundle_field show "transition"))
+        delay (match (json_get show "captionDelayMs") ((None) 180) ((Some v) (bundle_int show "captionDelayMs"))))
+    (extras_items root (json_items (bundle_field show "items")) t w h resize 0
+      (.delay (extras_none n) (if (bundle_duration_ok delay) delay -1)))))
+
+; x with items from i on taken in, t the show's own transition, which an
+; item with none that can be read has. A zoom is kept when resize.
+(def extras_items ((root (list int)) (items (list Json)) (t Trans) (w int) (h int) (resize bool) (i int) (x Extras)) Extras
+  (if (or (is_empty items) (ge i (array_len (.fades x)))) x
+      (let (it (head items)
+            own (trans_of (bundle_field it "transition"))
+            use (match own ((TransBad) t) ((Trans ms way) own))
+            ms (match use ((Trans k way) k) ((TransBad) 0))
+            way (match use ((Trans k way) way) ((TransBad) (way_fade)))
+            x2 (.fades x (array_set (.fades x) i ms))
+            x3 (.ways x2 (array_set (.ways x2) i way))
+            x4 (.caps x3 (array_set (.caps x3) i (cap_ref root (bundle_field it "caption"))))
+            x5 (.pans x4 (array_set (.pans x4) i (pan_ref root (bundle_field it "panSource") w h resize))))
+        (extras_items root (tail items) t w h resize (add i 1) x5))))
+
+; x with no slide panning, for a display that shows no part of a buffer.
+(def extras_still ((x Extras)) Extras (.pans x (array_new (array_len (.pans x)) (pan_ref_none))))
+
+; How many of x's items from i on pan.
+(def pans_from ((x Extras) (i int)) int
+  (if (ge i (array_len (.pans x))) 0
+      (add (if (is_empty (.path (array_get (.pans x) i))) 0 1) (pans_from x (add i 1)))))
+
+; How many of x's items from i on are pushed to.
+(def pushes_from ((x Extras) (i int)) int
+  (if (ge i (array_len (.ways x))) 0
+      (add (if (and (gt (array_get (.fades x) i) 0) (not (eq (array_get (.ways x) i) (way_fade)))) 1 0) (pushes_from x (add i 1)))))
+
+; ----------------------------------------------------------- transitions
+
+; A transition: how long, in ms, 0 for a cut, and which way; or not one that
+; can be read.
+(data Trans (Trans (ms int) (way int)) (TransBad))
+
+; The ways a screen can be pushed, and none, for a fade.
+(def way_fade () int 0)
+(def way_left () int 1)
+(def way_right () int 2)
+(def way_up () int 3)
+(def way_down () int 4)
+
+; The way named s, or -1.
+(def way_of ((s (list int))) int
+  (if (eq s "left") (way_left) (eq s "right") (way_right) (eq s "up") (way_up) (eq s "down") (way_down) -1))
+
+; The longest transition taken, in ms.
+(def fade_most () int 10000)
+
+; The transition v is: a push only by the one easing there is, smooth, and
+; one of the four ways.
+(def trans_of ((v Json)) Trans
+  (let (kind (bundle_text v "kind")
+        ms (bundle_int v "durationMs")
+        way (way_of (bundle_text v "direction"))
+        ok (and (ge ms 0) (le ms (fade_most))))
+    (if (eq kind "cut") (Trans 0 (way_fade))
+        (and ok (eq kind "fade")) (Trans ms (way_fade))
+        (and (and ok (eq kind "push")) (and (gt way 0) (eq (bundle_text v "easing") "smooth"))) (Trans ms way)
+        (TransBad))))
+
+; -------------------------------------------------------------- captions
+
+; The caption v is, its file under root: none if its path is not an asset's
+; or its place is not two whole numbers a screen's caption could have.
+(def cap_ref ((root (list int)) (v Json)) CapRef
+  (let path (bundle_text v "image")
+    (if (and (bundle_asset_ok path) (and (cap_place_ok v "x") (cap_place_ok v "y")))
+        (CapRef (append root (append "/" path)) (bundle_int v "x") (bundle_int v "y"))
+        (CapRef "" 0 0))))
+
+; Whether v's field key is a whole number within 32 bits.
+(def cap_place_ok ((v Json) (key (list int))) bool
+  (match (json_int (bundle_field v key))
+    ((None) false)
+    ((Some n) (and (ge n -2147483648) (le n 2147483647)))))
+
+; ------------------------------------------------------------------ pans
+
+; The number v is in hundredths, if it is 0 to 8192 with at most two
+; decimals; or -1.
+(def hundredths_of ((v Json)) int
+  (match v
+    ((JInt n) (if (and (ge n 0) (le n 8192)) (mul n 100) -1))
+    ((JNum t) (hundredths_text t))
+    ((JNull) -1) ((JBool b) -1) ((JStr s) -1) ((JArr xs) -1) ((JObj fs) -1)))
+
+; The same, of a number's text.
+(def hundredths_text ((t (list int))) int
+  (let (whole (up_to 46 t) frac (drop_n t (add (length whole) 1)) n (length frac))
+    (match (word_number whole)
+      ((None) -1)
+      ((Some w)
+        (if (or (eq (head t) 45) (or (gt w 8192) (or (lt n 1) (gt n 2)))) -1
+            (match (word_number frac)
+              ((None) -1)
+              ((Some f) (if (lt f 0) -1 (add (mul w 100) (if (eq n 1) (mul f 10) f))))))))))
+
+; Field key of view v in hundredths, or -1.
+(def view_field ((v Json) (key (list int))) int (hundredths_of (bundle_field v key)))
+
+; Whether view v is as large as a screen w by h, to a pixel, and has a place.
+(def view_ok ((v Json) (w int) (h int)) bool
+  (and (and (near (view_field v "width") (mul w 100)) (near (view_field v "height") (mul h 100)))
+       (and (ge (view_field v "x") 0) (ge (view_field v "y") 0))))
+
+; Whether a is b to a pixel, both in hundredths.
+(def near ((a int) (b int)) bool (and (ge a (sub b 100)) (le a (add b 100))))
+
+; Whether view v has a place of 0 or more and a size of more than 0.
+(def view_box ((v Json)) bool
+  (and (and (ge (view_field v "x") 0) (ge (view_field v "y") 0))
+       (and (gt (view_field v "width") 0) (gt (view_field v "height") 0))))
+
+; View v's edge, its place at plus its size, in hundredths; view_box says
+; it has both.
+(def view_edge ((v Json) (at (list int)) (size (list int))) int
+  (add (view_field v at) (view_field v size)))
+
+; The pan panSource v is on a screen w by h, its file under root. A zoom
+; where the views differ in size, when resize; none if it cannot be read,
+; or it zooms where the display does not scale.
+(def pan_ref ((root (list int)) (v Json) (w int) (h int) (resize bool)) PanRef
+  (let (path (bundle_text v "image")
+        a (bundle_field v "from")
+        b (bundle_field v "to")
+        ms (bundle_int v "durationMs")
+        file (append root (append "/" path)))
+    (if (not (and (and (bundle_asset_ok path) (eq (bundle_text v "easing") "linear"))
+                  (and (and (gt ms 0) (le ms 2147483647)) (and (view_box a) (view_box b)))))
+        (pan_ref_none)
+        (and (view_ok a w h) (view_ok b w h))
+        (PanRef file (PanBy (view_field a "x") (view_field a "y") (view_field b "x") (view_field b "y") ms false))
+        resize
+        (PanRef file (ZoomBy (view_field a "x") (view_field a "y") (view_edge a "x" "width") (view_edge a "y" "height")
+                             (view_field b "x") (view_field b "y") (view_edge b "x" "width") (view_edge b "y" "height") ms false))
+        (pan_ref_none))))

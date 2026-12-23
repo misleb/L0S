@@ -1,0 +1,273 @@
+; owners.l0 -- who may touch a buffer's pixels: the player's pool of
+; photographs' buffers, each the client's own or the display's, moved
+; between them only by what the display protocol (spec/display.md) says: a
+; stack asked and answered, and a release notice. Pure: the player tells
+; it what it sends and receives, and writes a buffer's pages only when it
+; says the buffer is the client's. A notice that names no buffer, or a
+; buffer in the wrong state, is counted and changes nothing.
+;
+; A reply to a stack is the display's word that it took the request, not
+; the moment the screen shows it; a frame notice is what the driver says
+; once it has shown a change, received when the player reads it.
+
+; Where a buffer is, as to who may read and write its pixels:
+;   Owned    the client's, its pixels any
+;   Filling  the loader's, withheld from paint, publication and cleanup
+;   Painted  the client's, holding a whole pattern, not yet asked for
+;   Asked    named by a layers request whose reply has not come: the
+;            display may read it
+;   Shown    on the screen, a layers naming it answered: the display
+;            reads it
+;   Leaving  left off the stack by a layers answered since, its release
+;            not yet told: the display may still read it
+;   Lost     named by a layers the display refused or never answered:
+;            what the display did with it is unknown, so it is never
+;            touched again
+(data Hold (BufOwned) (BufFilling) (BufPainted) (BufAsked) (BufShown) (BufLeaving) (BufLost))
+
+; A buffer of the pool: its id in the display protocol, where it is, the
+; pattern its pixels hold (-1 for none), and how many times it was
+; painted and shown.
+(data PoolSlot (PoolSlot (id int) (hold Hold) (pattern int) (paints int) (shows int)))
+
+; What the pool has counted: frame notices taken in order and the last
+; one's number, frame notices that came out of order or again (stale),
+; releases that gave a buffer back, releases naming no buffer of the
+; pool (unknown), releases of a buffer still asked for or on the screen
+; (early), releases of a buffer already the client's (repeated), and
+; paints or requests refused because the buffer was not the client's.
+(data Tally
+  (Tally (frames int) (last_frame int) (stale_frames int) (releases int) (unknown_releases int)
+         (early_releases int) (repeat_releases int) (refused int)))
+
+; The pool: its buffers, and the tally.
+(data Pool (Pool (slots (array PoolSlot)) (tally Tally)))
+
+; A request to touch a buffer: granted, with the pool after it, or
+; refused, with the pool counting it, and why.
+(data Gate (PoolGranted Pool) (PoolRefused Pool (list int)))
+
+; ------------------------------------------------------------------ pool
+
+; A pool of the buffers ids, each the client's, holding no pattern.
+(def pool_new ((ids (list int))) Pool
+  (Pool (slots_set (array_new (length ids) (PoolSlot 0 (BufOwned) -1 0 0)) 0 ids)
+        (Tally 0 0 0 0 0 0 0 0)))
+
+; The array a, from slot i on, a fresh slot for each of ids.
+(def slots_set ((a (array PoolSlot)) (i int) (ids (list int))) (array PoolSlot)
+  (if (is_empty ids)
+      a
+      (slots_set (array_set a i (PoolSlot (head ids) (BufOwned) -1 0 0)) (add i 1) (tail ids))))
+
+; How many buffers the pool has.
+(def pool_size ((p Pool)) int (array_len (.slots p)))
+
+; PoolSlot i of the pool; i is one.
+(def pool_slot ((p Pool) (i int)) PoolSlot (array_get (.slots p) i))
+
+; The slot holding buffer id, or -1 if none does.
+(def pool_index ((p Pool) (id int)) int (slot_index (.slots p) id 0))
+
+; slot_index's loop, from slot i on.
+(def slot_index ((a (array PoolSlot)) (id int) (i int)) int
+  (if (ge i (array_len a)) -1
+      (eq (.id (array_get a i)) id) i
+      (slot_index a id (add i 1))))
+
+; Whether the client may write or free a buffer where h says it is.
+(def hold_mine ((h Hold)) bool
+  (match h
+    ((BufOwned) true)
+    ((BufFilling) false)
+    ((BufPainted) true)
+    ((BufAsked) false)
+    ((BufShown) false)
+    ((BufLeaving) false)
+    ((BufLost) false)))
+
+; h as a word, for the player's lines and the tests.
+(def hold_word ((h Hold)) (list int)
+  (match h
+    ((BufOwned) "owned")
+    ((BufFilling) "filling")
+    ((BufPainted) "painted")
+    ((BufAsked) "asked")
+    ((BufShown) "shown")
+    ((BufLeaving) "leaving")
+    ((BufLost) "lost")))
+
+; Whether i is a slot of the pool and the client's.
+(def pool_mine ((p Pool) (i int)) bool
+  (and (ge i 0) (and (lt i (pool_size p)) (hold_mine (.hold (pool_slot p i))))))
+
+; Whether slot i is a slot of the pool and h.
+(def pool_is ((p Pool) (i int) (h Hold)) bool
+  (and (ge i 0) (and (lt i (pool_size p)) (eq (.hold (pool_slot p i)) h))))
+
+; How many slots are h.
+(def pool_count ((p Pool) (h Hold)) int (count_hold p h 0 0))
+
+; pool_count's loop, from slot i on, n found so far.
+(def count_hold ((p Pool) (h Hold) (i int) (n int)) int
+  (if (ge i (pool_size p))
+      n
+      (count_hold p h (add i 1) (if (eq (.hold (pool_slot p i)) h) (add n 1) n))))
+
+; Whether the pool is as the protocol allows: at most one buffer on the
+; screen, and at most one asked for.
+(def pool_sound ((p Pool)) bool
+  (and (le (pool_count p (BufShown)) 1) (le (pool_count p (BufAsked)) 1)))
+
+; The pool with slot i made s.
+(def slot_put ((p Pool) (i int) (s PoolSlot)) Pool
+  (.slots p (array_set (.slots p) i s)))
+
+; ---------------------------------------------------------------- gates
+
+; Why touching slot i, as what says, is refused: it is no slot, or the
+; display's.
+(def refusal_why ((p Pool) (i int) (what (list int))) (list int)
+  (if (not (and (ge i 0) (lt i (pool_size p))))
+      (append what (append " of no buffer: slot " (digits i)))
+      (let s (pool_slot p i)
+        (append what (append " of buffer " (append (digits (.id s)) (append " refused: it is " (hold_word (.hold s)))))))))
+
+; The pool with one more refusal counted.
+(def pool_refused ((p Pool)) Pool
+  (.tally p (tally_refused (.tally p))))
+
+; t with one more refusal.
+(def tally_refused ((t Tally)) Tally (.refused t (add (.refused t) 1)))
+
+; PoolSlot i painted whole with pattern pat, if it is the client's: granted,
+; the slot Painted, and the player then writes its pixels; or refused,
+; counted, and the pixels left as they are.
+(def pool_paint ((p Pool) (i int) (pat int)) Gate
+  (if (not (pool_mine p i))
+      (let why (refusal_why p i "paint")
+        (PoolRefused (pool_refused p) why))
+      (let s (pool_slot p i)
+        (PoolGranted (slot_put p i (PoolSlot (.id s) (BufPainted) pat (add (.paints s) 1) (.shows s)))))))
+
+; Reserve a client's slot exclusively for the loader until it gives up its mapping.
+(def pool_load ((p Pool) (i int) (pat int)) Gate
+  (match (pool_paint p i pat)
+    ((PoolRefused q why) (PoolRefused q why))
+    ((PoolGranted q) (PoolGranted (slot_put q i (.hold (pool_slot q i) (BufFilling)))))))
+
+; Return the loader's slot to the client. Only a validated frame is ready to ask for.
+(def pool_loaded ((p Pool) (i int) (ok bool)) Gate
+  (if (pool_is p i (BufFilling))
+      (PoolGranted (slot_put p i (.hold (pool_slot p i) (if ok (BufPainted) (BufOwned)))))
+      (PoolRefused (pool_refused p) (refusal_why p i "finish loading"))))
+
+; A layers request for slot i, which must be Painted, about to be sent:
+; granted, the slot Asked, the display free to read it from now; or
+; refused and counted, and the request not to be sent.
+(def pool_ask ((p Pool) (i int)) Gate
+  (if (not (pool_is p i (BufPainted)))
+      (let why (refusal_why p i "ask")
+        (PoolRefused (pool_refused p) why))
+      (let s (pool_slot p i)
+        (PoolGranted (slot_put p i (.hold s (BufAsked)))))))
+
+; Whether slot i may be freed, its buffer forgotten and its pages given
+; up: only while it is the client's.
+(def pool_may_free ((p Pool) (i int)) bool (pool_mine p i))
+
+; ---------------------------------------------------------------- notices
+
+; The reply to the layers that asked for slot i: ok, the slot Shown and
+; the buffer that was on the screen Leaving, the display reading it until
+; it says release; not ok, the slot Lost and the screen as it was.
+(def pool_answered ((p Pool) (i int) (ok bool)) Pool
+  (if (not (pool_is p i (BufAsked)))
+      p
+      ok
+      (let s (pool_slot p i)
+        (slot_put (shown_leave p 0) i (PoolSlot (.id s) (BufShown) (.pattern s) (.paints s) (add (.shows s) 1))))
+      (let s (pool_slot p i)
+        (slot_put p i (.hold s (BufLost))))))
+
+; Every Shown slot from slot j on made Leaving.
+(def shown_leave ((p Pool) (j int)) Pool
+  (if (ge j (pool_size p))
+      p
+      (pool_is p j (BufShown))
+      (let s (pool_slot p j)
+        (shown_leave (slot_put p j (.hold s (BufLeaving))) (add j 1)))
+      (shown_leave p (add j 1))))
+
+; A release of buffer id: a Leaving buffer becomes the client's again.
+; One the pool does not have, one still asked for or on the screen (or
+; lost), and one already the client's are each counted and change no
+; buffer.
+(def pool_released ((p Pool) (id int)) Pool
+  (let i (pool_index p id)
+    (if (lt i 0)
+        (.tally p (tally_unknown (.tally p)))
+        (let s (pool_slot p i)
+          (match (.hold s)
+            ((BufLeaving) (slot_put (.tally p (tally_release (.tally p))) i (.hold s (BufOwned))))
+            ((BufOwned) (.tally p (tally_repeat (.tally p))))
+            ((BufFilling) (.tally p (tally_repeat (.tally p))))
+            ((BufPainted) (.tally p (tally_repeat (.tally p))))
+            ((BufAsked) (.tally p (tally_early (.tally p))))
+            ((BufShown) (.tally p (tally_early (.tally p))))
+            ((BufLost) (.tally p (tally_early (.tally p)))))))))
+
+; t with one more release of each kind.
+(def tally_release ((t Tally)) Tally (.releases t (add (.releases t) 1)))
+(def tally_unknown ((t Tally)) Tally (.unknown_releases t (add (.unknown_releases t) 1)))
+(def tally_repeat ((t Tally)) Tally (.repeat_releases t (add (.repeat_releases t) 1)))
+(def tally_early ((t Tally)) Tally (.early_releases t (add (.early_releases t) 1)))
+
+; Frame notice n: counted if it comes after the last, else stale. No
+; buffer changes hands by a frame.
+(def pool_frame ((p Pool) (n int)) Pool
+  (.tally p (tally_frame (.tally p) n)))
+
+; t after frame n.
+(def tally_frame ((t Tally) (n int)) Tally
+  (if (gt n (.last_frame t))
+      (.last_frame (.frames t (add (.frames t) 1)) n)
+      (.stale_frames t (add (.stale_frames t) 1))))
+
+; ---------------------------------------------------------------- model
+
+; The pool a gate leaves, granted or refused.
+(def gate_pool ((g Gate)) Pool
+  (match g ((PoolGranted p) p) ((PoolRefused p why) p)))
+
+; ----------------------------------------------------------------- waits
+
+; ------------------------------------------------------------------ text
+
+; The pool as text: each buffer, its id, where it is and its pattern,
+; then the tally.
+(def pool_text ((p Pool)) (list int)
+  (append (slots_text p 0 (nil (list int))) (append "; " (tally_text (.tally p)))))
+
+; Each slot from i on as id:where:pattern, separated by spaces.
+(def slots_text ((p Pool) (i int) (acc (list (list int)))) (list int)
+  (if (ge i (pool_size p))
+      (unwords (rev acc))
+      (let s (pool_slot p i)
+        (slots_text p (add i 1)
+          (cons (append (digits (.id s)) (append ":" (append (hold_word (.hold s)) (append ":p" (pattern_word (.pattern s)))))) acc)))))
+
+; A pattern's number, or - for none.
+(def pattern_word ((pat int)) (list int) (if (lt pat 0) "-" (digits pat)))
+
+; The tally as text, its counts by name.
+(def tally_text ((t Tally)) (list int)
+  (unwords
+    (cons (append "frames=" (digits (.frames t)))
+    (cons (append "last=" (digits (.last_frame t)))
+    (cons (append "stale=" (digits (.stale_frames t)))
+    (cons (append "releases=" (digits (.releases t)))
+    (cons (append "unknown=" (digits (.unknown_releases t)))
+    (cons (append "early=" (digits (.early_releases t)))
+    (cons (append "repeat=" (digits (.repeat_releases t)))
+    (cons (append "refused=" (digits (.refused t))) (nil (list int))))))))))))

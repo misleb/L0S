@@ -1,0 +1,787 @@
+; browse.l0 -- the slideshows screen. A page is a photograph. The gold
+; box is four strips of a solid buffer the player owns, each shown as a
+; part of itself. Enter plays the boxed show. Esc there opens the menu
+; when it can be drawn. When it cannot, Esc ends the player. Esc while
+; that show plays comes back here. Q ends the player from anywhere.
+
+; What the slideshows screen does with a key or a typed word.
+(data Act (ActMove Way) (ActEnter) (ActQuit) (ActMenu) (ActNone))
+
+; A page buffer: which page it holds, -1 for none; 0 the client's, 1 being
+; filled, 2 on the screen; and the picture, once read.
+(data PageSlot (PageSlot (mem Mem) (page int) (hold int) (pic (Option Picture))))
+
+; A page being read, as a slide's photograph is.
+(data Read (Read (page int) (slot int) (file int) (out int) (head bytes) (pic (Option Picture)) (st Stream) (t0 int)))
+
+; What stays while the slideshows screen is up.
+(data BEnv
+  (BEnv (d Display) (note int) (keys int) (line int) (alarm int) (rd int) (fsp int) (con int)
+        (o Opts) (cat Catalog) (raw GridRaw) (g Grid) (yuv bool) (client int) (can (list (list int))) (t (array int))
+        (hbars (array Mem)) (vbars (array Mem)) (slides SlideSets)))
+
+; The box, the two page buffers, and what is being read. line_held is a
+; serial read already asked, so the next one is not asked over it.
+(data View
+  (View (tile int) (on int) (box int) (slots (array PageSlot)) (load (Option Read)) (stale (list bool))
+        (busy int) (need int) (keypid int) (key_at int) (status int) (why (list int)) (intro int) (line_held bool) (kept int)))
+
+; Whether the player opens the slideshows screen. Empty when it does.
+; "selected" plays the selected show and says nothing. Any other text is a
+; grid that was refused.
+(def browse_why ((o Opts) (cat Catalog) (can (list (list int)))) (list int)
+  (if (or (not (.browse o)) (not (any_eq "stack" can))) "selected"
+      (match (.grid cat)
+        ((GridOff) "selected")
+        ((GridBad why) why)
+        ((GridHave raw)
+          (grid_why (grid_of raw) (length (.shows cat)) (.width cat) (.height cat))))))
+
+; raw as the grid the arithmetic uses.
+(def grid_of ((raw GridRaw)) Grid
+  (Grid (.columns raw) (.rows raw) (.x raw) (.y raw) (.width raw) (.height raw) (.step_x raw) (.step_y raw) (length (.pages raw))))
+
+; The show's id at i, or the first if i has run off the list.
+(def show_named ((ids (list (list int))) (i int)) (list int)
+  (if (or (is_empty ids) (le i 0)) (if (is_empty ids) "?" (head ids)) (show_named (tail ids) (sub i 1))))
+
+; Where id sits in ids, or 0 when it does not.
+(def show_at ((ids (list (list int))) (id (list int)) (i int)) int
+  (if (is_empty ids) 0 (eq (head ids) id) i (show_at (tail ids) id (add i 1))))
+
+; The command a slideshows key is. Arrows move. Enter, a remote's OK
+; (Select) or Play/Pause plays. Esc or a remote's Back opens the menu.
+; Q ends the player.
+(def act_key ((k KeyEvent)) Act
+  (let c (.code k)
+    (if (not (eq (.value k) 1)) (ActNone)
+        (eq c 103) (ActMove (WayUp))
+        (eq c 108) (ActMove (WayDown))
+        (eq c 105) (ActMove (WayLeft))
+        (eq c 106) (ActMove (WayRight))
+        (any_eq c (cons 28 (cons (key_select) (cons (key_playpause) (nil int))))) (ActEnter)
+        (eq c 16) (ActQuit)
+        (any_eq c (cons 1 (cons (key_back) (nil int)))) (ActMenu)
+        (ActNone))))
+
+; The command a typed word is, on the slideshows screen.
+(def act_cmd ((c Cmd)) Act
+  (match c
+    ((CmdUp) (ActMove (WayUp))) ((CmdDown) (ActMove (WayDown)))
+    ((CmdLeft) (ActMove (WayLeft))) ((CmdRight) (ActMove (WayRight)))
+    ((CmdEnter) (ActEnter)) ((CmdEsc) (ActMenu)) ((CmdQuit) (ActQuit))
+    ((CmdNext) (ActNone)) ((CmdPrev) (ActNone)) ((CmdPause) (ActNone)) ((CmdNone) (ActNone))))
+
+; v with the box moved, the show played, or the player ended. Once Enter
+; or quit is chosen, a later key is dropped, so the show is the tile
+; that was boxed then.
+(def act_done ((e BEnv) (v View) (a Act)) View
+  (if (ge (.status v) 0) v
+      (match a
+        ((ActNone) v)
+        ((ActEnter) (.status v 5))
+        ((ActMenu) (.status v (menu_asked)))
+        ((ActQuit) (.why (.status v 0) "quit asked"))
+        ((ActMove w)
+          (let k (grid_move (.g e) (.tile v) (length (.shows (.cat e))) w)
+            (if (eq k (.tile v)) v (.tile v k)))))))
+
+; The ids of the four gold strips.
+(def gold_top () int 301)
+(def gold_bottom () int 302)
+(def gold_left () int 303)
+(def gold_right () int 304)
+
+; A page buffer's id.
+(def page_id ((i int)) int (add 401 i))
+
+; One gold pixel, b, g, r and opaque: #d4af37.
+(def gold_px () (list int) (cons 55 (cons 175 (cons 212 (cons 255 (nil int))))))
+
+; A row of n gold pixels.
+(def gold_row ((n int)) bytes (bytes_from_list (repeated (gold_px) n (nil int))))
+
+; m filled with gold, w by h, its rows rounded to 8 pixels: 0.
+(def gold_fill ((m Mem) (w int) (h int)) int
+  (let sd (round_up w 8) (rows_filled (.q m) (gold_row sd) (mul sd 4) 0 h)))
+
+; A buffer made, or why not and how many mappings stayed.
+(data BufGot (BufGot Mem) (BufMiss (why (list int)) (kept int)))
+
+; Two buffers made, or why not and how many mappings stayed.
+(data TwoGot (TwoGot (array Mem)) (TwoMiss (why (list int)) (kept int)))
+
+; One buffer of n pages, shared and registered as id in that same step.
+; A gold strip is filled and registered at w by h. A page is registered
+; as a blank until its photograph replaces it. The pages, or why not and
+; how many mappings stayed.
+(def one_given ((d Display) (n int) (w int) (h int) (id int) (gold bool)) BufGot
+  (match (buf_share d n (append "buffer " (digits id)))
+    ((Err why) (BufMiss why 0))
+    ((Ok m)
+      (let z (if gold (gold_fill m w h) 0)
+        (match (buf_register d m id (if gold w 1) (if gold h 1) (if gold (round_up w 8) 1))
+          ((BufListed m2) (BufGot m2))
+          ((BufRefused why kept) (BufMiss why kept)))))))
+
+; Two buffers, the second made only once the first is registered. A
+; failure gives back the first. kept is how many mappings stayed.
+(def two_given ((d Display) (n int) (w int) (h int) (a int) (b int) (gold bool)) TwoGot
+  (match (one_given d n w h a gold)
+    ((BufMiss why kept) (TwoMiss why kept))
+    ((BufGot m)
+      (match (one_given d n w h b gold)
+        ((BufMiss why kept) (TwoMiss why (add kept (buf_back d a m))))
+        ((BufGot m2) (TwoGot (array_set (array_set (array_new 2 m) 0 m) 1 m2)))))))
+
+; The two buffers of ms, ids a and b, forgotten. How many stayed.
+(def pair_back ((d Display) (a int) (b int) (ms (array Mem))) int
+  (add (buf_back d a (array_get ms 0)) (buf_back d b (array_get ms 1))))
+
+; The gold and the page buffers forgotten. How many stayed. Used when the
+; screen never opened, so none of them is on it.
+(def picker_back ((d Display) (bars (array Mem)) (sides (array Mem)) (pages (array Mem))) int
+  (add (pair_back d (gold_top) (gold_bottom) bars)
+       (add (pair_back d (gold_left) (gold_right) sides) (pair_back d (page_id 0) (page_id 1) pages))))
+
+; Picture pic given to the driver as id, replacing the blank registered
+; when these pages were shared. Empty, or why not.
+(def page_given ((d Display) (yuv bool) (id int) (mem Mem) (pic Picture)) (list int)
+  (let (a (.a pic) b (.b pic) stride (round_up (.w pic) 8))
+    (if (not (.yuv pic)) (display_buffer_at d id (.w pic) (.h pic) (div (.pitch a) 4) (.there mem) (.pages mem))
+        yuv
+        (match (display_ask d (nv12_request (Nv12Buffer id (.w pic) (.h pic) (.va mem) (.pages mem) (.pitch a) (.pitch b) (.at b)) (.there mem)))
+          ((Reply d2 r) (reply_error r)))
+        (let z (rows_converted (.q mem) pic (mul stride 4) 0)
+          (display_buffer_at d id (.w pic) (.h pic) stride (.there mem) (.pages mem))))))
+
+; The page, then the four strips, bottom first.
+(def box_layers ((g Grid) (tile int) (id int) (pw int) (ph int)) (list StackedFine)
+  (let (s (grid_spot g tile) x (.x s) y (.y s) w (.width g) h (.height g))
+    (cons (StackedFine (Stacked id 0 0 pw ph 4095 0 0 pw ph) -1 -1)
+      (cons (strip_layer (gold_top) (box_top x y w h))
+        (cons (strip_layer (gold_bottom) (box_bottom x y w h))
+          (cons (strip_layer (gold_left) (box_left x y w h))
+            (cons (strip_layer (gold_right) (box_right x y w h)) (nil StackedFine))))))))
+
+; Rectangle r of buffer id, unscaled, the whole of that rectangle.
+(def strip_layer ((id int) (r Rect)) StackedFine
+  (match r ((Rect x y w h) (StackedFine (Stacked id x y w h 4095 0 0 w h) -1 -1))))
+
+; ls asked of the display. The ticket, or why not.
+(def box_ask ((e BEnv) (ls (list StackedFine))) (Result int (list int))
+  (if (ge (.client e) 0)
+      (match (display_stack_numbered (.d e) (.note e) ls (scene_fine ls))
+        ((Err why) ((Err int (list int)) why))
+        ((Ok ticket) ((Ok int (list int)) (.ticket ticket))))
+      (let why (if (scene_fine ls) (display_stack_fine (.d e) ls) (display_stack (.d e) (scene_whole ls)))
+        (if (is_empty why) ((Ok int (list int)) 1) ((Err int (list int)) why)))))
+
+; The slideshows line, a page, or the box, once the stack was accepted.
+(def box_said ((e BEnv) (v View) (fresh bool)) View
+  (let (n (length (.shows (.cat e)))
+        pages (.pages (.g e))
+        name (show_named (.shows (.cat e)) (.tile v))
+        p (add (.page (grid_spot (.g e) (.tile v))) 1)
+        page (append (digits p) (append " of " (digits pages))))
+    (if (eq (.intro v) 0)
+        (let z (told (cons "slideshows: " (cons (digits n) (cons " shows on " (cons (digits pages) (cons " pages, box on " (cons name (cons ", page " (cons page (nil (list int)))))))))))
+          (.intro v 1))
+        (eq (.intro v) 2)
+        (let z (told (cons "slideshows: box on " (cons name (nil (list int))))) (.intro v 1))
+        (let z (if fresh (told (cons "page: " (cons page (nil (list int))))) 0)
+          (let z2 (told (cons "box: " (cons name (cons ", page " (cons page (nil (list int))))))) v)))))
+
+; The stack for the page in slot i. v, or v failed.
+(def box_sent ((e BEnv) (v View) (i int) (fresh bool)) View
+  (let (s (array_get (.slots v) i) pic (match (.pic s) ((Some p) p) ((None) (Picture 0 0 false 0 (Plane 0 0 0 0 0) (Plane 0 0 0 0 0)))))
+    (match (box_ask e (box_layers (.g e) (.tile v) (page_id i) (.w pic) (.h pic)))
+      ((Err why) (.why (.status v 1) (append "the display refused the page: " why)))
+      ((Ok ticket) (.need (.busy (.box (.on (box_said e v fresh) i) (.tile v)) 1) ticket)))))
+
+; The slot holding a finished page, or -1.
+(def slot_ready ((v View) (page int) (i int)) int
+  (if (ge i 2) -1
+      (let s (array_get (.slots v) i)
+        (if (and (and (eq (.page s) page) (or (eq (.hold s) 0) (eq (.hold s) 2))) (match (.pic s) ((Some p) true) ((None) false))) i
+            (slot_ready v page (add i 1))))))
+
+; The first slot the client may fill, or -1. A slot on the screen or
+; still leaving it is not free, so its pixels are not written.
+(def page_free ((v View) (i int)) int
+  (if (ge i 2) -1 (eq (.hold (array_get (.slots v) i)) 0) i (page_free v (add i 1))))
+
+; v with slot i replaced.
+(def page_put ((v View) (i int) (s PageSlot)) View (.slots v (array_set (.slots v) i s)))
+
+; Whether the file server took body, the reply to come on e's port.
+(def b_send ((e BEnv) (body (list int))) bool
+  (match (port_send (.fsp e) (request (.rd e) body))
+    ((Sent) true) ((SendNoPort) false) ((SendFull) false) ((SendTooBig) false)))
+
+; The reading dropped, its slot empty of a picture again.
+(def read_drop ((e BEnv) (v View) (r Read)) View
+  (let (z (if (lt (.file r) 0) 0 (fs_close_told (.fsp e) (.file r)))
+        late (stale_for (lt (.file r) 0) (.out r) (nil bool))
+        s (array_get (.slots v) (.slot r)))
+    (.load (.stale (page_put v (.slot r) (.pic (.page (.hold s 0) -1) ((None Picture)))) (append (.stale v) late)) ((None Read)))))
+
+; A read of page into slot i begun.
+(def read_open ((e BEnv) (v View) (page int) (i int)) View
+  (let (path (append (.dir (.o e)) (append "/" (nth (.pages (.raw e)) page)))
+        r (Read page i -1 0 (bytes_from_list (nil int)) ((None Picture)) (stream_new) (clock_ns)))
+    (if (b_send e (fs_open_body path))
+        (.load (page_put v i (.hold (array_get (.slots v) i) 1)) (Some (.out r 1)))
+        (.why (.status v 1) "the file server took no request"))))
+
+; More of the open page asked for, when few enough reads are on their way.
+(def read_more ((e BEnv) (v View) (r Read)) View
+  (if (or (lt (.file r) 0) (or (ge (.out r) (reads_ahead)) (gt (length (.stale v)) (stale_most)))) v
+      (b_send e (fs_read_body (.file r) (fs_read_most))) (.load v (Some (.out r (add (.out r) 1))))
+      (.why (.status v 1) "the file server took no request")))
+
+; Where a page's planes go. NV12 that is converted here sits past the packed pixels.
+(def page_base ((e BEnv) (b bytes)) int
+  (if (or (.yuv e) (not (eq (picture_need b) (planar_head)))) 0 (packed_bytes (.width (.cat e)) (.height (.cat e)))))
+
+; r with b put in place, or why not.
+(def read_put ((e BEnv) (r Read) (mem Mem) (b bytes)) (Result Read (list int))
+  (match (.pic r)
+    ((Some pic) (match (piece_put (.q mem) (.t e) pic (.st r) b 0) ((Err why) ((Err Read (list int)) why)) ((Ok st) ((Ok Read (list int)) (.st r st)))))
+    ((None)
+      (let all (bytes_concat (cons (.head r) (cons b (nil bytes))))
+        (if (lt (bytes_len all) (picture_need all)) ((Ok Read (list int)) (.head r all))
+            (match (picture_of all (page_base e all))
+              ((Err why) ((Err Read (list int)) why))
+              ((Ok pic)
+                (let why (picture_why pic (.width (.cat e)) (.height (.cat e)))
+                  (if (is_empty why) (match (piece_put (.q mem) (.t e) pic (stream_new) all (.head pic))
+                                       ((Err why2) ((Err Read (list int)) why2))
+                                       ((Ok st) ((Ok Read (list int)) (.st (.pic r (Some pic)) st))))
+                      ((Err Read (list int)) why))))))))))
+
+; The page is in its buffer. It is the client's until a stack shows it.
+; The file is closed first, and any reply still to come is told apart, so
+; the next page's open cannot take one of them.
+(def read_done ((e BEnv) (v View) (r Read) (pic Picture)) View
+  (let (s (array_get (.slots v) (.slot r))
+        z (if (lt (.file r) 0) 0 (fs_close_told (.fsp e) (.file r)))
+        late (append (.stale v) (stale_for false (.out r) (nil bool))))
+    (.load (.stale (page_put v (.slot r) (.pic (.page (.hold s 0) (.page r)) (Some pic))) late) ((None Read)))))
+
+; One reply of the file server.
+(def read_reply ((e BEnv) (v View) (m Message)) View
+  (match (fs_read_of m)
+    ((FsRead w b i j)
+      (if (not (is_empty (.stale v)))
+          (let z (if (and (head (.stale v)) (ge w 0)) (fs_close_told (.fsp e) w) 0) (.stale v (tail (.stale v))))
+          (match (.load v)
+            ((None) v)
+            ((Some r0)
+              (let r (.out r0 (sub (.out r0) 1))
+                (if (lt w 0) (.why (.status (read_drop e v r) 1) (append "the page cannot be read: code " (digits w)))
+                    (lt (.file r) 0) (.load v (Some (.file r w)))
+                    (eq w 0) (match (.pic r)
+                               ((None) (.why (.status (read_drop e v r) 1) "the page ends within its header"))
+                               ((Some pic) (if (lt (.plane (.st r)) 2) (.why (.status (read_drop e v r) 1) "the page ends early") (read_done e v r pic))))
+                    (match (read_put e r (.mem (array_get (.slots v) (.slot r))) (bytes_slice b i j))
+                      ((Err why) (.why (.status (read_drop e v r) 1) why))
+                      ((Ok r2) (.load v (Some r2))))))))))))
+
+; A release of a page buffer makes that slot the client's. The pixels stay.
+(def view_release ((v View) (id int)) View
+  (if (eq id (page_id 0)) (page_put v 0 (.hold (array_get (.slots v) 0) 0))
+      (eq id (page_id 1)) (page_put v 1 (.hold (array_get (.slots v) 1) 0))
+      v))
+
+; A display notice: a release, or the stack that was asked for.
+(def view_notice ((v View) (m Message) (pid int) (client int)) View
+  (let (rel (display_release_of m) done (if (ge client 0) (display_stack_done_of m client) -1) fr (display_frame_of m))
+    (if (ge rel 0) (view_release v rel)
+        (or (and (ge done 0) (eq done (.need v))) (and (and (lt client 0) (ge fr 0)) (gt (.busy v) 0))) (.busy v 0)
+        v)))
+
+; The keyboard, once, as the show looks for it.
+(def view_keyed ((e BEnv) (v View) (now int)) View
+  (if (or (not (eq (.keypid v) (no_keyboard))) (lt now (.key_at v))) v
+      (match (name_lookup "keyboard")
+        ((NotFound) (.key_at v (add now (key_look_ns))))
+        ((Found drv) (if (keys_asked drv (.keys e)) (.keypid v (keyboard_asked)) (.key_at v (add now (key_look_ns))))))))
+
+; The keyboard's answer, or a key.
+(def view_key ((e BEnv) (v View) (m Message)) View
+  (if (eq (.keypid v) (keyboard_asked))
+      (match m
+        ((RecvFailed) v)
+        ((Message from b)
+          (match (key_event_of m)
+            ((Some k) v)
+            ((None)
+              (let (ok (msg_is b "ok") z (told (cons (if ok "keyboard found" "the keyboard would not listen") (nil (list int)))))
+                (.keypid v (if ok from (keyboard_refused))))))))
+      (match m
+        ((RecvFailed) v)
+        ((Message from b)
+          (if (not (eq from (.keypid v))) v
+              (match (key_event_of m) ((None) v) ((Some k) (act_done e v (act_key k)))))))))
+
+; Keys already queued on keys, dropped: they were pressed after Enter and
+; before the show reads, so they are not the show's. A key that arrives
+; after the show has ended stays, for the page.
+(def keys_drained ((keys int)) int
+  (match (port_try_receive keys)
+    ((RecvFailed) 0)
+    ((Message from b) (add 1 (keys_drained keys)))))
+
+; A typed line, and another one asked for, unless this line ends the page
+; or one is already outstanding.
+(def view_line ((e BEnv) (v View) (m Message)) View
+  (match m
+    ((RecvFailed) v)
+    ((Message from b)
+      (if (ge (.status v) 0) v
+          (let (a (act_cmd (cmd_of (msg_text b)))
+                v1 (.line_held v false))
+            (act_done e (if (or (eq a (ActEnter)) (eq a (ActQuit))) v1 (b_line e v1)) a))))))
+
+; One message.
+(def view_message ((e BEnv) (v View) (port int) (m Message)) View
+  (if (eq port (.note e)) (if (eq (message_from m) (display_pid (.d e))) (view_notice v m (display_pid (.d e)) (.client e)) v)
+      (eq port (.keys e)) (view_key e v m)
+      (eq port (.rd e)) (read_reply e v m)
+      (eq port (.line e)) (view_line e v m)
+      v))
+
+; Every message waiting.
+(def view_drain ((e BEnv) (v View)) View
+  (match (port_try_receive_set)
+    ((SetRecvFailed) v)
+    ((SetMessage port m) (view_drain e (view_message e v port m)))))
+
+; Whether the console should be asked for a line: it is there, and no
+; read is already waiting, so this one is not put ahead of another.
+(def line_due ((con int) (held bool)) bool
+  (and (ge con 0) (not held)))
+
+; A line asked of the serial console, when none is already asked. v
+; remembers that the reply is still to come.
+(def b_line ((e BEnv) (v View)) View
+  (if (not (line_due (.con e) (.line_held v))) v
+      (match (port_send (.con e) (request (.line e) "r"))
+        ((Sent) (.line_held v true))
+        ((SendNoPort) v)
+        ((SendFull) v)
+        ((SendTooBig) v))))
+
+; The ports the screen waits on.
+(def b_set ((e BEnv)) (list int)
+  (port_setting_why (port_set (cons (.note e) (cons (.keys e) (cons (.line e) (cons (.alarm e) (cons (.rd e) (nil int)))))))))
+
+; What a clear has still not been told, how many releases it did hear,
+; and whether its completion came. A legacy clear has no completion.
+(data Wait (Wait (left (list int)) (heard int) (done bool)))
+
+; ids as text, a space between.
+(def ids_text ((ids (list int))) (list int)
+  (if (is_empty ids) "" (append (digits (head ids)) (append " " (ids_text (tail ids))))))
+
+; Releases of ids, and ticket's stackdone when the client numbers stacks.
+; left is what was not told by deadline; heard is how many releases came;
+; done is the completion, which a numbered clear needs.
+(def await_clear ((e BEnv) (ids (list int)) (ticket int) (deadline int) (heard int) (done bool)) Wait
+  (if (or (and (is_empty ids) (or done (lt (.client e) 0))) (gt (clock_ns) deadline)) (Wait ids heard done)
+      (let a (alarm_at (.note e) deadline)
+        (match (port_receive (.note e))
+          ((RecvFailed) (Wait ids heard done))
+          ((Message from b)
+            (let (rel (if (eq from (display_pid (.d e))) (display_release_of (Message from b)) -1)
+                  dn (if (eq from (display_pid (.d e))) (display_stack_done_of (Message from b) (.client e)) -1))
+              (await_clear e (id_drop ids rel) ticket deadline (if (ge rel 0) (add heard 1) heard) (or done (eq dn ticket)))))))))
+
+; ids without x.
+(def id_drop ((ids (list int)) (x int)) (list int)
+  (if (is_empty ids) ids (eq (head ids) x) (tail ids) (cons (head ids) (id_drop (tail ids) x))))
+
+; Pages whose release is still owed: hold 3, still leaving the screen.
+(def leaving_ids ((v View) (i int)) (list int)
+  (if (ge i 2) (nil int)
+      (let (s (array_get (.slots v) i) rest (leaving_ids v (add i 1)))
+        (if (eq (.hold s) 3) (cons (page_id i) rest) rest))))
+
+; ids, with the page on the screen in front when there is one and
+; ids does not already name it.
+(def page_owed ((v View) (ids (list int))) (list int)
+  (if (lt (.on v) 0) ids
+      (let id (page_id (.on v))
+        (if (any_eq id ids) ids (cons id ids)))))
+
+; What a clear waits for. Gold and the page on the screen are owed while
+; the stack is up, which is intro 1. A page still leaving is owed as well.
+; The list is empty before the first stack, and empty on the way back from
+; a show when no page is still leaving.
+(def shown_ids ((v View)) (list int)
+  (let leaving (leaving_ids v 0)
+    (if (not (eq (.intro v) 1)) leaving
+        (page_owed v (cons (gold_top) (cons (gold_bottom) (cons (gold_left) (cons (gold_right) leaving))))))))
+
+; Every slot the client's. Pictures that were read stay.
+(def slots_owned ((v View) (i int)) View
+  (if (ge i 2) v
+      (slots_owned (page_put v i (.hold (array_get (.slots v) i) 0)) (add i 1))))
+
+; A clear finished. Every buffer it named was released. A numbered
+; stack's completion came too. Without that completion it is not done.
+(def clear_done ((client int) (left (list int)) (done bool)) bool
+  (and (is_empty left) (or done (lt client 0))))
+
+; Why a clear did not finish. left were not released. A numbered clear
+; can hear every release and still miss its completion.
+(def clear_why ((left (list int)) (heard int) (done bool) (client int)) (list int)
+  (if (not (is_empty left))
+      (append "a slideshows buffer was not given back " (append (ids_text left) (append "after " (digits heard))))
+      (and (ge client 0) (not done)) "the display told no end of the clear"
+      "the display gave no clear"))
+
+; v after a clear, and the buffers the display still has. Those stay
+; mapped. A clear that never went up leaves every buffer that was shown.
+(data Cleared (Cleared (v View) (held (list int))))
+
+; A clear that failed, said. A choice already made stands: a show
+; picked, a quit, or a menu end, tryboot included. A clear that failed
+; before any choice is status 1. held are the buffers still shown.
+(def clear_kept ((v View) (why (list int)) (held (list int))) Cleared
+  (let z (told (cons "clear refused: " (cons why (nil (list int)))))
+    (if (ge (.status v) 0) (Cleared v held)
+        (Cleared (.why (.status v 1) why) held))))
+
+; The screen emptied and the releases that are owed given back. Nothing
+; is asked when that list is empty. The clear failed if the display
+; refused it, missed a release, or, numbering stacks, never told its end.
+; A choice already made is not turned into status 1.
+(def view_clear ((e BEnv) (v View)) Cleared
+  (let ids (shown_ids v)
+    (if (is_empty ids) (Cleared v (nil int))
+        (match (box_ask e (nil StackedFine))
+          ((Err why) (clear_kept v why ids))
+          ((Ok ticket)
+            (match (await_clear e ids ticket (add (clock_ns) (told_ns)) 0 false)
+              ((Wait left heard done)
+                (if (clear_done (.client e) left done)
+                    (Cleared (.box (.on (slots_owned v 0) -1) -1) (nil int))
+                    (clear_kept v (clear_why left heard done (.client e)) left)))))))))
+
+; The keyboard the page uses after a show. The show's, when the show
+; found one on this page's port; the page's own if the show never looked.
+(def key_after ((show int) (picker int)) int
+  (if (not (eq show (no_keyboard))) show
+      (ge picker 0) picker
+      (no_keyboard)))
+
+; The show's ports and the page's outstanding read, so the show takes
+; neither a new port nor a second serial read.
+(def show_in_of ((e BEnv) (v View)) ShowIn
+  (ShowIn (.note e) (.keys e) (.line e) (.alarm e) (.rd e) (.con e) (.keypid v) (.line_held v) (.stale v)))
+
+; v back on the page after a show: the keyboard the show found, the
+; serial read it left, and the file replies still to come.
+(def show_back ((v View) (kp int) (held bool) (late (list bool))) View
+  (.stale (.line_held (.keypid (.intro (.status v -1) 2) (key_after kp (.keypid v))) held) late))
+
+; The page's ports waited on again, then the page. A line is asked only
+; when the show did not leave one outstanding.
+(def browse_back ((e BEnv) (v View)) int
+  (let why (b_set e)
+    (if (not (is_empty why)) (browse_finish e v 1 why)
+        (let why2 (display_frames (.d e) (.note e))
+          (if (not (is_empty why2)) (browse_finish e v 1 why2)
+              (let (v2 (b_line e v)
+                    i (slot_ready v2 (.page (grid_spot (.g e) (.tile v2))) 0)
+                    shown (if (ge i 0) (box_show e v2 i) v2))
+                (browse_go e shown)))))))
+
+; The show the box is on, then the screen again, unless the show ended the player.
+(def browse_enter ((e BEnv) (v0 View)) int
+  (let dropped (match (.load v0) ((Some r) (read_drop e v0 r)) ((None) v0))
+    (match (view_clear e dropped)
+      ((Cleared v held)
+        (if (eq (.status v) 1) (browse_freed e v held 1 (.why v))
+            (let id (show_named (.shows (.cat e)) (.tile v))
+              (match (bundle_open_id (.dir (.o e)) id)
+                ((Err why)
+                  (let z (told (cons "show refused: " (cons why (nil (list int)))))
+                    (browse_go e (.status v -1))))
+                ((Ok b)
+                  (let why3 (size_refused (.width b) (.height b) (.w (.slides e)) (.h (.slides e)))
+                    (if (not (is_empty why3))
+                        (let z (told (cons "show refused: " (cons why3 (nil (list int)))))
+                          (browse_go e (.status v -1)))
+                        (match (player_show (.back (.o e) true) b id (.d e) (.can e) (.slides e) (show_in_of e v))
+                          ((ShowOut s kp line late)
+                            (if (not (eq s 4)) (browse_free e v s held)
+                                (browse_back e (show_back v kp line late)))))))))))))))
+
+; Buffer id given up, or kept and said. held are the ones the display
+; has not released. 1 if the pages stay, 0 if they were unmapped.
+(def one_freed ((d Display) (id int) (m Mem) (held (list int))) int
+  (if (any_eq id held)
+      (let z (told (cons "kept: buffer " (cons (digits id) (cons " still on the screen" (nil (list int)))))) 1)
+      (buf_back d id m)))
+
+; Gold and the page buffers forgotten and unmapped once the display has
+; given them up. How many pages were kept.
+(def buffers_freed ((e BEnv) (v View) (held (list int))) int
+  (let (a (one_freed (.d e) (gold_top) (array_get (.hbars e) 0) held)
+        b (one_freed (.d e) (gold_bottom) (array_get (.hbars e) 1) held)
+        c (one_freed (.d e) (gold_left) (array_get (.vbars e) 0) held)
+        d (one_freed (.d e) (gold_right) (array_get (.vbars e) 1) held)
+        f (one_freed (.d e) (page_id 0) (.mem (array_get (.slots v) 0)) held)
+        g (one_freed (.d e) (page_id 1) (.mem (array_get (.slots v) 1)) held))
+    (add a (add b (add c (add d (add f g)))))))
+
+; The slideshows screen's result, with how many buffers were kept.
+(def browse_result ((status int) (why (list int)) (kept int)) int
+  (told (cons (if (or (eq status 0) (menu_end status)) "result: PASS: " "result: FAIL: ")
+    (cons why (cons "; slides shown 0, refused 0, late 0, the latest by 0 ms, buffers not given back " (cons (digits kept) (nil (list int))))))))
+
+; The status after n buffers stayed. A quit stays a quit, and a menu
+; choice stays that choice. Any other end with buffers still held fails.
+(def kept_status ((status int) (n int)) int
+  (if (or (eq status 0) (menu_end status)) status
+      (gt n 0) 1
+      status))
+
+; The picker buffers given up, and the result said. Held buffers are
+; counted. A quit stays status 0.
+(def browse_freed ((e BEnv) (v View) (held (list int)) (status int) (why (list int))) int
+  (let (kept (add (buffers_freed e v held) (.kept v))
+        st (kept_status status kept))
+    (let z (browse_result st why kept) st)))
+
+; The show ended without coming back. The picker buffers are given up.
+; held is what the display still had when the screen was cleared. A quit
+; stays a quit when buffers remain.
+(def browse_free ((e BEnv) (v View) (status int) (held (list int))) int
+  (kept_status status (add (buffers_freed e v held) (.kept v))))
+
+; The player ended from the slideshows screen. The screen is cleared
+; first. A buffer the display kept is not unmapped. The result is said here.
+(def browse_finish ((e BEnv) (v0 View) (status int) (why (list int))) int
+  (let v1 (match (.load v0) ((Some r) (read_drop e v0 r)) ((None) v0))
+    (match (view_clear e v1)
+      ((Cleared v held)
+        (let bad (and (ge (.status v) 1) (not (menu_end (.status v))))
+          (browse_freed e v held (if bad 1 status) (if bad (.why v) why)))))))
+
+; What the screen should do now, then one message if there is nothing else.
+(def browse_step ((e BEnv) (v0 View) (now int)) View
+  (let v (view_drain e (view_keyed e v0 now))
+    (if (and (ge (.status v) 0) (eq (.busy v) 0)) v
+        (ge (.status v) 0) (view_wait e v now)
+        (match (.load v)
+          ((Some r)
+            (if (not (eq (.page r) (.page (grid_spot (.g e) (.tile v))))) (read_drop e v r)
+                (or (lt (.file r) 0) (or (ge (.out r) (reads_ahead)) (gt (length (.stale v)) (stale_most)))) (view_wait e v now)
+                (read_more e v r)))
+          ((None)
+            (let page (.page (grid_spot (.g e) (.tile v)))
+              (let ready (slot_ready v page 0)
+                (if (ge ready 0)
+                    (if (or (gt (.busy v) 0) (and (eq (.on v) ready) (eq (.box v) (.tile v)))) (view_wait e v now)
+                        (box_show e v ready))
+                    (let free (page_free v 0)
+                      (if (and (ge free 0) (eq (.busy v) 0)) (read_open e v page free)
+                          (view_wait e v now)))))))))))
+
+; The slot that was on the screen is leaving, once a different one is asked for.
+(def leave_on ((v View) (i int)) View
+  (if (or (lt (.on v) 0) (eq (.on v) i)) v
+      (page_put v (.on v) (.hold (array_get (.slots v) (.on v)) 3))))
+
+; Slot i given to the driver, if it is not already there, and asked for.
+(def box_show ((e BEnv) (v View) (i int)) View
+  (let (s (array_get (.slots v) i) fresh (not (eq (.on v) i)))
+    (if (eq (.on v) i) (box_sent e v i false)
+        (let (pic (match (.pic s) ((Some p) p) ((None) (Picture 0 0 false 0 (Plane 0 0 0 0 0) (Plane 0 0 0 0 0))))
+              why (page_given (.d e) (.yuv e) (page_id i) (.mem s) pic))
+          (if (not (is_empty why)) (.why (.status v 1) why)
+              (box_sent e (page_put (leave_on v i) i (.hold s 2)) i fresh))))))
+
+; A message waited for. The keyboard is looked for again on its own time.
+(def view_wait ((e BEnv) (v View) (now int)) View
+  (let t (if (eq (.keypid v) (no_keyboard)) (max (.key_at v) (add now 1000000)) (add now 60000000000))
+    (if (not (eq (alarm_at (.alarm e) t) 0)) (.why (.status v 1) "no alarm could be set")
+        (match (port_receive_set)
+          ((SetRecvFailed) (.why (.status v 1) "the ports were closed"))
+          ((SetMessage port m) (view_message e v port m))))))
+
+; The screen, until it ends or a show is entered.
+(def browse_go ((e BEnv) (v View)) int
+  (if (eq (.status v) 5) (browse_enter e v)
+      (eq (.status v) (menu_asked)) (browse_go e (browse_menu e (.status v -1)))
+      (ge (.status v) 0) (browse_finish e v (.status v) (.why v))
+      (browse_go e (browse_step e v (clock_ns)))))
+
+; An empty page slot over m.
+(def slot_new ((m Mem)) PageSlot (PageSlot m -1 0 ((None Picture))))
+
+; The slideshows screen, from a catalog whose grid browse_why accepted.
+; slides were made for every show on the card.
+(def browse_main ((o Opts) (cat Catalog) (d Display) (can (list (list int))) (slides SlideSets)) int
+  (match (.grid cat)
+    ((GridOff) (failed_start "no grid"))
+    ((GridBad why) (failed_start why))
+    ((GridHave raw) (browse_start o cat raw d can slides))))
+
+; The gold, the page buffers and the ports, then the screen. Each buffer
+; is shared and registered before the next is made.
+(def browse_start ((o Opts) (cat Catalog) (raw GridRaw) (d Display) (can (list (list int))) (slides SlideSets)) int
+  (let (g (grid_of raw)
+        note (port_new)
+        yuv (any_eq "yuv" can)
+        client (if (and (and (any_eq "stack" can) (any_eq "alpha" can)) (any_eq "stackdone" can)) (l0s_pid) -1)
+        why (display_frames d note)
+        gw (add (.width g) (mul (box_thick) 2))
+        gh (box_thick)
+        sw (box_thick)
+        sh (.height g))
+    (if (not (is_empty why)) (failed_start (append "frames refused: " why))
+        (match (two_given d (pages_for (packed_bytes gw gh)) gw gh (gold_top) (gold_bottom) true)
+          ((TwoMiss why2 kept) (let z kept (failed_start (append "the gold box refused: " why2))))
+          ((TwoGot bars)
+            (match (two_given d (pages_for (packed_bytes sw sh)) sw sh (gold_left) (gold_right) true)
+              ((TwoMiss why3 kept) (let z (add kept (pair_back d (gold_top) (gold_bottom) bars)) (failed_start (append "the gold box refused: " why3))))
+              ((TwoGot sides)
+                (match (two_given d (pages_for (slot_bytes (.width cat) (.height cat) yuv)) 0 0 (page_id 0) (page_id 1) false)
+                  ((TwoMiss why4 kept)
+                    (let (z (add kept (pair_back d (gold_top) (gold_bottom) bars)) z2 (pair_back d (gold_left) (gold_right) sides))
+                      (failed_start why4)))
+                  ((TwoGot pages) (browse_ports o cat raw g d can note yuv client slides bars sides pages))))))))))
+
+; The slideshows screen's first act. Enter plays the show the box is on,
+; which is the catalog's selected show. Nothing leaves the screen waiting.
+(def browse_first ((o Opts)) Act
+  (if (.start o) (ActEnter) (ActNone)))
+
+; The keys, the serial line and the file server, then the screen. With
+; start=selected the loop begins with Enter already taken, so the selected
+; show plays before the page is drawn. The pages, the gold and the ports
+; are already made. Esc from the show returns as after a key's Enter.
+(def browse_ports ((o Opts) (cat Catalog) (raw GridRaw) (g Grid) (d Display) (can (list (list int))) (note int) (yuv bool) (client int) (slides SlideSets) (bars (array Mem)) (sides (array Mem)) (pages (array Mem))) int
+  (let (keys (port_new)
+        line (port_new)
+        alarm (port_new)
+        rd (port_new)
+        kp (listen_pid_of (keyboard_listen keys))
+        con (if (.serial o) (match (name_wait "console" 1000000000) ((Found c) c) ((NotFound) -1)) -1)
+        fsp (fs_path_port (.dir o))
+        e (BEnv d note keys line alarm rd fsp con o cat raw g yuv client can (crc32_table) bars sides slides)
+        set (b_set e)
+        v0 (View (show_at (.shows cat) (.selected cat) 0) -1 -1
+                (array_set (array_set (array_new 2 (slot_new (array_get pages 0))) 0 (slot_new (array_get pages 0))) 1 (slot_new (array_get pages 1)))
+                ((None Read)) (nil bool) 0 0 (if (lt kp 0) (no_keyboard) kp) 0 -1 "" 0 false 0)
+        v (act_done e (b_line e v0) (browse_first o)))
+    (if (not (is_empty set)) (let z (picker_back d bars sides pages) (failed_start set))
+        (eq fsp 0) (let z (picker_back d bars sides pages) (failed_start (append "no file server for " (.dir o))))
+        (browse_go e v))))
+
+; The page put back, or the screen cleared when none is ready yet.
+(def browse_restore ((e BEnv) (v View)) View
+  (let ready (slot_ready v (.page (grid_spot (.g e) (.tile v))) 0)
+    (if (ge ready 0) (box_show e v ready)
+        (let why (display_layers (.d e) (nil Placed)) v))))
+
+; The page and gold already on the screen, so the menu can sit over them
+; and the display does not release them. Empty when no page is up.
+(def browse_under ((e BEnv) (v View)) (list Stacked)
+  (if (lt (.on v) 0) (nil Stacked)
+      (let (s (array_get (.slots v) (.on v))
+            pic (match (.pic s) ((Some p) p) ((None) (Picture 0 0 false 0 (Plane 0 0 0 0 0) (Plane 0 0 0 0 0)))))
+        (scene_whole (box_layers (.g e) (.tile v) (page_id (.on v)) (.w pic) (.h pic))))))
+
+; The menu drawn, then one message. sw and sh are the screen.
+; fw is the menu's mailbox, still unopened until Back to Raspberry Pi OS.
+(def browse_menu_loop ((e BEnv) (v View) (g MenuGfx) (i int) (why (list int)) (painted bool) (noted bool) (under (list Stacked)) (fw Fw)) View
+  (let (painted2 (menu_painted g why painted)
+        noted2 (menu_note (menu_place (.d e) g (.width (.cat e)) (.height (.cat e)) i (not (is_empty why)) under) noted)
+        t (if (eq (.keypid v) (no_keyboard)) (add (clock_ns) 1000000000) (add (clock_ns) 60000000000)))
+    (if (ge (.status v) 0) v
+        (not (eq (alarm_at (.alarm e) t) 0)) (.why (.status v 1) "no alarm could be set")
+        (match (port_receive_set)
+          ((SetRecvFailed) (.why (.status v 1) "the ports were closed"))
+          ((SetMessage port m) (browse_menu_msg e (view_keyed e v (clock_ns)) g i why painted2 noted2 under fw port m))))))
+
+; One message while the menu is up.
+(def browse_menu_msg ((e BEnv) (v View) (g MenuGfx) (i int) (why (list int)) (painted bool) (noted bool) (under (list Stacked)) (fw Fw) (port int) (m Message)) View
+  (if (eq port (.note e)) (browse_menu_loop e (if (eq (message_from m) (display_pid (.d e))) (view_notice v m (display_pid (.d e)) (.client e)) v) g i why painted noted under fw)
+      (eq port (.keys e)) (browse_menu_key e v g i why painted noted under fw m)
+      (eq port (.rd e)) (let v2 (read_reply e v m) (if (ge (.status v2) 0) v2 (browse_menu_loop e v2 g i why painted noted under fw)))
+      (eq port (.line e)) (browse_menu_line e v g i why painted noted under fw m)
+      (browse_menu_loop e v g i why painted noted under fw)))
+
+; A key while the menu is up, or the keyboard's answer to being asked.
+(def browse_menu_key ((e BEnv) (v View) (g MenuGfx) (i int) (why (list int)) (painted bool) (noted bool) (under (list Stacked)) (fw Fw) (m Message)) View
+  (if (eq (.keypid v) (keyboard_asked))
+      (browse_menu_loop e (view_key e v m) g i why painted noted under fw)
+      (match m
+        ((RecvFailed) (browse_menu_loop e v g i why painted noted under fw))
+        ((Message from b)
+          (if (not (eq from (.keypid v))) (browse_menu_loop e v g i why painted noted under fw)
+              (match (key_event_of m)
+                ((None) (browse_menu_loop e v g i why painted noted under fw))
+                ((Some k) (browse_menu_on e v g i why painted noted under fw (menu_key true (menu_step i k))))))))))
+
+; A typed line while the menu is up.
+(def browse_menu_line ((e BEnv) (v View) (g MenuGfx) (i int) (why (list int)) (painted bool) (noted bool) (under (list Stacked)) (fw Fw) (m Message)) View
+  (match m
+    ((RecvFailed) (browse_menu_loop e v g i why painted noted under fw))
+    ((Message from b)
+      (let v2 (b_line e (.line_held v false))
+        (browse_menu_on e v2 g i why painted noted under fw (menu_cmd i (cmd_of (msg_text b))))))))
+
+; Step s done. A move is said when the choice changes.
+(def browse_menu_on ((e BEnv) (v View) (g MenuGfx) (i int) (why (list int)) (painted bool) (noted bool) (under (list Stacked)) (fw Fw) (s MenuStep)) View
+  (match s
+    ((MenuIgnore) (browse_menu_loop e v g i why painted noted under fw))
+    ((MenuAt j)
+      (if (eq i j) (browse_menu_loop e v g i why painted noted under fw)
+          (let (asked (menu_place (.d e) g (.width (.cat e)) (.height (.cat e)) j (not (is_empty why)) under)
+                k (menu_shown i j asked)
+                noted2 (menu_note asked noted)
+                z (if (eq k j) (told (cons "menu: " (cons (menu_name j) (nil (list int))))) 0))
+            (browse_menu_loop e v g k why painted noted2 under fw))))
+    ((MenuClose) v)
+    ((MenuQuit) (.why (.status v 0) "quit asked"))
+    ((MenuChoose n) (browse_menu_choice e v g n why painted noted under fw))))
+
+; Choice n taken, on the menu's mailbox. Back to Raspberry Pi OS stays,
+; and says why, when the flag cannot be set.
+(def browse_menu_choice ((e BEnv) (v View) (g MenuGfx) (n int) (why (list int)) (painted bool) (noted bool) (under (list Stacked)) (fw Fw)) View
+  (let z (told (cons "choice: " (cons (menu_name n) (nil (list int)))))
+    (if (not (eq n 0)) (.why (.status v (menu_status n)) (menu_name n))
+        (let a (tryboot_now fw)
+          (if (is_empty (.why a)) (.why (.status v (menu_os)) (menu_name n))
+              (let z2 (told (cons "not back: " (cons (.why a) (nil (list int)))))
+                (browse_menu_loop e v g n (.why a) (and painted (eq (.why a) why)) noted under (.fw a))))))))
+
+; v with n more buffers still held.
+(def view_kept ((v View) (n int)) View
+  (.kept v (add (.kept v) n)))
+
+; Esc's menu, then the screen as it was, or the player ended by a choice.
+; The page stays under the menu. A menu that is not drawn takes no key.
+; Esc then ends the player, and end= does what it does for any other end.
+(def browse_menu ((e BEnv) (v View)) View
+  (let (g (menu_made (.d e))
+        under (browse_under e v)
+        blocked (menu_block (menu_gfx_why g) (menu_place (.d e) g (.width (.cat e)) (.height (.cat e)) 0 false under)))
+    (if (not (is_empty blocked))
+        (let (z (menu_not_shown blocked)
+              n (menu_free (.d e) g))
+          (.why (.status (view_kept v n) 0) "quit asked"))
+        (let (z (told (cons "menu: " (cons (menu_name 0) (nil (list int)))))
+              fw (fw_none)
+              v2 (browse_menu_loop e v g 0 "" false false under fw))
+          (let (chose (ge (.status v2) 0)
+                v3 (if chose v2 (browse_restore e v2))
+                n (if chose (menu_release (.d e) g (menu_clear (.d e))) (menu_free (.d e) g)))
+            (view_kept v3 n))))))

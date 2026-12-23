@@ -510,8 +510,9 @@ of them could be confirmed from Linux's source:
 ## Limits
 
 - **No driver places, fades or scales.** Neither `virtio-gpu` nor `hvs`
-  lists any of the abilities, and no program asks for them: only the
-  client's side of those requests is here, tested on the host.
+  lists any of the abilities. One program, `showoff`, asks for them where
+  a driver does, and without them cuts from slide to slide
+  ([slideshow.md](slideshow.md#limits)); that side is tested on the host.
 - **The wallpaper is drawn at two sizes**, 1920×1080 and 3840×2160, at
   the build. A screen of another size shows the one its scale picks,
   centered and cut, or on its corner's color where the screen is the

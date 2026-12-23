@@ -1,0 +1,119 @@
+; clock.l0 -- the player's order and time: which item comes next, when, and
+; what a key or a typed line asks. All times are clock_ns's nanoseconds.
+
+; When the item on the screen ends: at due, or -1 for never; paused, with
+; left nanoseconds to run once resumed, or -1 if it has no end. Running, at
+; is when it would have begun had it never paused; paused, how long it ran.
+(data Clock (Clock (paused bool) (due int) (left int) (at int)))
+
+; A clock with nothing to wait for.
+(def clock_idle () Clock (Clock false -1 -1 0))
+
+; The clock of an item seen first at now and lasting ms, 0 for until a key;
+; paused if c was.
+(def clock_started ((c Clock) (now int) (ms int)) Clock
+  (let ns (if (eq ms 0) -1 (mul ms 1000000))
+    (if (.paused c) (Clock true -1 ns 0)
+        (lt ns 0) (Clock false -1 -1 now)
+        (Clock false (add now ns) -1 now))))
+
+; How long c's item has run at now, its pauses left out.
+(def clock_age ((c Clock) (now int)) int
+  (if (.paused c) (.at c) (max 0 (sub now (.at c)))))
+
+; c with no item yet, paused if it was.
+(def clock_waiting ((c Clock)) Clock (Clock (.paused c) -1 -1 0))
+
+; c paused if it ran, or running if it was paused.
+(def clock_toggled ((c Clock) (now int)) Clock
+  (if (.paused c)
+      (Clock false (if (lt (.left c) 0) -1 (add now (.left c))) -1 (sub now (.at c)))
+      (Clock true -1 (if (lt (.due c) 0) -1 (max 0 (sub (.due c) now))) (max 0 (sub now (.at c))))))
+
+; Whether c's item is over at now.
+(def clock_over ((c Clock) (now int)) bool
+  (and (ge (.due c) 0) (ge now (.due c))))
+
+; ----------------------------------------------------------------- order
+
+; The item after i of n in direction dir that is not in bad, the items that
+; could not be shown; -1 if there is none, or past an end of a show that
+; does not loop.
+(def item_after ((i int) (dir int) (n int) (loop bool) (bad (Map int bool))) int
+  (item_search (add i dir) dir n loop bad n))
+
+; item_after's search from i on, at most tries more items.
+(def item_search ((i int) (dir int) (n int) (loop bool) (bad (Map int bool)) (tries int)) int
+  (let k (if loop (mod (add i n) n) i)
+    (if (or (eq tries 0) (or (lt k 0) (ge k n))) -1
+        (map_has bad k) (item_search (add k dir) dir n loop bad (sub tries 1))
+        k)))
+
+; -------------------------------------------------------------- commands
+
+; What the viewer asks. The arrows, Enter and Esc are named on their own,
+; so a slideshows screen can move the box. While a show plays they mean
+; the same as the keys.
+(data Cmd (CmdNext) (CmdPrev) (CmdPause) (CmdQuit) (CmdNone) (CmdUp) (CmdDown) (CmdLeft) (CmdRight) (CmdEnter) (CmdEsc))
+
+; The command a typed line is, its spaces and line end left out.
+(def cmd_of ((line (list int))) Cmd
+  (let w (line_word line)
+    (if (eq w "next") (CmdNext)
+        (eq w "prev") (CmdPrev)
+        (eq w "pause") (CmdPause)
+        (eq w "quit") (CmdQuit)
+        (eq w "up") (CmdUp)
+        (eq w "down") (CmdDown)
+        (eq w "left") (CmdLeft)
+        (eq w "right") (CmdRight)
+        (eq w "enter") (CmdEnter)
+        (eq w "esc") (CmdEsc)
+        (CmdNone))))
+
+; Whether a typed command asks for the next serial line. Esc and quit do,
+; so a quit typed after Esc still reaches the menu. Every other command
+; does too.
+(def cmd_arms ((c Cmd)) bool
+  (match c
+    ((CmdNext) true) ((CmdPrev) true) ((CmdPause) true) ((CmdQuit) true) ((CmdNone) true)
+    ((CmdUp) true) ((CmdDown) true) ((CmdLeft) true) ((CmdRight) true) ((CmdEnter) true) ((CmdEsc) true)))
+
+; The characters of s past a space.
+(def line_word ((s (list int))) (list int)
+  (if (is_empty s) s
+      (le (head s) 32) (line_word (tail s))
+      (cons (head s) (line_word (tail s)))))
+
+; A remote's keys, by the Linux codes usb-hid gives their consumer
+; usages: OK, which is Select, Back, Home and the media keys.
+(def key_select () int 353)
+(def key_back () int 158)
+(def key_home () int 172)
+(def key_playpause () int 164)
+(def key_next () int 163)
+(def key_previous () int 165)
+
+; The command a key pressed is, by its Linux code: Right, Up, Enter, Page
+; Down or Next, the next; Left, Down, Page Up or Previous, the one before;
+; Space, OK or Play/Pause, pause; Esc, Q or Back, quit.
+(def cmd_key ((k KeyEvent)) Cmd
+  (let c (.code k)
+    (if (not (eq (.value k) 1)) (CmdNone)
+        (any_eq c (cons 106 (cons 103 (cons 28 (cons 109 (cons (key_next) (nil int))))))) (CmdNext)
+        (any_eq c (cons 105 (cons 108 (cons 104 (cons (key_previous) (nil int)))))) (CmdPrev)
+        (any_eq c (cons 57 (cons (key_select) (cons (key_playpause) (nil int))))) (CmdPause)
+        (any_eq c (cons 1 (cons 16 (cons (key_back) (nil int))))) (CmdQuit)
+        (CmdNone))))
+
+; Whether c leaves a show: Esc or Back, and Home when the show returns
+; to the slideshows screen.
+(def leave_key ((c int) (back bool)) bool
+  (if back (any_eq c (cons 1 (cons (key_back) (cons (key_home) (nil int)))))
+      (any_eq c (cons 1 (cons (key_back) (nil int))))))
+
+; The command a key is while a show plays. Esc or Back opens the menu when
+; the show does not return to the slideshows, and goes back when it does.
+; Home goes back too. Q still quits. Every other key is as cmd_key says.
+(def play_key ((k KeyEvent) (back bool)) Cmd
+  (if (and (eq (.value k) 1) (leave_key (.code k) back)) (CmdEsc) (cmd_key k)))
