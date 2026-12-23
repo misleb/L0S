@@ -1,18 +1,20 @@
-; usb-hid.l0 -- the class driver of USB keyboards and mice, in the boot
-; protocol, over the usb server (xhci): it is told of each device, claims
-; each boot keyboard's and boot mouse's interface, puts it in the boot
-; protocol, opens its interrupt endpoint, and tells each process
-; listening what its reports say, as virtio-input does, so the
-; compositor and the terminals take either. QEMU's usb-tablet, which is
-; no boot device, it takes too, by QEMU's vendor id, as a pointer that
-; says where it is, so that QEMU's window needs no grab of the host's
-; mouse. It drives no device itself. Started with no argument, as the
-; inittabs start it, one process serves both; usb-hid keyboard or
-; usb-hid mouse serves one alone:
+; usb-hid.l0 -- the class driver of USB keyboards and mice over the usb
+; server (xhci): it is told of each device, claims each boot keyboard's
+; and boot mouse's interface, puts it in the boot protocol, and claims a HID keyboard that is not a boot interface, reading its
+; report descriptor and leaving it in the report protocol. It opens the
+; interrupt endpoint and tells each process listening what its reports
+; say, as virtio-input does, so the compositor and the terminals take
+; either. QEMU's usb-tablet, which is no boot device, it takes too, by
+; QEMU's vendor id, as a pointer that says where it is, so that QEMU's
+; window needs no grab of the host's mouse. It drives no device itself.
+; Started with no argument, as the inittabs start it, one process serves
+; both; usb-hid keyboard or usb-hid mouse serves one alone:
 ;
-;   keyboard   every boot keyboard: each key, as a KeyEvent (l0s.l0)
-;              with the character it types on a US keyboard, held keys
-;              repeated
+;   keyboard   every boot keyboard, and every HID keyboard that is not a
+;              boot interface: each key, as a KeyEvent (l0s.l0) with the
+;              character it types on a US keyboard, held keys repeated.
+;              A report keyboard's consumer keys and system power are
+;              the same KeyEvent
 ;   pointer    every boot mouse: each report, as a PointerMotion
 ;              (l0s.l0); and QEMU's tablet: each report, as a
 ;              PointerEvent, after a WheelEvent if its wheel turned
@@ -50,12 +52,14 @@
 (def qemu_vendor () int 1575)
 
 ; The kind of an interface of a device of vendor vid, its class, subclass
-; and protocol: a HID boot keyboard or mouse (class 3, subclass 1), or
+; and protocol: a HID boot keyboard or mouse (class 3, subclass 1), a
+; HID keyboard that is not a boot interface (class 3, protocol 1), or
 ; QEMU's tablet, a HID interface of no boot subclass on a device of
-; QEMU's; none for any other.
+; QEMU's; none for any other. A mouse that is not a boot mouse is none.
 (def kind_of_interface ((vid int) (class int) (sub int) (protocol int)) (Option Kind)
   (if (not (eq class 3)) ((None Kind))
       (eq sub 1) (kind_of_protocol protocol)
+      (eq protocol 1) (Some (Keyboards))
       (and (eq sub 0) (eq vid (qemu_vendor))) (Some (Tablets))
       ((None Kind))))
 
@@ -120,9 +124,10 @@
 ; and pointer's, where their clients ask; and the kinds it drives.
 (data HidPorts (HidPorts int int int (list Kind)))
 
-; A device driven: what it is, its number, its endpoint, and, for a
-; keyboard, what it last said it held.
-(data Board (Board Kind int int Held))
+; A device driven: what it is, its number, its endpoint, and, for a boot
+; keyboard, what it last said it held. A keyboard read from its report
+; descriptor keeps that instead, and its held stays empty.
+(data Board (Board (kind Kind) (dev int) (ep int) (held Held) (keys (Option HidKeys))))
 
 ; The driver: its ports, the usb server's port and pid, the ports
 ; listening to keyboard and to pointer, the devices, the modifiers held,
@@ -257,19 +262,20 @@
         ((Ok bs)
           (match (usb_config_of bs)
             ((Err why) h2)
-            ((Ok c) (interfaces_taken h2 dev vid (.ifaces c)))))))))
+            ((Ok c) (interfaces_taken h2 dev vid (.ifaces c) bs))))))))
 
-; Each interface of ifs taken, if it is one to drive.
-(def interfaces_taken ((h Hid) (dev int) (vid int) (ifs (list UsbInterface))) Hid
+; Each interface of ifs taken, if it is one to drive. cfg is the
+; configuration's bytes, which hold a report descriptor's length.
+(def interfaces_taken ((h Hid) (dev int) (vid int) (ifs (list UsbInterface)) (cfg (list int))) Hid
   (if (is_empty ifs)
       h
-      (interfaces_taken (interface_taken h dev vid (head ifs)) dev vid (tail ifs))))
+      (interfaces_taken (interface_taken h dev vid (head ifs) cfg) dev vid (tail ifs) cfg)))
 
-; An interface taken, if it is a boot keyboard or mouse, or QEMU's
-; tablet, with an interrupt endpoint: claimed, a boot one put in the
-; boot protocol, a keyboard told to report only changes, and its
-; endpoint opened.
-(def interface_taken ((h Hid) (dev int) (vid int) (i UsbInterface)) Hid
+; An interface taken, if it is a boot keyboard or mouse, a keyboard that
+; is not a boot interface, or QEMU's tablet, with an interrupt endpoint.
+; A boot one is put in the boot protocol. A report keyboard is read from
+; its descriptor and left in the report protocol.
+(def interface_taken ((h Hid) (dev int) (vid int) (i UsbInterface) (cfg (list int))) Hid
   (match i
     ((UsbInterface n alt class sub protocol es)
       (match (kind_of_interface vid class sub protocol)
@@ -279,7 +285,10 @@
               h
               (match (usb_endpoint_in es (usb_ep_interrupt))
                 ((None) h)
-                ((Some e) (claimed h k dev n (.addr e))))))))))
+                ((Some e)
+                  (if (and (eq k (Keyboards)) (not (eq sub 1)))
+                      (report_offered h dev n (.addr e) (.m e) cfg)
+                      (claimed h k dev n (.addr e)))))))))))
 
 ; Interface n of dev, a k, claimed, set up, and its endpoint ep opened;
 ; or, if any of that is refused, left alone.
@@ -294,8 +303,55 @@
               ((Answered h5 r2)
                 (if (eq r2 "ok")
                     (let w (info_as "usb-hid" (claim_line k dev n))
-                      (with_board h5 (Board k dev ep (held_none))))
+                      (with_board h5 (Board k dev ep (held_none) ((None HidKeys)))))
                     h5))))))))
+
+; Why a report keyboard's interface n of dev was left alone.
+(def refused_line ((dev int) (n int) (why (list int))) (list int)
+  (append "device " (append (digits dev) (append ", interface " (append (digits n) (append ": " why))))))
+
+; An IN control transfer, its answer the bytes or an error.
+(def control_in ((h Hid) (dev int) (type int) (req int) (value int) (index int) (len int)) Answered
+  (asked h (usb_request "control" (cons dev (cons type (cons req (cons value (cons index (cons len (nil int))))))))))
+
+; A keyboard that is not a boot interface: its report descriptor fetched
+; and read, and, when it can be used, the interface claimed, left in the
+; report protocol, told to report changes, and its endpoint opened. A
+; transfer shorter than the length the configuration gave is refused
+; even when the bytes that arrived parse. Refused, with why, it is left
+; unclaimed.
+(def report_offered ((h Hid) (dev int) (n int) (ep int) (packet int) (cfg (list int))) Hid
+  (match (hid_report_len cfg n)
+    ((None) (let w (warn_as "usb-hid" (refused_line dev n "no report descriptor")) h))
+    ((Some len)
+      (if (le len 0)
+          (let w (warn_as "usb-hid" (refused_line dev n "empty report descriptor")) h)
+          (gt len (hid_desc_max))
+          (let w (warn_as "usb-hid" (refused_line dev n "a report descriptor is past 2048 bytes")) h)
+          (match (control_in h dev (usb_rt_iface_in) (usb_req_get_descriptor) (bit_shl (usb_desc_report) 8) n len)
+            ((Answered h2 r)
+              (match (usb_bytes_of r)
+                ((Err why) (let w (warn_as "usb-hid" (refused_line dev n why)) h2))
+                ((Ok bs)
+                  (match (hid_fetched bs len packet)
+                    ((Err why) (let w (warn_as "usb-hid" (refused_line dev n why)) h2))
+                    ((Ok m) (claimed_report h2 dev n ep (HidKeys m (nil HidDown)))))))))))))
+
+; Interface n of dev claimed as a report keyboard, set idle, and its
+; endpoint opened, keys the descriptor. Refused at any step, it is left
+; without the endpoint open.
+(def claimed_report ((h Hid) (dev int) (n int) (ep int) (keys HidKeys)) Hid
+  (match (asked h (usb_request "claim" (cons dev (cons n (nil int)))))
+    ((Answered h2 r)
+      (if (not (eq r "ok"))
+          h2
+          (let h3 (control_out h2 dev (usb_hid_set_idle) n)
+            (match (asked h3 (usb_request "open" (cons dev (cons ep (nil int)))))
+              ((Answered h4 r2)
+                (if (eq r2 "ok")
+                    (let w (info_as "usb-hid" (claim_line (Keyboards) dev n))
+                      (with_board h4 (Board (Keyboards) dev ep (held_none) (Some keys))))
+                    h4))))))))
 
 ; A class request with value 0 to interface n, its answer passed over:
 ; a device that stalls SET_IDLE still reports.
@@ -314,9 +370,13 @@
     ((None) h)
     ((Some b)
       (match b
-        ((Board k d ep held)
-          (let h2 (keys_changed_by h (changes held (held_none)) (clock_ns))
+        ((Board k d ep held keys)
+          (let h2 (keys_changed_by h (append (changes held (held_none)) (hid_let_opt keys)) (clock_ns))
             (match h2 ((Hid ps usb pid kls pls bs mods r kept) (detached (.bs h2 (boards_without bs dev ep)) dev)))))))))
+
+; The keys a report keyboard held, released, or none for a boot one.
+(def hid_let_opt ((keys (Option HidKeys))) (list KeyChange)
+  (match keys ((None) (nil KeyChange)) ((Some k) (hid_let_go k))))
 
 ; The first board of device dev driven, or none; among bs; and bs
 ; without dev's board at endpoint ep.
@@ -326,12 +386,12 @@
   (if (is_empty bs)
       ((None Board))
       (match (head bs)
-        ((Board k d e held) (if (and (eq d dev) (or (lt ep 0) (eq e ep))) (Some (head bs)) (board_among (tail bs) dev ep))))))
+        ((Board k d e held keys) (if (and (eq d dev) (or (lt ep 0) (eq e ep))) (Some (head bs)) (board_among (tail bs) dev ep))))))
 (def boards_without ((bs (list Board)) (dev int) (ep int)) (list Board)
   (if (is_empty bs)
       bs
       (match (head bs)
-        ((Board k d e held) (if (and (eq d dev) (eq e ep)) (tail bs) (cons (head bs) (boards_without (tail bs) dev ep)))))))
+        ((Board k d e held keys) (if (and (eq d dev) (eq e ep)) (tail bs) (cons (head bs) (boards_without (tail bs) dev ep)))))))
 
 ; -------------------------------------------------------------- reports
 
@@ -344,21 +404,37 @@
         ((None) h)
         ((Some b)
           (match b
-            ((Board k d e held)
+            ((Board k d e held keys)
               (match k
                 ((Keyboards) (keys_reported h b bytes))
                 ((Mice) (mouse_reported h bytes))
                 ((Tablets) (tablet_reported h bytes))))))))))
 
-; A keyboard's report: what changed told, and what it holds kept.
+; A keyboard's report: a boot keyboard from its 8 bytes, a report
+; keyboard from its descriptor. What changed is told, and what it holds
+; kept. A report that says nothing leaves it as it was.
 (def keys_reported ((h Hid) (b Board) (bytes (list int))) Hid
-  (match (held_of bytes)
+  (match b
+    ((Board k dev ep held keys)
+      (match keys
+        ((Some ks) (report_keys h dev ep held ks bytes))
+        ((None)
+          (match (held_of bytes)
+            ((None) h)
+            ((Some now)
+              (let h2 (keys_changed_by h (changes held now) (clock_ns))
+                (match h2 ((Hid ps usb pid kls pls bs mods r kept) (.bs h2 (cons (Board k dev ep now ((None HidKeys))) (boards_without bs dev ep)))))))))))))
+
+; A report keyboard's report, read with ks. None from the reader leaves
+; the previous keys held.
+(def report_keys ((h Hid) (dev int) (ep int) (held Held) (ks HidKeys) (bytes (list int))) Hid
+  (match (hid_step ks bytes)
     ((None) h)
-    ((Some now)
-      (match b
-        ((Board k dev ep held)
-          (let h2 (keys_changed_by h (changes held now) (clock_ns))
-            (match h2 ((Hid ps usb pid kls pls bs mods r kept) (.bs h2 (cons (Board k dev ep now) (boards_without bs dev ep)))))))))))
+    ((Some step)
+      (match step
+        ((HidStep cs ks2)
+          (let h2 (keys_changed_by h cs (clock_ns))
+            (match h2 ((Hid ps usb pid kls pls bs mods r kept) (.bs h2 (cons (Board (Keyboards) dev ep held (Some ks2)) (boards_without bs dev ep)))))))))))
 
 ; Each change told as a key event to keyboard's listeners, the
 ; modifiers and the repeat after it.

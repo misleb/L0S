@@ -150,3 +150,300 @@
 (def test_tablet_buttons_short () int
   (add (check_str "31 is 7" (tablet_text (tablet_of (cons 31 (cons 0 (cons 0 (cons 0 (one 0))))))) "0 0 7 0")
        (check_str "4 bytes" (tablet_text (tablet_of (cons 0 (cons 0 (cons 0 (one 0)))))) "none")))
+
+; ---------------------------------------------------- report descriptor
+
+; The bytes s spells, two hex digits each.
+(def bytes_of ((s (list int))) (list int)
+  (match (usb_unhex s) ((Some bs) bs) ((None) (nil int))))
+
+; The G20S Pro's interface 2, from descriptors.txt: report 1 a keyboard,
+; report 3 one consumer usage, report 5 system power and sleep.
+(def remote_desc () (list int)
+  (bytes_of "05010906a1018501050719e029e71500250175019508810295017508810195057501050819012905910295017503910195067508150025ff0507190029ff8100c0050c0901a101850319002aff03150026ff03950175108100c005010980a101850505011500250175019502098109828102750195068103c0"))
+
+; A boot keyboard's descriptor, the same reports the boot protocol uses,
+; and no report id. Logical maximum 101, as HID's appendix E has it.
+(def boot_desc () (list int)
+  (bytes_of "05010906a101050719e029e71500250175019508810295017508810195057501050819012905910295017503910195067508150025650507190029658100c0"))
+
+; The G20S Pro's interface 3, the air mouse: buttons, X, Y and a wheel.
+(def mouse_desc () (list int)
+  (bytes_of "05010902a10185020901a1000509190129031500250195037501810295017505810105010930093109381581257f750895038106c0c0"))
+
+; A consumer control alone, the remote's report 3.
+(def consumer_desc () (list int)
+  (bytes_of "050c0901a101850319002aff03150026ff03950175108100c0"))
+
+; What hid_parse says: the reports as id:bytes, or why it refused.
+(def parsed ((d (list int)) (packet int)) (list int)
+  (match (hid_parse d packet)
+    ((Ok m) (rep_sizes m))
+    ((Err why) why)))
+
+; What hid_fetched says, the same way. len is the length the configuration gave.
+(def fetched ((d (list int)) (len int) (packet int)) (list int)
+  (match (hid_fetched d len packet)
+    ((Ok m) (rep_sizes m))
+    ((Err why) why)))
+
+; The keys d describes, or an empty map when it was refused.
+(def keys_of ((d (list int)) (packet int)) HidKeys
+  (match (hid_parse d packet)
+    ((Ok m) (HidKeys m (nil HidDown)))
+    ((Err why) (HidKeys (HidMap false (nil HidRep)) (nil HidDown)))))
+
+; Each report's id and its length, the id byte included when there is one.
+(def rep_sizes ((m HidMap)) (list int)
+  (rep_size_line (.reps m) (.ids m)))
+
+(def rep_size_line ((rs (list HidRep)) (ids bool)) (list int)
+  (if (is_empty rs) ""
+      (match (head rs)
+        ((HidRep id bit uses)
+          (append (digits id) (append ":" (append (digits (hid_nbytes (head rs) ids)) (append " " (rep_size_line (tail rs) ids)))))))))
+
+; The remote's keys, or an empty map when the descriptor was refused.
+(def remote_keys () HidKeys
+  (match (hid_parse (remote_desc) 64)
+    ((Ok m) (HidKeys m (nil HidDown)))
+    ((Err why) (HidKeys (HidMap false (nil HidRep)) (nil HidDown)))))
+
+; A boot keyboard read from its descriptor.
+(def boot_keys () HidKeys
+  (match (hid_parse (boot_desc) 8)
+    ((Ok m) (HidKeys m (nil HidDown)))
+    ((Err why) (HidKeys (HidMap false (nil HidRep)) (nil HidDown)))))
+
+; What report changed, as code:value, or none when it was not read.
+(def saw ((k HidKeys) (report (list int))) (list int)
+  (match (hid_step k report)
+    ((None) "none")
+    ((Some s) (match s ((HidStep cs k2) (changes_text cs))))))
+
+; k after report, unchanged when the report was not read.
+(def after ((k HidKeys) (report (list int))) HidKeys
+  (match (hid_step k report)
+    ((None) k)
+    ((Some s) (match s ((HidStep cs k2) k2)))))
+
+; Report 1: the id, the modifier byte, the reserved byte, one usage.
+(def kreport ((usage int) (mods int)) (list int)
+  (cons 1 (cons mods (cons 0 (cons usage (zeros 5))))))
+
+; Report 3: the id and one little-endian usage.
+(def creport ((usage int)) (list int)
+  (cons 3 (cons (bit_and usage 255) (cons (bit_shr usage 8) (nil int)))))
+
+; Report 5: the id and the system bits, power in bit 0, sleep in bit 1.
+(def preport ((bits int)) (list int)
+  (cons 5 (cons bits (nil int))))
+
+; Three reports: keyboard 9 bytes with its id, consumer 3, system 2.
+(def test_remote_shape () int
+  (check_str "reports" (parsed (remote_desc) 64) "1:9 3:3 5:2 "))
+
+; The keyboard report is 9 bytes, past an 8-byte packet.
+(def test_remote_packet () int
+  (check_str "past 8" (parsed (remote_desc) 8) "a report of 9 bytes is past the endpoint's 8"))
+
+; Up, down, left, right: usages 0x52, 0x51, 0x50, 0x4F, codes 103, 108,
+; 105, 106, as Linux gave them for the remote on Raspberry Pi OS.
+(def test_remote_arrows () int
+  (add (check_str "up" (saw (remote_keys) (kreport 82 0)) "103:1")
+       (add (check_str "down" (saw (remote_keys) (kreport 81 0)) "108:1")
+            (add (check_str "left" (saw (remote_keys) (kreport 80 0)) "105:1")
+                 (check_str "right" (saw (remote_keys) (kreport 79 0)) "106:1")))))
+
+; Page up and page down, usages 0x4B and 0x4E, codes 104 and 109.
+(def test_remote_page () int
+  (add (check_str "page up" (saw (remote_keys) (kreport 75 0)) "104:1")
+       (check_str "page down" (saw (remote_keys) (kreport 78 0)) "109:1")))
+
+; A digit, backspace and the menu key: usages 0x1E, 0x2A and 0x65.
+(def test_remote_keys () int
+  (add (check_str "1" (saw (remote_keys) (kreport 30 0)) "2:1")
+       (add (check_str "backspace" (saw (remote_keys) (kreport 42 0)) "14:1")
+            (check_str "menu" (saw (remote_keys) (kreport 101 0)) "127:1"))))
+
+; Shift then a, so a is shifted, as a boot keyboard orders them.
+(def test_remote_shift () int
+  (check_str "shift, a" (saw (remote_keys) (kreport 4 2)) "42:1 30:1"))
+
+; Letting go of up is a release, and only that.
+(def test_remote_release () int
+  (let k (after (remote_keys) (kreport 82 0))
+    (check_str "up" (saw k (kreport 0 0)) "103:0")))
+
+; OK, Back and Home: consumer 0x041, 0x224 and 0x223, codes 353, 158, 172.
+(def test_remote_ok_back_home () int
+  (add (check_str "ok" (saw (remote_keys) (creport 65)) "353:1")
+       (add (check_str "back" (saw (remote_keys) (creport 548)) "158:1")
+            (check_str "home" (saw (remote_keys) (creport 547)) "172:1"))))
+
+; Mute, volume up and down: 0x0E2, 0x0E9, 0x0EA, codes 113, 115, 114.
+(def test_remote_volume () int
+  (add (check_str "mute" (saw (remote_keys) (creport 226)) "113:1")
+       (add (check_str "up" (saw (remote_keys) (creport 233)) "115:1")
+            (check_str "down" (saw (remote_keys) (creport 234)) "114:1"))))
+
+; Play/pause, next and previous: 0x0CD, 0x0B5, 0x0B6, codes 164, 163, 165.
+(def test_remote_media () int
+  (add (check_str "play" (saw (remote_keys) (creport 205)) "164:1")
+       (add (check_str "next" (saw (remote_keys) (creport 181)) "163:1")
+            (check_str "previous" (saw (remote_keys) (creport 182)) "165:1"))))
+
+; Voice command, 0x0CF, code 582. A usage the table does not name is
+; dropped, and the mute it replaces is let go.
+(def test_remote_voice_unknown () int
+  (let k (after (remote_keys) (creport 226))
+    (add (check_str "voice" (saw (remote_keys) (creport 207)) "582:1")
+         (add (check_str "unknown" (saw (remote_keys) (creport 48)) "")
+              (check_str "mute let go" (saw k (creport 48)) "113:0")))))
+
+; Power, generic desktop 0x81, code 116. Sleep, 0x82, code 142.
+(def test_remote_power () int
+  (add (check_str "power" (saw (remote_keys) (preport 1)) "116:1")
+       (add (check_str "sleep" (saw (remote_keys) (preport 2)) "142:1")
+            (check_str "let go" (saw (after (remote_keys) (preport 1)) (preport 0)) "116:0"))))
+
+; A report of another id does not let a held key go.
+(def test_remote_other_id () int
+  (let k (after (remote_keys) (creport 226))
+    (add (check_str "ignored" (saw k (cons 2 (zeros 4))) "none")
+         (check_str "still held" (saw (after k (cons 2 (zeros 4))) (creport 0)) "113:0"))))
+
+; A keyboard rollover says nothing, and the key that was held stays.
+(def test_remote_rollover () int
+  (let k (after (remote_keys) (kreport 82 0))
+    (add (check_str "ignored" (saw k (kreport 1 0)) "none")
+         (check_str "still held" (saw (after k (cons 1 (cons 0 (cons 0 (repeat 6 1))))) (kreport 0 0)) "103:0"))))
+
+; Unplugging lets every report's keys go.
+(def test_remote_let_go () int
+  (let k (after (after (remote_keys) (kreport 82 0)) (creport 65))
+    (check_str "both" (changes_text (hid_let_go k)) "103:0 353:0")))
+
+; A boot keyboard's descriptor is one report of 8 bytes, no id.
+(def test_boot_shape () int
+  (check_str "8 bytes" (parsed (boot_desc) 8) "0:8 "))
+
+; The same press the boot protocol reports, shift before the key.
+(def test_boot_agrees () int
+  (let r (report 2 (one 4))
+    (add (check_str "descriptor" (saw (boot_keys) r) "42:1 30:1")
+         (check_str "boot protocol" (between (nothing) r) "42:1 30:1"))))
+
+; And the same release: the key, then the modifier.
+(def test_boot_release () int
+  (let (down (report 2 (one 4)) up (nothing))
+    (add (check_str "descriptor" (saw (after (boot_keys) down) up) "30:0 42:0")
+         (check_str "boot protocol" (between down up) "30:0 42:0"))))
+
+; An item with no data, a collection left open, an end with none open,
+; and an empty descriptor.
+(def test_malformed () int
+  (add (check_str "cut short" (parsed (bytes_of "050109") 64) "an item runs past the descriptor")
+       (add (check_str "not ended" (parsed (bytes_of "05010906a101") 64) "a collection is not ended")
+            (add (check_str "end none" (parsed (bytes_of "c0") 64) "end collection with none open")
+                 (check_str "empty" (parsed (nil int) 64) "empty report descriptor")))))
+
+; Sixty-four key slots do not fit an 8-byte packet.
+(def test_past_packet () int
+  (check_str "wider" (parsed (bytes_of "0507190029ff150025ff750895408100") 8) "a field is wider than the endpoint's packet"))
+
+; A report id of 0 is reserved, and a report with none cannot share a
+; descriptor with one that has an id.
+(def test_report_id_refused () int
+  (add (check_str "id 0" (parsed (bytes_of "8500") 64) "a report id of 0")
+       (check_str "mixed" (parsed (bytes_of "0507190029ff150025ff750895018100850195018100") 64) "a report id and a report with none")))
+
+; The air mouse has no keyboard, consumer or system-power usage.
+(def test_no_keyboard () int
+  (check_str "air mouse" (parsed (mouse_desc) 64) "no keyboard usages"))
+
+; A consumer control with no keyboard page is still a keyboard's keys.
+(def test_consumer_only () int
+  (match (hid_parse (consumer_desc) 64)
+    ((Ok m) (check_str "mute" (saw (HidKeys m (nil HidDown)) (creport 226)) "113:1"))
+    ((Err why) (fail_because "consumer" why))))
+
+; An array of the letters, usages 4 to 29, whose values are 1 to 26: 1 is
+; a, 4 is d and no a, though a's usage is 4, and 0 and 27 are no key.
+(def test_logical_minimum () int
+  (let k (keys_of (bytes_of "05071904291d1501251a750895018100") 8)
+    (add (check_str "1" (saw k (one 1)) "30:1")
+         (add (check_str "4" (saw k (one 4)) "32:1")
+              (add (check_str "0" (saw k (one 0)) "")
+                   (check_str "27" (saw k (one 27)) ""))))))
+
+; Interface 2's HID descriptor says 121 bytes; interface 3 has none.
+(def test_report_len () int
+  (let cfg (bytes_of "090402000103000100092111010001227900090403000103000000")
+    (add (check_int "interface 2" (match (hid_report_len cfg 2) ((Some n) n) ((None) -1)) 121)
+         (check_bool "interface 3" (eq (hid_report_len cfg 3) ((None int))) true))))
+
+; The remote's first collection, through its end collection, is 65 bytes
+; and parses as the keyboard report alone. The configuration said 121,
+; so that transfer is refused.
+(def test_short_transfer () int
+  (let (full (remote_desc) prefix (take full 65))
+    (add (check_str "prefix parses" (parsed prefix 64) "1:9 ")
+         (add (check_str "short" (fetched prefix 121 64) "a report descriptor shorter than the configuration said")
+              (check_str "whole" (fetched full 121 64) "1:9 3:3 5:2 ")))))
+
+; An input whose size or count is 0 is refused, not passed over.
+(def test_input_none () int
+  (add (check_str "size 0" (parsed (bytes_of "750095018100") 8) "an input of size 0")
+       (check_str "count 0" (parsed (bytes_of "750895008100") 8) "an input of count 0")))
+
+; A report id over 255 does not fit the id byte. 255 still does.
+(def test_report_id_byte () int
+  (add (check_str "256" (parsed (bytes_of "860001") 8) "a report id past one byte")
+       (check_str "255" (parsed (bytes_of "85ff0507190029ff150025ff750895018100") 8) "255:2 ")))
+
+; Push, a new id and a wider size, then pop: the input keeps the id and
+; the size from before the push. Without the pop it keeps the new ones.
+(def test_push_restores () int
+  (add (check_str "restored" (parsed (bytes_of "0507190029ff150025ff850175089501a485037510b48100") 8) "1:2 ")
+       (check_str "inside" (parsed (bytes_of "0507190029ff150025ff850175089501a4850375108100") 8) "3:3 ")))
+
+; Pop restores the usage page too, so the key is the keyboard's, not the
+; consumer page's that was current inside the push.
+(def test_push_page () int
+  (check_str "keyboard" (saw (keys_of (bytes_of "0507a4050cb4190029ff150025ff750895018100") 8) (cons 30 (nil int))) "2:1"))
+
+; The stack holds four. A fifth push is refused, and a pop with nothing
+; pushed is refused. Four pushes still leave the size that was current.
+(def test_push_bounds () int
+  (add (check_int "four" (hid_stack_max) 4)
+       (add (check_str "pop" (parsed (bytes_of "b4") 8) "global pop with none pushed")
+            (check_str "past" (parsed (bytes_of "a4a4a4a4a4") 8) "global push past the stack"))))
+
+(def test_push_fits () int
+  (check_str "four saved" (parsed (bytes_of "75089501a4a4a4a40507190029ff150025ff8100") 8) "0:1 "))
+
+; A long item is refused whole, and one cut off is still an item past
+; the descriptor.
+(def test_long_item () int
+  (add (check_str "long" (parsed (bytes_of "fe0000") 8) "a long item")
+       (check_str "cut off" (parsed (bytes_of "fe02") 8) "an item runs past the descriptor")))
+
+; A delimiter chooses which usage a field takes, so it is refused. A
+; reserved main item might place a field, and is refused.
+(def test_layout_item () int
+  (add (check_str "delimiter" (parsed (bytes_of "a901") 8) "a delimiter")
+       (check_str "main" (parsed (bytes_of "00") 8) "a main item is not handled")))
+
+; A reserved global or local item is refused the same way.
+(def test_reserved_item () int
+  (add (check_str "global" (parsed (bytes_of "c4") 8) "a global item is not handled")
+       (check_str "local" (parsed (bytes_of "c8") 8) "a local item is not handled")))
+
+; A physical range, a unit and a feature leave a boot keyboard's report
+; as it was. A designator and a string index are not usages: one bit of
+; key A, and the string's 0x1E is not a second key.
+(def test_skipped_items () int
+  (add (check_str "boot" (parsed (append (bytes_of "3500450055006500b0") (boot_desc)) 8) "0:8 ")
+       (add (check_str "same keys" (saw (keys_of (append (bytes_of "3500450055006500b0") (boot_desc)) 8) (report 2 (one 4))) "42:1 30:1")
+            (check_str "not a usage" (saw (keys_of (bytes_of "050709043901791e15002501750195028102") 8) (cons 3 (nil int))) "30:1"))))

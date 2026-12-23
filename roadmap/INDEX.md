@@ -47,6 +47,7 @@ move independently, so several can be active at once.
 | [0069](0069-audio-server.md) An audio server: drivers that only move frames, and one place that mixes | Desktop | active | 6/7 | – | sound.md, devices.md, programs.md, demo.md, pi5.md, testing.md |
 | [0070](0070-screenshots.md) Screenshots as GNOME takes them: the screen, a window, Print Screen, a notice | Desktop | idea | – | – | desktop.md, display.md, programs.md, testing.md |
 | [0071](0071-ssh-client.md) An SSH client: a shell, a command and a file on another machine | Network | active | 8/10 | 0048 (met), 0047 | network.md, programs.md, testing.md |
+| [0075](0075-hid-report-descriptors.md) Keyboards that describe their reports: remotes and media keys | Pi 5 | active | 2/3 | – | devices.md, pi5.md, programs.md, testing.md |
 
 ## Ready
 
@@ -88,6 +89,11 @@ Python) and the connection protocol are in, and `ssh` runs a command
 and a shell, and `scp` copies a file both ways, on QEMU against the
 host's own `sshd` (the `ssh` e2e case); a password to a real server
 from QEMU, then the Pi 5, are next.
+[0075](0075-hid-report-descriptors.md), keyboards that describe their
+reports, is active: `usb-hid` reads a keyboard that is not a boot
+interface by its report descriptor, its consumer keys as Linux's codes,
+and a G20S Pro remote's keys have been seen on a Pi 5; a mouse that is
+not a boot mouse, the remote's own, is next.
 Every
 other goal left is an `idea`, without steps. On
 the display,
