@@ -105,22 +105,18 @@ requests waiting served 128 before another's, a volume's request after
 15 of another pid's writes, each request's cost, and the bound: a
 ninth request of a pid refused, and never a `close` or a notice.
 
-`hid_test.l0` reads report descriptors and the keys their reports press
-and release. The G20S Pro's interface 2 is three reports, a keyboard of
-9 bytes, one consumer usage and system power, and each button read
-there on Raspberry Pi OS is the Linux code `hid-input` gives, an
-unknown consumer usage dropped. An array whose logical minimum is not
-its first usage is read from that minimum. A boot keyboard's descriptor
-agrees with the boot protocol's press and release. A descriptor cut
-short, a transfer shorter than the length the configuration gave, a
-collection left open, an end collection with none open, a report id of 0 or past one byte, a report
-id mixed with a report that has none, an input of size 0 or count 0, a
-push past four global states, a pop with nothing pushed, a long item, a
-delimiter, a reserved item, a field wider than the endpoint's packet,
-and the remote's air mouse, which has no keyboard usage, are refused.
-Push and pop put the global state back. A physical range, a unit, a
-designator or a string index leaves the boot keyboard's keys as they
-were.
+`report_test.l0`, beside `usb-hid`, reads report descriptors and the keys
+their reports press and let go. The G20S Pro's interface 2 is three
+reports, a keyboard of 9 bytes, one consumer usage and system power, and
+each button read there on Raspberry Pi OS is the Linux code `hid-input`
+gives, an unknown consumer usage dropped. A boot keyboard's descriptor
+agrees with the boot protocol's press and release. The other ways HID
+has of saying keys are each read: 32-bit usages, usages and ranges
+mixed, a last usage repeated, arrays of listed usages, signed and
+shifted logical ranges, values that mean nothing, a bit a key, and a key
+in two reports. Each reason to refuse a descriptor has a case. And
+`usb-hid_test.l0` hands such a keyboard's reports to the driver beside a
+boot keyboard's and mouse's, and unplugs it with keys held.
 
 Each case of `tests/e2e/` is a directory:
 - `etc/`, with its `inittab` and any other files;

@@ -144,7 +144,7 @@ A boot keyboard is put in the boot protocol and SET_IDLE(0). Its
 let go (Linux's key codes, then `keymap.l0`'s characters). A keyboard
 that is not a boot interface stays in the report protocol. `usb-hid`
 reads its report descriptor (GET_DESCRIPTOR, report, from the
-interface) before claiming it. When the descriptor can be used it sets
+interface; `report.l0`) before claiming it. When the descriptor can be used it sets
 SET_IDLE(0), opens the interrupt endpoint, and serves `keyboard`. The
 descriptor's input reports name the keys. A keyboard-page usage or
 modifier is the boot keyboard's code. A consumer-page usage is Linux's
@@ -154,8 +154,8 @@ up 0x0E9 is 115, volume down 0x0EA is 114, play/pause 0x0CD is 164,
 next 0x0B5 is 163, previous 0x0B6 is 165, and voice command 0x0CF is
 582. Generic desktop system power 0x81 is 116 and system sleep 0x82 is
 142. Any other usage is dropped. Presses and releases are the change
-from the previous report of that report id, keys let go, then
-modifiers, then keys pressed, as a boot report's are. A held key
+in the keys all of its reports hold, each as it last said, in the order
+a boot report's are: keys let go, then modifiers, then keys pressed. A held key
 repeats in the driver, 500 ms then every 33 ms. Listeners of
 `keyboard` get these keys as any other key.
 
@@ -167,15 +167,29 @@ item, a collection not ended or ended with none open, a report id of 0
 or past one byte, a report id mixed with a report that has none, an
 input of size 0 or of count 0, a field wider than the endpoint's
 packet, a report longer than that packet, or no keyboard, consumer or
-system-power usage. Push and Pop keep a stack of four global states
-(the usage page, the logical range, the report size, count and id); a
-further push, or a pop with nothing pushed, is refused. A reserved
-main item, a reserved global, a delimiter or a reserved local item is
-refused, since ignoring it could place a field somewhere else. Physical
-minimum and maximum, the unit and its exponent, designators and string
-indices do not move a field, and are skipped. An output or a feature
-only ends the local usages. An array slot's value counts usages from
-the logical minimum, which is the first of the range.
+system-power key it has a code for. So are a usage range with one end,
+or a usage before its second, one upside down or across two pages, a
+key's field of more than 32 bits or with an empty logical range, and a
+descriptor whose fields come to more than 1024 keys and array slots,
+so that no report costs much to read. Push and Pop keep a stack of
+four global states (the usage page, the logical range, the report
+size, count and id); a further push, or a pop with nothing pushed, is
+refused. A reserved item of any type, or a delimiter, is refused,
+since ignoring it could place a field somewhere else. Physical minimum
+and maximum, the unit and its exponent, designators and string indices
+do not move a field, and are skipped. An output or a feature only ends
+the local usages.
+
+A field's usages are its usage items and ranges in the order given,
+each of the page at the input, or of its own if it is 32 bits. A
+variable field has a control for each, the last standing for any past
+them. An array slot's value counts them from the logical minimum.
+Values are signed if that minimum is below 0, and one outside the
+logical range is no key. A key two of a keyboard's reports hold is let
+go once neither does. A relative field's key, as a volume knob's, is
+pressed and let go by each report that says it. A rollover error, in
+any array of keys held, leaves what was held. Buffered bytes are
+passed over, as a constant field is.
 
 A boot mouse is put in the boot protocol too, and its reports give its
 buttons, movement and wheel. Beside them it takes QEMU's `usb-tablet`, a HID interface of no boot subclass
@@ -256,6 +270,9 @@ reach the shell and the windows and the mouse moves the pointer.
   its `usb-tablet` and `usb-audio` speaker, only, on root ports only,
   no hubs. Of HID keyboards that are not boot interfaces, only the G20S
   Pro remote's dongle, 4842:0001, has run, on the Pi 5; QEMU has none.
+  One is taken only if its interface says protocol 1, a keyboard's; HID
+  gives the protocol a meaning on boot interfaces alone, so a keyboard
+  that is not one may say 0, and is not seen.
   Isochronous IN endpoints have run on the Pi 5 and QEMU, from
   the Yeti; OUT on QEMU only, to its `usb-audio`, fed from a ring, so
   its sound was heard on the host, and not yet to a speaker on a

@@ -55,7 +55,9 @@ buttons instead of interface 2's keys.
   controls' reports by them.
 - [x] The remote's keys seen by a program on a Pi 5.
 - [ ] A mouse that is not a boot mouse (the remote's air mouse, whose OK
-  and Back become its buttons) read by its descriptor too.
+  and Back become its buttons) read by its descriptor too, and a
+  keyboard whose interface names no protocol, which only its descriptor
+  tells from a mouse.
 
 ## Spec changes
 
@@ -65,9 +67,8 @@ buttons instead of interface 2's keys.
   refuses looks like.
 - **devices.md** names the device tested, as it names the Yeti Nano: the
   G20S Pro's dongle, 4842:0001, its keyboard interface taken.
-- **testing.md**: the new test files. The remote's descriptor in them
-  says where its bytes came from: Linux's `report_descriptor` for
-  4842:0001, read on the Pi 5.
+- **testing.md**: `report_test.l0`, whose remote's descriptor is Linux's
+  `report_descriptor` for 4842:0001, read on the Pi 5.
 - **programs.md** and **pi5.md**: `usb-hid`'s rows.
 
 ## Log
@@ -103,3 +104,23 @@ buttons instead of interface 2's keys.
   not move the pointer in the first; why is not known. Started again
   from power off, the mouse moved it throughout, the remote's keys
   pressed and held meanwhile.
+- 2026-12-23: two reviews of the change, by ChatGPT and by Gemini, each on
+  its own, found valid descriptors misread (32-bit usages, listed arrays,
+  mixed usages, signed and upper logical ranges), a value that means
+  nothing taken for a rollover, which left a key held, a report that took
+  0.4 s to read, and the driver's side of it hardly tested. The reading
+  is now `report.l0`, a file of its own, `hid.l0` again as it was before
+  this goal, and the same report takes 0.3 ms, both on the host. Host
+  tests: `report_test` 65, `hid_test` 25, `usb-hid_test` 25. What they
+  found that was there before is [0076](0076-usb-input-holds-up.md).
+- 2026-12-23: the same two looked again at the fixes. ChatGPT found a
+  descriptor that took 0.8 s to read, a rollover in an array of its own
+  passed over, buffered bytes read as keys, and arrays and class
+  descriptors judged by what they could not say. Gemini found a volume
+  knob's turn read as a key held, which then repeated for ever, another
+  setting's descriptor length taken, and ranges cut short accepted. Each
+  is fixed, with a test but for the time.
+- 2026-12-23: the fixed version ran on the Pi 5: all 29 buttons gave their
+  codes, volume up held repeated until let go, none stayed held, and the
+  boot keyboard typed. One of the first three presses of Up was not seen;
+  the next five were. Why is not known.
