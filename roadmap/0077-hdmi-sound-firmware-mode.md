@@ -60,10 +60,12 @@ M2MC off since boot, with nothing changed but what was typed at the shell:
 
 - [x] The clocks turned on by themselves on that monitor, to learn whether
       they are enough for sound, and whether the picture blinks.
-- [ ] Decide who turns them on when no mode is set: `hvs`, before it
-      serves `display`, which `hdmi-audio` waits for, is the likely one,
-      as it does so already for a mode.
-- [ ] That change, and a run of each kind of monitor on a board.
+- [x] Decide who turns them on when no mode is set: `hvs`, before it
+      serves `display`, which `hdmi-audio` waits for, as it does so
+      already for a mode.
+- [x] That change, and a run on a board with a monitor that prefers the
+      firmware's mode.
+- [ ] A run with a monitor whose mode `hvs` sets, as 0063's 4K one.
 
 ## Spec changes
 
@@ -79,3 +81,11 @@ M2MC off since boot, with nothing changed but what was typed at the shell:
   Written up; no code changed.
 - 2026-12-23: the clocks turned on by hand, beside the running desktop:
   no blink, and the chime heard. No code changed.
+- 2026-12-23: `hvs` turns them on in `taken_over`, whatever set the mode.
+  A cold boot from a card on that board and monitor, with nothing typed:
+  M2MC and PIXEL_BVB off, then on at their rates, 0.33 to 0.35 s after the
+  kernel started; `hdmi0` attached at 0.37 s; the chime at 3.4 s, heard,
+  and no blink seen. What the two clocks cost in power was not measured;
+  they stay on, as they do where `hvs` sets a mode. A firmware that
+  answered for CORE and DISP and then not at all for these would hold the
+  screen back by some 14 s, by reading the code; none has been seen to.

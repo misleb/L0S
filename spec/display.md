@@ -237,7 +237,10 @@ Scaler (SCALER6), so no pixel is copied:
    found the firmware set HDMI0 up for 1920x1080 in full but left those
    two clocks off, and DISP; `hvs` then asks the firmware to turn them
    on at those rates (`hdmi_clocks_ready`) before it touches HDMI0, and
-   sets the mode as above, which on the board gave 4K at 60 Hz. The boot
+   sets the mode as above, which on the board gave 4K at 60 Hz. With no
+   mode to set, as where the monitor prefers the one the firmware gave
+   it, `hvs` turns them on all the same before it serves, for the sound
+   ([sound.md](sound.md#sound-on-the-raspberry-pi-5)). The boot
    argument `hdmi=boot` keeps the firmware's mode, and `hdmi=30` asks
    for the preferred size at 30 Hz, if the EDID has a timing of it.
    Without HDMI0's regions, as under an older L0, `hvs` keeps the
