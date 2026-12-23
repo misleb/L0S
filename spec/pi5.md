@@ -90,7 +90,9 @@ and `FB0 … 1920x1080` in its log), `hvs` set the monitor's 3840x2160 at
 that line the firmware has shown no splash and left HDMI0's clocks off,
 DISP, M2MC and PIXEL_BVB, though it set HDMI0 up for 1920x1080; `hvs`
 turns them on itself ([display.md](display.md)), and such a boot then
-gave 4K at 60 Hz and the chime too. A card boot also
+gave 4K at 60 Hz and the chime too. On an 8 GB board with a monitor that
+prefers 1920x1080 they were off with that line as well, and there `hvs`,
+with no mode to set, turned them on and the chime played. A card boot also
 needs, as a network boot does not, the Ethernet PHY let out of reset,
 which `gem` does ([network.md](network.md)); and 2026-10-30's
 bootloader narrows RP1's DMA window on either boot, which `rp1_up`

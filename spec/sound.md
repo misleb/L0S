@@ -206,12 +206,12 @@ plays. HDMI's part:
    reply says how many. A `start` at another rate stops the channel,
    sets the MAI up again and starts the ring anew, silent.
 
-It starts once `display` is served, since `hvs` sets HDMI0's mode and,
-when it does, turns on its M2MC clock if the firmware left it off. A
-read of HDMI0's registers without M2MC stalls the CPU, so `hdmi-audio`
-asks the firmware whether it runs, and if not says so and plays nothing:
-so it was on a monitor whose mode the firmware had already set. It plays only if `SCHEDULER_CONTROL` says
-HDMI0 sends HDMI, not DVI. `hdmi-audio probe` reads the channel's
+It starts once `display` is served, since `hvs` first sets HDMI0's mode,
+or keeps the firmware's, and either way turns on its M2MC clock if the
+firmware left it off. A read of HDMI0's registers without M2MC stalls
+the CPU, so `hdmi-audio` asks the firmware whether it runs all the same,
+and if not says so and plays nothing. It plays only if
+`SCHEDULER_CONTROL` says HDMI0 sends HDMI, not DVI. `hdmi-audio probe` reads the channel's
 registers and, once M2MC runs, the MAI's, the audio packets', the clock
 regeneration's and the PHY's, and the HVS's version, writing none. On
 the board it read back every word as written, the channel on another
