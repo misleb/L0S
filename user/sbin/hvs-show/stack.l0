@@ -1,0 +1,86 @@
+; stack.l0 -- hvs-show's stacks, purely: a screen of layers each at its own
+; opacity, as display's stack asks it (asked.l0), as pieces for units.l0
+; to plan. A layer is one piece: the part of its buffer it shows, cut to
+; the screen as pieces.l0 cuts a layer, with its opacity, its pixels' own
+; alpha if its buffer is of premultiplied ones, and how far within a pixel
+; it starts. The screen cuts whole pixels off, so a cut piece starts as far
+; into its first pixel as the layer does.
+;
+; A layer hides what is beneath it only where it is wholly opaque: at full
+; opacity, of a buffer without alpha. A layer wholly hidden is not fetched;
+; one partly hidden is fetched whole. A stack is planned whole or refused,
+; never less a layer.
+
+; A stack's pieces, the topmost first; or why it cannot be shown.
+(data StackPieces (StackPieces (list Shot)) (NoStackPieces (list int)))
+
+; The screen w by h of the stack ls over bufs, of which yuv are photographs
+; and premult of premultiplied pixels, as planes beside shown, the UPM and
+; LBM of every list the channel may still read. Refused for a layer that
+; can be none (asked.l0's stack_layer_refusal), of a buffer not there or a
+; part not in it, scaled, or filtered and no photograph; or for more than
+; the HVS has room for.
+(def stack_planned ((w int) (h int) (ls (list StackLayer)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (premult (Map int bool)) (shown (list Alloc))) ScreenPlan
+  (match (stack_pieces w h ls bufs yuv premult (nil Shot))
+    ((NoStackPieces why) (NoScreenPlan why))
+    ((StackPieces shots) (shots_planned (stack_seen shots (nil Rect) (nil Shot)) bufs yuv shown))))
+
+; The pieces of the stack ls, the bottom first, onto acc, so the topmost
+; first; or why the first layer that cannot be shown cannot. One at opacity
+; 0 is checked as any other.
+(def stack_pieces ((w int) (h int) (ls (list StackLayer)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (premult (Map int bool)) (acc (list Shot))) StackPieces
+  (if (is_empty ls)
+      (StackPieces acc)
+      (let (l (head ls)
+            id (.id l)
+            why (stack_layer_refusal l))
+        (if (not (is_empty why))
+            (NoStackPieces why)
+            (match (map_get bufs id)
+              ((None) (NoStackPieces (append "no buffer " (digits id))))
+              ((Some b)
+                (let no (stack_buffer_refusal l b (map_has yuv id))
+                  (if (is_empty no)
+                      (stack_pieces w h (tail ls) bufs yuv premult (stack_layer_onto w h l b (map_has premult id) acc))
+                      (NoStackPieces no)))))))))
+
+; Why layer l cannot show its buffer b, a photograph if photo; empty if it
+; can. Only a photograph's plane has the filter's words.
+(def stack_buffer_refusal ((l StackLayer) (b Buffer) (photo bool)) (list int)
+  (let why (stack_source_refusal l (.bw b) (.bh b))
+    (if (not (is_empty why)) why
+        (or (not (eq (.sw l) (.w l))) (not (eq (.sh l) (.h l)))) "this display does not scale: a layer's part must be as large as the layer"
+        (and (fine_filtered (.fine l)) (not photo)) "this display filters nv12 buffers alone: any other starts at -1 -1"
+        "")))
+
+; Layer l of buffer b, whose pixels are premultiplied if pm, onto acc, if
+; it is seen and any of it is on the screen w by h.
+(def stack_layer_onto ((w int) (h int) (l StackLayer) (b Buffer) (pm bool) (acc (list Shot))) (list Shot)
+  (if (eq (.a l) 0)
+      acc
+      (let (solid (and (not pm) (eq (.a l) (full_opacity)))
+            cover (if solid (cons (Rect (.x l) (.y l) (.w l) (.h l)) (nil Rect)) (nil Rect))
+            ps (buffer_pieces w h (stack_part l b) (.x l) (.y l) 0 pm cover (mul 16 (.id l)) (nil Piece)))
+        (if (is_empty ps)
+            acc
+            (cons (Shot (head ps) (Look (if pm (BlendPremult) (BlendOpaque)) (.a l)) (.fine l)) acc)))))
+
+; The part of buffer b that layer l shows, as a buffer of its own in the
+; same pages, its rows as far apart. A photograph's stand-in is cut the
+; same way, and where the cut starts says where in the photograph its
+; planes start (yuv.l0's yuv_origin).
+(def stack_part ((l StackLayer) (b Buffer)) Buffer
+  (match b
+    ((Buffer bw bh sd va n addr cs)
+      (Buffer (.sw l) (.sh l) sd va n (add addr (mul 4 (add (mul (.sy l) sd) (.sx l)))) cs))))
+
+; shots, the topmost first, without those wholly under the covers of those
+; above them, covered, the bottom first again onto acc.
+(def stack_seen ((shots (list Shot)) (covered (list Rect)) (acc (list Shot))) (list Shot)
+  (if (is_empty shots)
+      acc
+      (match (.piece (head shots))
+        ((Piece r addr pitch alpha key cover)
+          (if (is_empty (rects_minus (cons r (nil Rect)) covered))
+              (stack_seen (tail shots) covered acc)
+              (stack_seen (tail shots) (append cover covered) (cons (head shots) acc)))))))

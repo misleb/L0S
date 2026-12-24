@@ -35,6 +35,9 @@ What is known to differ:
 - It reads `background` and `nv12` in a file of its own, `asked.l0`, which
   belongs in `display_server.l0`: linked there, its texts alone moved the
   places of `hvs`'s, and so its bytes.
+- It gives numbered stacks their tickets in a file of its own,
+  `tickets.l0`, beside `shown.l0`, whose changes have no place for one,
+  and refuses another client's screen while a ticket is on its way.
 - It has a black first frame, where `hvs` shows the wallpaper.
 
 ## Done when

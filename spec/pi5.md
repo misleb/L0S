@@ -111,7 +111,9 @@ place of `hvs`, and `showoff` ([slideshow.md](slideshow.md)), which plays
 the show bundle in the folder `showoff` on a volume named `SHOW`, waited
 for up to 20 s. That can be the card's own FAT32 partition, named `SHOW`,
 with the folder beside the boot files; `tools/mkshow DIR` makes a sample
-one, whose first slide waits for a key. There is no desktop, sound or
+one, which opens on its slideshows screen and whose first slide waits for
+a key. `dev /bin/showoff` in the first stage lets the player reach the
+firmware's mailbox, for its menu's Back to Raspberry Pi OS. There is no desktop, sound or
 network. The serial line is the shell's, so the player takes keys from a
 USB keyboard or a remote alone, and once it ends `run showoff DIR` plays
 another. `PI5_ETC` goes with the other `pi5-` targets too, but
