@@ -1,0 +1,143 @@
+; nv12.l0 -- an NV12 photograph as one plane of an HVS display list on D0:
+; its luma, a byte a pixel, and its chroma, a Cb and Cr pair for each two
+; by two pixels, each fetched from a place of its own; at its own size, or
+; from within a pixel, or scaled. For the driver that shows photographs
+; (roadmap 0078); hvs asks for none. Purely.
+;
+; The order of the words and the places of their fields are those Linux
+; gives the hardware (raspberrypi/linux 80bdb2561255, vc4_plane.c's
+; vc6_plane_mode_set and vc4_regs.h). Where the first pixel falls between
+; samples is worked out here, from where each lies (nv12_middle).
+; The chroma, half as wide and high, always goes through the HVS's filter,
+; so even an unscaled plane has a filter's words, its kernel and line
+; buffer (scaler.l0).
+
+; An NV12 plane: its place and size on the screen, x, y, w and h; where
+; its luma's first byte is, as the HVS reaches memory, how many bytes its
+; rows are apart, and its UPM's first unit and handle; the same for its
+; chroma; where its line buffer starts; the word of list memory its
+; filter's kernel starts at; whether its first pixel is an odd one across,
+; xodd, or down, yodd, of its photograph, and so the second its first
+; chroma pair is for; its alpha, 0 to 4095, all of it; whether its luma is
+; filtered though not scaled, and then how far into its first pixel it
+; starts, across, fx, and down, fy, in 64ths of a pixel, 0 to 63, both 0
+; unless it is filtered so; and the size of the part of the photograph it
+; shows, sw by sh, which is w by h unless it is scaled.
+(data Nv12Plane (Nv12Plane (x int) (y int) (w int) (h int) (yaddr int) (ys int) (yupm int) (yhandle int) (caddr int) (cs int) (cupm int) (chandle int) (lbm int) (kernel int) (xodd bool) (yodd bool) (a int) (filter bool) (fx int) (fy int) (sw int) (sh int)))
+
+; Whether plane p's luma goes through the filter: asked to, or scaled
+; either way. Then it does both ways, so a zoom whose frame at its own
+; size asks for the filter keeps one shape throughout: on a Pi 5 a plane
+; that changed shape from one frame to the next flashed.
+(def nv12_filtered ((p Nv12Plane)) bool
+  (or (.filter p) (or (not (eq (.sw p) (.w p))) (not (eq (.sh p) (.h p))))))
+
+; How many words an NV12 plane takes: 20, or 24 with its luma filtered,
+; which adds POS1 and the luma's three scaling words.
+(def nv12_words_n ((filtered bool)) int (if filtered 24 20))
+
+; The words of NV12 plane p: CTL0, POS0 and CTL2; POS1, the size shown, if
+; its luma is filtered; POS2, the size fetched, a pixel more each way it
+; starts within one, as the last pixel shown then lies between two; the
+; context word; the luma's three words of where it is, then the chroma's;
+; the line buffer; the chroma's scaling words and the luma's, if it is
+; filtered, each across, down and a context word; the kernel, four times;
+; and the word that ends a list, which CTL0's count takes in.
+(def nv12_words ((p Nv12Plane)) (list int)
+  (let (f (nv12_filtered p)
+        k (bit_and (.kernel p) 16383)
+        luma (if f (nv12_scaling (nv12_luma_word (.sw p) (.w p) (.fx p)) (nv12_luma_word (.sh p) (.h p) (.fy p))) (nil int))
+        chroma (nv12_scaling (nv12_chroma_word (.sw p) (.w p) (.xodd p) (.fx p)) (nv12_chroma_word (.sh p) (.h p) (.yodd p) (.fy p)))
+        fetched (plane_pos2 (add (.sw p) (nv12_more (.fx p))) (add (.sh p) (nv12_more (.fy p))))
+        sizes (cons fetched (cons (plane_context) (nil int)))
+        ends (cons k (cons k (cons k (cons k (cons (dlist_end) (nil int)))))))
+    (cons (nv12_ctl0 f)
+      (cons (plane_pos0 (.x p) (.y p))
+        (cons (nv12_ctl2 (.a p))
+          (append (if f (cons (plane_pos2 (.w p) (.h p)) sizes) sizes)
+            (append (plane_ptr_words (.yaddr p) (.ys p) (.yupm p) (.yhandle p))
+              (append (plane_ptr_words (.caddr p) (.cs p) (.cupm p) (.chandle p))
+                (cons (.lbm p) (append chroma (append luma ends)))))))))))
+
+; How many pixels more a plane fetches that starts f 64ths into one: 1,
+; or 0 from a whole one.
+(def nv12_more ((f int)) int (if (gt f 0) 1 0))
+
+; The three words of a plane of memory from addr, its rows pitch bytes
+; apart, its UPM from unit upm with handle handle.
+(def plane_ptr_words ((addr int) (pitch int) (upm int) (handle int)) (list int)
+  (cons (plane_ptr0 addr upm handle)
+    (cons (bit_and addr 4294967295) (cons (bit_and pitch 131071) (nil int)))))
+
+; CTL0: VALID, bit 30; NEXT, how many words the plane takes, bits 29 to
+; 24; ALPHA_MASK, bits 19 and 18, 3, its pixels having no alpha; UNITY,
+; bit 15, unless its luma is filtered; and PIXEL_FORMAT 9, luma and Cb and
+; Cr in two planes, a pair for four pixels. Its memory linear, Cb before
+; Cr, and the filter both ways are all 0.
+(def nv12_ctl0 ((filtered bool)) int
+  (bit_or (bit_shl 1 30) (bit_or (bit_shl (nv12_words_n filtered) 24)
+    (bit_or (bit_shl 3 18) (bit_or (if filtered 0 (bit_shl 1 15)) 9)))))
+
+; CTL2: the matrix that makes its colors RGB, bits 22 to 20, which the
+; driver must have loaded (matrix.l0); CSC_ENABLE, bit 19, which uses it;
+; and ALPHA, bits 15 to 4, the plane's alpha a (look.l0's look_alpha).
+(def nv12_ctl2 ((a int)) int
+  (bit_or (bit_shl (cfc_709_full) 20) (bit_or (bit_shl 1 19) (bit_shl (look_alpha a) 4))))
+
+; ------------------------------------------------------------- scaling
+
+; A filter's words for one of a plane's two fetches: across, down, and a
+; context word.
+(def nv12_scaling ((across int) (down int)) (list int)
+  (cons across (cons down (cons (plane_context) (nil int)))))
+
+; A scaling word: AGC, bit 30; SCALE, bits 24 to 8, how many samples the
+; fetch steps for each pixel of the screen, in 65,536ths; and IPHASE, bits
+; 6 to 0, how far the first pixel's middle is past the first sample's, in
+; 64ths of a sample, signed. From a whole pixel, shown at 2/3 to twice
+; its size, it is never past 63; from within one and made smaller it can
+; be, and is held there, which is up to a quarter of a pixel out.
+(def nv12_scale_word ((scale int) (phase int)) int
+  (bit_or (bit_shl 1 30) (bit_or (bit_shl scale 8) (bit_and (min 63 phase) 127))))
+
+; How far the first pixel's middle is past the part's edge, in 64ths of
+; the photograph's pixels, for src of them shown over dst: half a pixel of
+; the screen, which is src / dst of one of them, rounded to the nearest.
+(def nv12_middle ((src int) (dst int)) int
+  (div (add (mul 64 src) dst) (mul 2 dst)))
+
+; The luma's scaling word for src pixels shown over dst, from f 64ths into
+; the first: the first sample's middle is half a pixel, 32, past its edge.
+; At its own size from a whole pixel, no phase: 0x41000000. That IPHASE is
+; counted from the sample's middle rests on the chroma's looking right on
+; a Pi 5; that a plane filtered so lands where an unfiltered one does has
+; not been measured there.
+(def nv12_luma_word ((src int) (dst int) (f int)) int
+  (nv12_scale_word (div (bit_shl src 16) dst) (sub (add f (nv12_middle src dst)) 32)))
+
+; The chroma's for the same: a sample for two pixels, its middle between
+; them, a whole pixel, 64, past the pair's edge; from an odd pixel the
+; plane starts a pixel past that edge. In 64ths of a sample, two pixels
+; wide, rounded down. At its own size a quarter of a sample before the
+; first, 0x40800070, or from an odd pixel a quarter past, 0x40800010.
+(def nv12_chroma_word ((src int) (dst int) (odd bool) (f int)) int
+  (nv12_scale_word (div (bit_shl src 16) (mul 2 dst))
+    (sub (div (add (if odd 64 0) (add f (nv12_middle src dst))) 2) 32)))
+
+; --------------------------------------------------------------- lists
+
+; A plane of a list that holds photographs: a packed one and how it looks,
+; or an NV12 one.
+(data ShowPlane (PlanePacked Looked) (PlaneNv12 Nv12Plane))
+
+; The words of a list of such planes, bottom first, and the word that ends
+; it.
+(def show_list_words ((g HvsGen) (ps (list ShowPlane))) (list int)
+  (rev (cons (dlist_end) (show_words_onto g ps (nil int)))))
+
+; The words of ps, reversed, onto acc.
+(def show_words_onto ((g HvsGen) (ps (list ShowPlane)) (acc (list int))) (list int)
+  (if (is_empty ps)
+      acc
+      (show_words_onto g (tail ps)
+        (rev_onto (match (head ps) ((PlanePacked p) (looked_words g p)) ((PlaneNv12 n) (nv12_words n))) acc))))

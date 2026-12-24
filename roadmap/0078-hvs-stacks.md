@@ -1,6 +1,6 @@
 # 0078: The Pi 5 places, fades and scales: `showoff` as it is meant to look
 
-Track: Display · Status: ready · Needs: 0073 (met), 0074 (met) · Spec: display.md, slideshow.md, programs.md, pi5.md, testing.md
+Track: Display · Status: active · Needs: 0073 (met), 0074 (met) · Spec: display.md, slideshow.md, programs.md, pi5.md, testing.md
 
 ## Why
 
@@ -61,14 +61,15 @@ for each.
 
 ## Steps
 
-- [ ] **Planes**: in `hvs`'s `plane.l0`, `pieces.l0` and `regs.l0`, a
-  plane's opacity and its pixels' alpha, multiplied already or not; an
-  NV12 plane, one that starts within a pixel, and one scaled; the
-  filter's kernel, the line buffer each takes, and BT.709's matrix. `hvs` asks for none, and
-  its lists do not change. Each number is traced to where it comes from:
-  a register's layout or a size may be known from Linux's driver, as
-  `hvs`'s are, but no code or table is copied from it; the kernel here is
-  a triangle and the matrix BT.709's own factors.
+- [x] **Planes**: in files of their own beside `hvs`'s, `look.l0`,
+  `nv12.l0`, `scaler.l0` and `matrix.l0`: a plane's opacity and its
+  pixels' alpha, multiplied already or not; an NV12 plane, one that starts
+  within a pixel, and one scaled; the filter's kernel, the line buffer
+  each takes, and BT.709's matrix. `hvs` asks for none, and its lists do
+  not change. Each number is traced to where it comes from: a register's
+  layout or a size may be known from Linux's driver, as `hvs`'s are, but
+  no code or table is copied from it; the kernel here is a triangle and
+  the matrix BT.709's own factors.
 - [ ] **When a list is taken**: for `hvs-show` alone, beside what `hvs`
   uses. A list is dated by the end of frame being handled, not by a count
   read later, which on a Pi 5 told 413 screens of 492 a refresh late. And
@@ -78,17 +79,22 @@ for each.
   been seen to take that path, so its tests are the host's. `hvs` has the
   same two faults, and keeps them until 0079.
 - [ ] **Photographs**: `hvs-show`, in its modules, serving `info`,
-  `buffer`, `forget`, `damage`, `frames`, `layers`, `background` and `nv12`, its releases, and
-  what a client's exit gives up; `pi5/show`, the boot profile that starts
-  it and `showoff`, and the Makefile's `PI5_ETC` to make a card of it; the
-  e2e case with no HVS. On a Pi 5 the sample show plays, in cuts.
+  `buffer`, `forget`, `damage`, `frames`, `layers`, `background` and
+  `nv12`, its releases, and what a client's exit gives up; its own UPM,
+  planned clear of every list the channel may still read, where `hvs`
+  plans beside one; `pi5/show`, the boot profile that starts it and
+  `showoff`, and the Makefile's `PI5_ETC` to make a card of it; the e2e
+  case with no HVS. On a Pi 5 the sample show plays, in cuts.
 - [ ] **Stacks**: `stack`, `premult`, `stackfine` and the numbered two,
   so fades, pushes, captions, pans, the slideshows screen and the menu.
   `tools/mkshow`'s show, which has fades, gains a push, a caption, a pan
   and a grid, which QEMU goes on showing as cuts. Run on a Pi 5.
 - [ ] **Scaling**: `resize`, an NV12 layer from 2/3 to twice its size,
   listed without `hvs-show.resize=try`, the boot argument it has now; the
-  sample show gains a zoom. Run on a Pi 5.
+  sample show gains a zoom. Run on a Pi 5, where a zoom through a
+  photograph's own size is watched for a jump, as step 1's phases are its
+  own. A layer both made smaller and started within a pixel is past what a
+  phase holds: refused, or its whole pixels put in its address.
 
 ## Spec changes
 
@@ -125,3 +131,15 @@ for each.
   that joining the two, which reaches the desktop, is the maintainer's to
   lead: 0079. So step 2, first written to fix `hvs` as well, leaves it as
   it is.
+- 2026-12-23: step 1. The planes are in four new files, and no file `hvs`
+  had is changed: it builds to the same bytes. Compared line by line with
+  Linux's `vc4` at 80bdb2561255, the words, their fields and the matrix's
+  registers are the hardware's, and the kernel and the matrix's factors
+  worked out apart. One function was not: the scaling word followed
+  `vc4_write_ppf` step by step, with its two compromises over rounding,
+  and started a scaled luma, near its own size, half a sample from where
+  one at its own size starts, so that a zoom may have jumped there. It is written anew from where the
+  pixels lie, one formula at every scale, which gives the words seen on a
+  Pi 5 at a photograph's own size. The new phases have not been on a
+  board; step 5 runs them. The luma's line buffer, which never needs more
+  than the chroma's, is no longer counted apart.

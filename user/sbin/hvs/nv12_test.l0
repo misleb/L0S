@@ -1,0 +1,116 @@
+; nv12_test.l0 -- tests of nv12.l0. The scaling words were worked out
+; apart from L0, in Python, from where each pixel's middle lies.
+
+; ws as hex, a space after each.
+(def words_text ((ws (list int))) (list int)
+  (if (is_empty ws) "" (append (hex_digits (head ws) 8) (append " " (words_text (tail ws))))))
+
+; A 1080p photograph at 0, 0 from aperture address 0xA00000000: luma rows
+; 1920 bytes apart, UPM unit 0, handle 0; its chroma after its 1920 x 1080
+; bytes of luma, at 0xA001FA400, rows 1920 apart, UPM unit 16, handle 1;
+; line buffer from 0; the kernel at word 4085.
+(def photo () Nv12Plane
+  (Nv12Plane 0 0 1920 1080 42949672960 1920 0 0 42951746560 1920 16 1 0 4085 false false 4095 false 0 0 1920 1080))
+
+; Its part sw by sh, shown at its 1920 by 1080.
+(def photo_part ((sw int) (sh int)) (list int) (nv12_words (.sh (.sw (photo) sw) sh)))
+
+; CTL0: VALID, bit 30; NEXT 20 << 24; ALPHA_MASK 3 << 18; UNITY, bit 15;
+; format 9. CTL2: the matrix 4 << 20, CSC_ENABLE bit 19, ALPHA 0xFFF << 4;
+; half seen, 0x800 << 4.
+(def test_nv12_ctl () int
+  (check_str "CTL0, CTL2, half"
+    (words_text (cons (nv12_ctl0 false) (cons (nv12_ctl2 4095) (cons (nv12_ctl2 2048) (nil int)))))
+    "540c8009 0048fff0 00488000 "))
+
+; The photograph's twenty words. POS2 1079 << 16 | 1919; the chroma's
+; first word 16 << 16 | 1 << 10 | 0x0A, then 0x001FA400; the kernel 0xFF5.
+(def test_nv12_words () int
+  (check_str "twenty words" (words_text (nv12_words (photo)))
+    "540c8009 00000000 0048fff0 0437077f c0c0c0c0 0000000a 00000000 00000780 0010040a 001fa400 00000780 00000000 40800070 40800070 c0c0c0c0 00000ff5 00000ff5 00000ff5 00000ff5 80000000 "))
+
+; From an odd pixel each way the chroma's phases move; nothing else does.
+(def test_nv12_odd () int
+  (let ws (nv12_words (.yodd (.xodd (photo) true) true))
+    (add (check_int "as many" (length ws) (nv12_words_n false))
+         (check_str "the scaling words" (words_text (take (drop ws 12) 2)) "40800010 40800010 "))))
+
+; Filtered, half a pixel across and 16 64ths down: 24 words and no UNITY;
+; POS1 1920 by 1080, then POS2 a pixel more each way, 1080 << 16 | 1920;
+; the chroma's phases 0 and -8; then the luma's, 32 and 16.
+(def test_nv12_filtered () int
+  (check_str "twenty-four words" (words_text (nv12_words (.fy (.fx (.filter (photo) true) 32) 16)))
+    "580c0009 00000000 0048fff0 0437077f 04380780 c0c0c0c0 0000000a 00000000 00000780 0010040a 001fa400 00000780 00000000 40800000 40800078 c0c0c0c0 41000020 41000010 c0c0c0c0 00000ff5 00000ff5 00000ff5 00000ff5 80000000 "))
+
+; Filtered from a whole pixel, it fetches no more than it shows.
+(def test_nv12_filtered_whole () int
+  (let ws (nv12_words (.filter (photo) true))
+    (add (check_int "as many" (length ws) (nv12_words_n true))
+         (check_str "POS1 and POS2" (words_text (take (drop ws 3) 2)) "0437077f 0437077f "))))
+
+; 1280 by 720 shown at 1920 by 1080, 2/3 of a pixel a pixel: luma steps
+; 0xAAAA from -11, chroma 0x5555 from -22.
+(def test_nv12_scaled_up () int
+  (check_str "the words" (words_text (photo_part 1280 720))
+    "580c0009 00000000 0048fff0 0437077f 02cf04ff c0c0c0c0 0000000a 00000000 00000780 0010040a 001fa400 00000780 00000000 4055556a 4055556a c0c0c0c0 40aaaa75 40aaaa75 c0c0c0c0 00000ff5 00000ff5 00000ff5 00000ff5 80000000 "))
+
+; 2400 by 1350 shown so, 1.25: luma 0x14000 from 8, chroma 0xA000 from
+; -12.
+(def test_nv12_scaled_down () int
+  (let ws (photo_part 2400 1350)
+    (add (check_str "chroma" (words_text (take (drop ws 13) 2)) "40a00074 40a00074 ")
+         (check_str "luma" (words_text (take (drop ws 16) 2)) "41400008 41400008 "))))
+
+; Scaled either way alone, a plane has the words, in number and place, of
+; one filtered at its own size, and the other way that one's scaling.
+(def test_nv12_one_shape () int
+  (let (own (nv12_words (.filter (photo) true)) across (photo_part 1280 1080) down (photo_part 1920 720))
+    (add (check_int "words" (add (length across) (length down)) (mul 2 (length own)))
+      (add (check_str "down, scaled across" (words_text (cons (nth across 14) (cons (nth across 17) (nil int)))) (words_text (cons (nth own 14) (cons (nth own 17) (nil int)))))
+           (check_str "across, scaled down" (words_text (cons (nth down 13) (cons (nth down 16) (nil int)))) (words_text (cons (nth own 13) (cons (nth own 16) (nil int)))))))))
+
+; Where the first pixel falls, in 64ths of a sample: the luma's IPHASE,
+; for src pixels over dst from f 64ths in.
+(def luma_at ((src int) (dst int) (f int)) int (iphase (nv12_luma_word src dst f)))
+
+; A scaling word's IPHASE, its 7 bits signed.
+(def iphase ((w int)) int
+  (let p (bit_and w 127) (if (ge p 64) (sub p 128) p)))
+
+; A zoom passes its own size with no jump: a pixel more or less of 1920
+; moves the first pixel by no 64th.
+(def test_nv12_zoom_even () int
+  (add (check_int "wider" (luma_at 1921 1920 0) (luma_at 1920 1920 0))
+       (check_int "narrower" (luma_at 1919 1920 0) (luma_at 1920 1920 0))))
+
+; Luma and chroma stay together at every scale from 1/2 to 3/2 and from
+; either pixel of a pair: a chroma sample is two pixels wide and its
+; middle a pixel in, so twice its phase is the luma's, less 32 or, from an
+; odd pixel, plus 32, within the 64th rounded off.
+(def test_nv12_together () int
+  (add (check_int "even" (apart 960 false 0) 0) (check_int "odd" (apart 960 true 0) 0)))
+
+; How many parts from src up to 2880 wide, over 1920, are apart, onto n.
+(def apart ((src int) (odd bool) (n int)) int
+  (if (gt src 2880) n
+      (let off (sub (add (luma_at src 1920 0) (if odd 32 -32)) (mul 2 (iphase (nv12_chroma_word src 1920 odd 0))))
+        (apart (add src 1) odd (if (or (eq off 0) (eq off 1)) n (add n 1))))))
+
+; A pan has no jump in its chroma: over four pixels, 64ths 0 to 255, where
+; the first pixel falls, in 64ths of a chroma sample from the first pair,
+; is half the 64ths gone, less a quarter of a sample.
+(def test_nv12_pan_even () int (check_int "jumps" (pan_jumps 0 0) 0))
+
+; How many of 64ths s up to 255 fall elsewhere, onto n.
+(def pan_jumps ((s int) (n int)) int
+  (if (gt s 255) n
+      (let (px (div s 64)
+            at (add (mul 64 (div px 2)) (iphase (nv12_chroma_word 1 1 (eq (mod px 2) 1) (mod s 64)))))
+        (pan_jumps (add s 1) (if (eq at (sub (div s 2) 16)) n (add n 1))))))
+
+; A list: a packed plane's nine words, an NV12 one's twenty, and the end;
+; an empty one ends at once.
+(def test_show_list_words () int
+  (let ps (cons (PlanePacked (Looked (Plane 0 0 1 1 0 4 0 0 false) (look_of false))) (cons (PlaneNv12 (photo)) (nil ShowPlane)))
+    (add (check_int "words" (length (show_list_words (HvsD0) ps)) 30)
+         (check_str "empty" (words_text (show_list_words (HvsD0) (nil ShowPlane))) "80000000 "))))

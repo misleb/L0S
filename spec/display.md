@@ -510,6 +510,24 @@ of them could be confirmed from Linux's source:
 - the pointer's alpha: not premultiplied, as the toolkit paints it
 - that the 9th word of a plane, which CTL0's NEXT counts, is skipped
 
+**Planes that `hvs` does not ask for.** Four of its files say how a plane
+is seen through or scaled, tested on the host word by word, and no
+program calls them yet, so no board has run them. `look.l0` gives a
+packed plane an alpha of its own, 0 to 4,095, and pixels whose alpha is
+none, theirs, or multiplied in already, on C0 and D0. The rest are D0's
+alone. `nv12.l0` makes one plane of an NV12 photograph: 20 words, or 24
+where its luma goes through the HVS's filter too, as it does where the
+plane starts within a pixel or is scaled either way; so a zoom keeps one
+shape of plane if its frame at the photograph's own size asks for the
+filter, as `stackfine` can. Each scaling
+word's phase is where the middle of the first pixel shown falls between
+two samples, worked out from the sizes. `scaler.l0` has the filter's
+kernel, a triangle, 11 words of list memory, and the line buffer a plane
+takes, 120 of 1,024 units for 1,920 pixels across. `matrix.l0` has
+BT.709's full range matrix, ten registers. The places of all these words
+and fields are as Linux's `vc4` driver gives them; the kernel, the
+phases and the matrix's factors are worked out here.
+
 ## Limits
 
 - **No driver places, fades or scales.** Neither `virtio-gpu` nor `hvs`
