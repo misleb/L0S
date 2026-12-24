@@ -30,7 +30,7 @@ The clips are read from the card as they play, so the card must keep up
 
 - [x] The show's format says how a clip is given: its record, its stream,
   and its still picture. The reader checks it.
-- [ ] `showoff` reads a clip ahead and plays it, by a cut from its still
+- [x] `showoff` reads a clip ahead and plays it, by a cut from its still
   picture and to the next slide. An item with no time of its own then
   lasts its clip; a shorter one cuts it, a longer one holds its last
   frame. The record is checked against the manifest and the stream's
@@ -42,8 +42,6 @@ The clips are read from the card as they play, so the card must keep up
 
 ## Open
 
-- **A clip's end is cut**: one of 5 s on a slide of 5 s loses about its
-  last half second.
 - **Fades beside a clip** run at 30 frames a second, not 60.
 - **A read of the file that is never answered** has cases that the player
   does not yet recover from.
@@ -69,3 +67,8 @@ The clips are read from the card as they play, so the card must keep up
   `showclip.l0` reads it, by the rules ShowOff's own preview has; one that
   is wrong is left out, with why. `showoff` does not use it yet, so shows
   play as before.
+- 2026-12-24: `showoff` reads a clip ahead and plays it, by cuts, written
+  anew. A slide's time starts again with its clip's first frame, so the
+  end is no longer cut, which stood under Open. Whole shows run on the
+  host against the driver's own bookkeeping, and `showoff` itself on QEMU
+  against a stand-in for the driver, not kept; no board has played one.

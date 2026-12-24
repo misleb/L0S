@@ -1,0 +1,221 @@
+; films.l0 -- a show's clips read and played: what film.l0 says is to be
+; done next asked of the file server and the display, and what came of it
+; given back. A clip that cannot be read or played is said and left out,
+; and its slide stays its still picture.
+
+; ------------------------------------------------------------- what plays
+
+; Item k's clip, if it may play: on a slide that pans the pan goes on.
+(def clip_of ((e Env) (k int)) ClipRef
+  (if (or (lt k 0) (not (is_empty (.path (array_get (.pans (.x e)) k))))) (ClipNone) (array_get (.clips (.x e)) k)))
+
+; Whether item k's clip is to play, and is not left out.
+(def clip_wanted ((e Env) (p Play) (k int)) bool
+  (and (.on (.films p)) (match (clip_of e k) ((ClipNone) false) ((ClipWrong why) false) ((ClipAt c) (not (map_has (.out (.films p)) k))))))
+
+; What is to be done next for the clips: of the slide on the screen if cur,
+; else of the one read ahead.
+(data Turn (Turn (cur bool) (task FilmTask)))
+
+; Whether t has nothing to do.
+(def turn_idle ((t Turn)) bool (eq (.task t) (FilmIdle)))
+
+; What is to be done next for p's clips at now: the slide's on the screen
+; first, or, if urgent, that alone, and more of its stream read only if it
+; may soon run out, so that a photograph is read in between. The clip
+; ahead is that of the photograph ready; it is read on the slide before, unless
+; that one's clip needs the card, and opened there too if it has none. None is checked or opened while a
+; photograph moves.
+(def film_turn ((e Env) (p Play) (now int) (urgent bool)) Turn
+  (let (fs (.films p)
+        still (not (pan_moves p now))
+        t (films_task fs true (.cur p) (clip_of e (.cur p)) (FilmMay (owed_room (.owed p)) still still)))
+    (if (and (not (eq t (FilmIdle))) (or (not urgent) (film_presses fs t))) (Turn true t)
+        urgent (Turn true (FilmIdle))
+        (let k (match (.ready p) ((None) -1) ((Some r) (.k r)))
+          (Turn false (films_task fs false k (clip_of e k) (FilmMay (and (owed_room (.owed p)) (not (film_starved fs))) still (and still (not (clip_wanted e p (.cur p)))))))))))
+
+; Whether the clip on the screen's slide may soon run out of frames.
+(def film_starved ((fs Films)) bool (match (.cur fs) ((None) false) ((Some f) (film_low f (.size fs)))))
+
+; Whether task t of the clip on the screen comes before a photograph's
+; reading: any but a read it can wait for.
+(def film_presses ((fs Films) (t FilmTask)) bool
+  (match t
+    ((FilmRead h) (film_starved fs))
+    ((FilmIdle) false) ((FilmDrop) true) ((FilmBegin a) true) ((FilmMeasure s) true) ((FilmOpen s) true) ((FilmCheck) true)
+    ((FilmClip) true) ((FilmQueue id off) true)))
+
+; ------------------------------------------------------------------ doing
+
+; A message waited for, or something done for the clips if there is
+; anything to do. For when no slide fades.
+(def play_idle ((e Env) (p Play) (now int)) Play
+  (let t (film_turn e p now false) (if (turn_idle t) (play_waited e p now) (film_done e p t))))
+
+; Turn t done.
+(def film_done ((e Env) (p Play) (t Turn)) Play
+  (let cur (.cur t)
+    (match (films_get (.films p) cur)
+      ((None) (match (.task t)
+        ((FilmBegin a) (film_begun e p cur a))
+        ((FilmIdle) p) ((FilmDrop) p) ((FilmMeasure s) p) ((FilmOpen s) p) ((FilmRead h) p) ((FilmCheck) p) ((FilmClip) p) ((FilmQueue id off) p)))
+      ((Some f) (match (.task t)
+        ((FilmIdle) p)
+        ((FilmBegin a) p)
+        ((FilmDrop) (film_dropped e p cur))
+        ((FilmMeasure path) (film_asks e p cur f (fs_stat_body path) false))
+        ((FilmOpen path) (film_asks e p cur f (fs_open_body path) true))
+        ((FilmRead h) (film_asks e p cur f (fs_read_body h (fs_read_most)) false))
+        ((FilmCheck)
+          (match (film_checked f (.size (.films p)))
+            ((Err why) (film_lost e p cur why))
+            ((Ok f2) (film_put p cur f2))))
+        ((FilmClip) (film_shared e p cur f))
+        ((FilmQueue id off)
+          (match (display_clipframe (.d e) (.number f) (.queued f) id off)
+            ((ClipQueued serial) (film_put p cur (.queued f (add (.queued f) 1))))
+            ((ClipFull) (film_put p cur (.full f true)))
+            ((ClipRefused why) (film_lost e p cur (append "frame " (append (digits (.queued f)) (append " was refused: " why))))))))))))
+
+; p with f the film on the screen's slide if cur, or the one ahead.
+(def film_put ((p Play) (cur bool) (f Film)) Play (.films p (films_put (.films p) cur (Some f))))
+
+; A film begun in area a: of the slide on the screen if cur, or of the
+; photograph ready.
+(def film_begun ((e Env) (p Play) (cur bool) (a int)) Play
+  (let k (if cur (.cur p) (match (.ready p) ((None) -1) ((Some r) (.k r))))
+    (match (clip_of e k)
+      ((ClipAt c) (film_put p cur (film_new k a c (.w e) (.h e))))
+      ((ClipNone) p)
+      ((ClipWrong why) p))))
+
+; The file server asked body for f, to open a file if open.
+(def film_asks ((e Env) (p Play) (cur bool) (f Film) (body (list int)) (open bool)) Play
+  (if (fs_asked e body)
+      (let q (.owed p (owed_more (.owed p) (add (owed_film) (.area f)) open)) (film_put q cur (.out f (add (.out f) 1))))
+      (film_lost e p cur "the file server took no request")))
+
+; f's clip opened, its area shared with the display. One refused while the
+; driver still has some of a clip before it is asked for again after that.
+(def film_shared ((e Env) (p Play) (cur bool) (f Film)) Play
+  (let (n (add (.last (.films p)) 1)
+        m (array_get (.areas e) (.area f))
+        why (clip_asked (.d e) n (.note e) (.rec f) (.va m) (.pages m))
+        p2 (.films p (.last (.films p) n)))
+    (if (is_empty why) (film_put p2 cur (film_opened f n))
+        (is_empty (.left (.films p2))) (film_lost e p2 cur why)
+        (film_put p2 cur (.again f true)))))
+
+; The file server's reply, w and bytes i up to j of b, taken in for the
+; film of area a. Its replies are nobody's once it is dropped.
+(def film_reply ((e Env) (p Play) (a int) (w int) (b bytes) (i int) (j int)) Play
+  (let cur (films_reads (.films p) true a)
+    (match (films_get (.films p) cur)
+      ((None) p)
+      ((Some f)
+        (match (film_replied f w b i j)
+          ((Err why) (film_lost e p cur why))
+          ((Ok r)
+            (let (z (segs_put (.q (array_get (.areas e) a)) b (.segs r))
+                  q (film_put p cur (.film r)))
+              (if (lt (.shut r) 0) q (file_shut e (.owed q (owed_left (.owed q) (add (owed_film) a))) (.shut r))))))))))
+
+; File h closed, in its turn.
+(def file_shut ((e Env) (p Play) (h int)) Play
+  (let z (fs_close_told (.fsp e) h) (.owed p (owed_more (.owed p) (owed_shut) false))))
+
+; The film on the screen's slide if cur, or the one ahead, given up, and
+; why: its item stays its still picture from now on.
+(def film_lost ((e Env) (p Play) (cur bool) (why (list int))) Play
+  (match (films_get (.films p) cur)
+    ((None) p)
+    ((Some f)
+      (let q (play_says p (join_with "" (cons "clip left out: " (cons (item_text e (.k f)) (cons ": " (cons why (nil (list int))))))))
+        (film_dropped e (.films q (films_without (.films q) (.k f))) cur)))))
+
+; That film dropped: its file closed, its replies nobody's, its clip closed,
+; unless the driver closed it as it gave the decoder up; and how it went
+; added to the line to say.
+(def film_dropped ((e Env) (p Play) (cur bool)) Play
+  (match (films_get (.films p) cur)
+    ((None) p)
+    ((Some f)
+      (let (q (.owed p (owed_left (.owed p) (add (owed_film) (.area f))))
+            q2 (if (lt (.h f) 0) q (file_shut e q (.h f)))
+            why (if (and (gt (.number f) 0) (eq (.state (.notice f)) 0)) (display_clipclose (.d e) (.number f)) "")
+            l (append (film_said f) (if (is_empty why) "" (append "\nPLAYER a clip could not be closed: " why)))
+            q3 (.films q2 (films_dropped (.films q2) cur)))
+        (if (is_empty l) q3 (play_noted q3 l))))))
+
+; p as item k comes on the screen: the clip of the slide it takes the place
+; of closed, and the film read ahead its own, if it is k's.
+(def films_moved ((e Env) (p Play) (k int)) Play
+  (let (q (film_dropped e p true)
+        its (match (.ahead (.films q)) ((None) false) ((Some f) (eq (.k f) k))))
+    (if its (.films q (films_turned (.films q))) (film_dropped e q false))))
+
+; Both films dropped.
+(def films_ended ((e Env) (p Play)) Play (film_dropped e (film_dropped e p true) false))
+
+; ----------------------------------------------------------------- notices
+
+; Clip notice n taken in. That the decoder was given up is said once.
+(def films_heard ((p Play) (n ClipNotice)) Play
+  (let (was (.on (.films p)) q (.films p (films_noticed (.films p) n)))
+    (if (and was (not (.on (.films q)))) (play_noted q "clips left out from now on: the decoder stopped, and was given up until the board restarts") q)))
+
+; The screens up to ticket n told at now, for the clip on the slide. Its
+; first starts its time, and the slide's anew: it lasts its own time, or
+; the clip's, from there, so that no clip is cut by how long it took to
+; begin.
+(def films_told ((e Env) (p Play) (n int) (now int)) Play
+  (let (o (.cur (.films p)) begins (film_begins o n) age (clock_age (.clock p) now)
+        q (.films p (.cur (.films p) (film_told o begins age now))))
+    (if (not begins) q
+        (play_noted (.clock q (clock_lasting (.clock q) now (item_ms e (.cur p))))
+          (join_with "" (cons "clip: " (cons (item_text e (.cur p)) (cons ", begun " (cons (ms_text age) (cons " into its slide" (nil (list int))))))))))))
+
+; ----------------------------------------------------------------- showing
+
+; The frame of its clip the slide on the screen shows at t into it, or -1
+; for its still picture. A clip begins once its slide is on the screen and
+; no fade is, and not as another slide is wanted or the show is paused.
+(def play_frame ((p Play) (t int)) int
+  (film_pick (.cur (.films p)) t (and (not (.paused (.clock p))) (and (lt (.want p) 0) (and (not (play_fading p)) (eq (.mark (.frames p)) 0))))))
+
+; Whether a clip plays on the screen at now, with frames to come.
+(def clip_moves ((p Play)) bool
+  (and (film_runs (.cur (.films p))) (not (.paused (.clock p)))))
+
+; ------------------------------------------------------------------- areas
+
+; The input areas, one played from as the other is filled: n of 8 MiB,
+; before acc, or why not, with none left behind.
+(def areas_made ((n int) (acc (list Mem))) (Result (array Mem) (list int))
+  (if (le n 0) ((Ok (array Mem) (list int)) (array_from acc (mem_blank)))
+      (match (shm_region (area_pages) "a clip's input area")
+        ((NoShmRegion why) (let z (mems_dropped acc) ((Err (array Mem) (list int)) why)))
+        ((ShmRegion va q) (areas_made (sub n 1) (cons (Mem va q (area_pages) 0) acc))))))
+
+; The pages of an input area, the most a clip may be given.
+(def area_pages () int 2048)
+
+; Each of ms given up: 0.
+(def mems_dropped ((ms (list Mem))) int
+  (if (is_empty ms) 0 (let z (mem_drop (head ms)) (mems_dropped (tail ms)))))
+
+; The areas given up that the display no longer reads, from i on: how many
+; are kept.
+(def areas_back ((e Env) (p Play) (i int)) int
+  (if (ge i (array_len (.areas e))) 0
+      (let (free (area_free (.films p) i) z (if free (mem_drop (array_get (.areas e) i)) 0))
+        (add (if free 0 1) (areas_back e p (add i 1))))))
+
+; The clips the show gives that are wrong, each said with why.
+(def clips_wrong_said ((e Env) (i int)) int
+  (if (ge i (.n e)) 0
+      (let z (match (array_get (.clips (.x e)) i)
+               ((ClipNone) 0) ((ClipAt c) 0)
+               ((ClipWrong why) (told (cons "clip left out: " (cons (item_text e i) (cons ": " (cons why (nil (list int)))))))))
+        (clips_wrong_said e (add i 1)))))

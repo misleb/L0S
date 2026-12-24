@@ -1,0 +1,568 @@
+; films_test.l0 -- whole shows with clips, played on this host: the
+; player's own state, clock, scenes and clips against the clips a driver
+; keeps (hevc_clip.l0), a decoder and a screen that are pretended, and a
+; card that answers in order. Each may refuse, fail or be late. What the
+; screen showed is told as text; what must never happen is kept as wrong.
+
+; --------------------------------------------------------------- the clips
+
+(def u32s ((ns (list int))) (list int) (if (is_empty ns) ns (append (u32_le (head ns)) (u32s (tail ns)))))
+(def nums ((s (list int))) (list int) (match (word_numbers (split_spaces s)) ((Some ns) ns) ((None) (nil int))))
+
+; How long frame k's access unit is, 100 to 2099 bytes, 1 KB on average;
+; and those of the frames before n together.
+(def len_of ((k int)) int (add 100 (mod (mul k 787) 2000)))
+(def lens_to ((n int) (acc int)) int (if (le n 0) acc (lens_to (sub n 1) (add acc (len_of (sub n 1))))))
+
+; A record's header, for n frames 810 by 1080 at 30 a second.
+(def header ((n int)) (list int)
+  (append "GL0WHVR1"
+    (append (u32s (cons 128 (cons 64 (cons n (nums "816 1080 0 0 810 1080 30 1")))))
+      (append (nums "3 6 2 5 0 0 8 8 1 0 1 1 1 5 0 0 1 0 0 0 2 1 5") (zeros 53)))))
+
+; Frame k's part, at byte at of the stream: an IDR each 25 frames, else a P
+; frame that names the one before.
+(def frame_part ((k int) (at int)) (list int)
+  (let (poc (mod k 25) idr (eq poc 0) len (len_of k))
+    (append (u32s (cons at (cons len (cons (add at 20) (cons (sub len 20) (cons poc (nil int)))))))
+      (append (if idr (nums "20 2") (nums "1 1"))
+        (append (cons (mod k 5) (cons 30 (if idr (nums "0 0 86") (nums "3 1 54"))))
+          (append (zeros 5)
+            (if idr (zeros 32) (append (cons (mod (sub k 1) 5) (zeros 3)) (append (u32_le (sub poc 1)) (zeros 24))))))))))
+(def frame_parts ((k int) (n int) (at int) (acc (list int))) (list int)
+  (if (ge k n) (rev acc) (frame_parts (add k 1) n (add at (len_of k)) (push (frame_part k at) acc))))
+
+(def record_of ((n int)) bytes (bytes_from_list (append (header n) (frame_parts 0 n 0 (nil int)))))
+
+; A stream of n bytes, its every byte told by its place.
+(def stream_of ((n int) (acc (list int))) bytes
+  (if (eq n 0) (bytes_from_list acc) (stream_of (sub n 1) (cons (stream_byte (sub n 1)) acc))))
+(def stream_byte ((i int)) int (mod (add i (div i 251)) 256))
+
+; ---------------------------------------------------------------- the world
+
+; An item: how many frames its clip has, 0 for a photograph; its own time
+; in ms, -1 for none; and what is wrong with its files: 0 nothing, 1 no
+; record, 2 a record of another number of frames, 3 a stream cut short, 4 a
+; read that fails in the stream, 5 a record that is damaged.
+(data Item (Item (frames int) (ms int) (bad int)))
+
+; How the world is: how long the card takes for a reply, phase 1 and phase
+; 2, a photograph takes to be read, and a notice of a clip to come, in us;
+; each how many frames one has no picture, 0 for none; the clip the display
+; refuses, 0 for none; and the frame, counted over all, the decoder stops
+; at, -1 for none.
+(data Ways (Ways (card int) (p1 int) (p2 int) (photo int) (late int) (fails int) (refuse int) (stop int)))
+
+(def fine () Ways (Ways 200 4000 3000 100000 0 0 0 -1))
+
+; A file open on the card: its bytes and how far it was read.
+(data File (File (b bytes) (at int)))
+
+; A request to the card: 0 a stat and 1 an open, of a path, or 2 a read of a
+; handle.
+(data Want (Want (kind int) (path (list int)) (h int)))
+
+; A notice on its way: when it comes.
+(data Mail (Mail (at int) (n ClipNotice)))
+
+; The world: the player, what it is given, and the time; the clips the
+; driver keeps, when each phase ends, -1 for none, and the frames begun;
+; the next end of frame, the tickets given, taken and told, and the clips'
+; frames in the stack given last and in those the last two ends of frame
+; showed; that stack, and the one on the screen; the notices on their way;
+; the card's requests, its files open and when its next reply comes; the
+; areas; when the photograph being read is there, -1 for none; the
+; photographs the display is to release; what the screen showed, the lines
+; said and what went wrong, each the last first; the frames of the clip on
+; the screen, when its first was shown, and the last frame shown, or, below
+; -1, -2 less the item whose still picture is, or -1002 less it in a fade.
+(data World
+  (World (e Env) (items (array Item)) (ways Ways) (p Play) (now int)
+         (ks HevcClips) (t1 int) (t2 int) (begun int)
+         (eof int) (given int) (taken int) (told int) (on (list int)) (on1 (list int)) (on2 (list int)) (stack (list StackedFine)) (screen (list StackedFine))
+         (mail (list Mail)) (asks (list Want)) (files (list File)) (reply int) (areas (array (array int))) (photo int) (freed (list int))
+         (shows (list int)) (said (list int)) (wrong (list int)) (count int) (since int) (last int)))
+
+; Its area, 4 pages.
+(def area_size () int 16384)
+
+; w with what went wrong, or was said or shown, added.
+(def wronged ((w World) (what (list int))) World (.wrong w (push (append what "\n") (.wrong w))))
+(def shown_too ((w World) (what (list int))) World (.shows w (push (append what ", ") (.shows w))))
+
+(def clip_at ((it Item) (k int)) ClipRef
+  (if (eq (.frames it) 0) (ClipNone)
+      (ClipAt (ShowClip (append "s" (digits k)) (append "r" (digits k)) 810 1080 (.frames it) 30 1 (clip_length (.frames it) 30 1) (ge (.ms it) 0)))))
+(def clips_at ((a (array ClipRef)) (its (list Item)) (k int)) (array ClipRef)
+  (if (is_empty its) a (clips_at (array_set a k (clip_at (head its) k)) (tail its) (add k 1))))
+(def times_at ((a (array int)) (its (list Item)) (k int)) (array int)
+  (if (is_empty its) a (times_at (array_set a k (if (lt (.ms (head its)) 0) 1000 (.ms (head its)))) (tail its) (add k 1))))
+(def names ((k int)) (list (list int)) (if (le k 0) (nil (list int)) (append (names (sub k 1)) (cons (append "p" (digits (sub k 1))) (nil (list int))))))
+
+; A looping show of its, no fade in it, or of fade ms.
+(def world ((its (list Item)) (ways Ways) (fade int)) World
+  (let (n (length its)
+        x0 (extras_none n)
+        x (.fades (.clips x0 (clips_at (.clips x0) its 0)) (array_new n fade))
+        e (Env (NoDisplay "none") 0 0 0 0 0 0 0 true true true 1920 1080 (Bundle 1920 1080 0 true (names n) (times_at (array_new n 0) its 0)) n x
+               (Opts "" 0 0 false false (PansFine) true false "" false) (slides_none) (array_new 0 0) 7 (array_new 0 (mem_blank)))
+        p (.keypid (.films (play_new) (films_new 0 (area_size))) (keyboard_refused)))
+    (World e (array_from its (Item 0 0 0)) ways p 0 (hevc_clips_new) -1 -1 0 16666667 0 0 0 (nil int) (nil int) (nil int) (nil StackedFine) (nil StackedFine)
+           (nil Mail) (nil Want) (nil File) -1 (array_new 2 (array_new (area_size) -1)) -1 (nil int) "" "" "" 0 0 -1)))
+
+; --------------------------------------------------------------- the driver
+
+; What the driver did for step st, and its reply.
+(data Did (Did (w World) (reply (list int))))
+
+(def took ((w World) (st HevcClipStep)) World (match st ((HevcClipStep s r acts) (acted (.ks w s) acts))))
+(def did ((w World) (st HevcClipStep)) Did (match st ((HevcClipStep s r acts) (Did (acted (.ks w s) acts) r))))
+
+(def acted ((w World) (acts (list HevcClipAct))) World
+  (if (is_empty acts) w
+      (acted
+        (match (head acts)
+          ((HevcClipUnmap) w)
+          ((HevcClipSend pid clip port notice)
+            (let w2 (.ks w (hevc_clips_sent (.ks w) pid clip))
+              (match (display_clip_of (message_new 9 notice))
+                ((None) (wronged w2 "a notice that is none"))
+                ((Some n) (.mail w2 (append (.mail w2) (cons (Mail (add (.now w2) (mul 1000 (.late (.ways w2)))) n) (nil Mail))))))))
+          ((HevcClipSched a)
+            (match a
+              ((HevcStartP1 k x)
+                (let (n (.begun w) w2 (.begun w (add n 1)))
+                  (if (eq n (.stop (.ways w2))) w2 (.t1 w2 (add (.now w2) (mul 1000 (.p1 (.ways w2))))))))
+              ((HevcStartP2 k x) (.t2 w (add (.now w) (mul 1000 (.p2 (.ways w))))))
+              ((HevcStuck) w) ((HevcFailed x why) w) ((HevcStray ph) (wronged w "a stray phase"))
+              ((HevcDecoded x) w) ((HevcFull x) w) ((HevcDropped x) w) ((HevcDrained) w))))
+        (tail acts))))
+
+; The decoder's phases that end by now, ended; and one that never does,
+; found out.
+(def decoded ((w World)) World
+  (let (now (.now w) due (hevc_due (.sched (.flow (.ks w)))))
+    (if (and (ge (.t1 w) 0) (ge now (.t1 w)))
+        (let (f (.fails (.ways w)) bad (and (gt f 0) (eq (mod (.begun w) f) 0)) end (if bad (HevcP1Stopped 3) (HevcP1Ok)) s (.ks w))
+          (decoded (took (.t1 w -1) (hevc_clips_woken s (HevcSeen (Some end) false) now))))
+        (and (ge (.t2 w) 0) (ge now (.t2 w)))
+        (let s (.ks w) (decoded (took (.t2 w -1) (hevc_clips_woken s (HevcSeen ((None HevcP1End)) true) now))))
+        (and (ge due 0) (ge now due))
+        (let s (.ks w) (took w (hevc_clips_woken s (HevcSeen ((None HevcP1End)) false) now)))
+        w)))
+
+; An end of frame, if it is time: the last stack given shown, its tickets
+; told, and the pictures and photographs no list may read released.
+(def ended ((w World)) World
+  (if (lt (.now w) (.eof w)) w
+      (let (w1 (watched (.eof w (add (.eof w) 16666667)))
+            w2 (.on1 (.on2 w1 (.on1 w1)) (.on w1))
+            w3 (let s (.ks w2) (took w2 (hevc_clips_eof s)))
+            w4 (released w3 (.outs (.hold (.flow (.ks w3)))))
+            gone (.freed w4)
+            w5 (.freed w4 (nil int))
+            w6 (.p w5 (freed_all (.p w5) gone)))
+        (told_to w6 (.taken w1)))))
+(def freed_all ((p Play) (ids (list int))) Play
+  (if (is_empty ids) p (freed_all (.pool p (pool_released (.pool p) (head ids))) (tail ids))))
+(def told_to ((w World) (n int)) World
+  (if (le n (.told w)) w (let (e (.e w) now (.now w)) (.p (.told w n) (play_finished e (.p w) n now)))))
+
+(def released ((w World) (os (list HevcOut))) World
+  (if (is_empty os) w
+      (let (o (head os) k (.frame o))
+        (if (and (.hvs o) (not (or (any_eq k (.on w)) (or (any_eq k (.on1 w)) (any_eq k (.on2 w))))))
+            (let (s (.ks w) now (.now w)) (released (took w (hevc_clips_released s (.pages o) now)) (tail os)))
+            (released w (tail os))))))
+
+; The last stack given on the screen from now on, and what that changes
+; told: a still picture, one fading in, or how many of its frames a clip showed, how long
+; from its first to the next picture, and its last. No screen after the first
+; may be empty, and no frame may come before one shown.
+(def watched ((w0 World)) World
+  (let (now (.now w0) new (.stack w0) old (.screen w0) w (.taken (.screen w0 new) (.given w0)))
+    (if (eq new old) w
+        (is_empty new) (wronged w "an empty screen")
+        (let (id (top_of new) was (top_of old) k (.cur (.p w)))
+          (if (lt id (film_ids)) (let (fades (gt (length (photos_in new)) 1) mark (sub (if fades -1002 -2) k)) (if (eq (.last w) mark) w (shown_too (.last (.count (if (lt was (film_ids)) w (clip_ended w)) 0) mark) (append (if fades "fade " "still ") (digits k)))))
+              (lt was (film_ids)) (.last (.since (.count w 1) now) (frame_on w))
+              (eq id was) w
+              (let f (frame_on w)
+                (.last (.count (if (le f (.last w)) (wronged w (append "frame " (append (digits f) (append " after " (digits (.last w)))))) w) (add (.count w) 1)) f)))))))
+; The id of the clip's picture in ls, or 0.
+(def top_of ((ls (list StackedFine))) int (let ids (clip_ids ls) (if (is_empty ids) 0 (head ids))))
+(def clip_ended ((w World)) World
+  (shown_too w (append "clip " (unwords (numbers_words (cons (.count w) (cons (div (add (sub (.now w) (.since w)) 5000000) 10000000) (nil int))))))))
+
+; The frame the player last asked for.
+(def frame_on ((w World)) int (match (.cur (.films (.p w))) ((None) -1) ((Some f) (.shown f))))
+
+; Stack ls given to the driver: accepted as a ticket, or refused.
+(def stacked ((w World) (ls (list StackedFine))) World
+  (let (s (.ks w) now (.now w) ids (clip_ids ls))
+    (match (hevc_clips_screen s 7 ids)
+      ((Err why)
+        (let (e (.e w) w2 (if (.lost (.hold (.flow s))) w (wronged w (append "a screen refused: " why)))) (.p w2 (film_lost e (.p w2) true why))))
+      ((Ok fs)
+        (let (n (add (.given w) 1)
+              old (photos_in (.stack w))
+              w2 (.stack (.on (.given (took w (hevc_clips_accepted s 7 ids now)) n) fs) ls)
+              gone (photos_less old (photos_in ls))
+              e (.e w2)
+              w3 (.p w2 (play_admitted e (.p w2) ls (StackAccepted n (.told w2)) now)))
+          (.freed w3 (append gone (.freed w3))))))))
+(def clip_ids ((ls (list StackedFine))) (list int)
+  (if (is_empty ls) (nil int) (let id (.id (.layer (head ls))) (if (ge id (film_ids)) (cons id (clip_ids (tail ls))) (clip_ids (tail ls))))))
+(def photos_in ((ls (list StackedFine))) (list int)
+  (if (is_empty ls) (nil int) (let id (.id (.layer (head ls))) (if (lt id (color_id)) (cons id (photos_in (tail ls))) (photos_in (tail ls))))))
+(def photos_less ((a (list int)) (b (list int))) (list int)
+  (if (is_empty a) a (if (any_eq (head a) b) (photos_less (tail a) b) (cons (head a) (photos_less (tail a) b)))))
+
+; ----------------------------------------------------------------- the card
+
+; The bytes of the file at path, of item k: its record, r, or its stream, s.
+(def file_at ((w World) (path (list int))) (Option bytes)
+  (let (k (match (word_number (tail path)) ((Some n) n) ((None) 0)) it (array_get (.items w) k) n (.frames it) bad (.bad it) len (lens_to n 0))
+    (if (eq (head path) 114)
+        (if (eq bad 1) ((None bytes))
+            (eq bad 2) (Some (record_of (sub n 1)))
+            (eq bad 5) (Some (bytes_concat (cons (bytes_slice (record_of n) 0 (sub (mul 64 n) 1)) (cons (bytes_from_list (zeros 129)) (nil bytes)))))
+            (Some (record_of n)))
+        (Some (stream_of (if (eq bad 3) (sub len 5) len) (nil int))))))
+
+; The card's next reply, if it is time, taken in by the player.
+(def replied ((w World)) World
+  (if (or (is_empty (.asks w)) (lt (.now w) (.reply w))) w
+      (let (q (head (.asks w)) w2 (.reply (.asks w (tail (.asks w))) (add (.now w) (mul 1000 (.card (.ways w))))))
+        (if (eq (.kind q) 2)
+            (let (f (nth (.files w2) (.h q)) i (.at f) j (min (bytes_len (.b f)) (add i (fs_read_most))))
+              (if (and (gt i 20000) (eq (.bad (array_get (.items w2) (film_item w2))) 4)) (given w2 -5 (.b f) 0 0)
+                  (given (.files w2 (nth_put (.files w2) (.h q) (.at f j))) (sub j i) (.b f) i j)))
+            (match (file_at w2 (.path q))
+              ((None) (given w2 -3 (bytes_from_list "") 0 0))
+              ((Some b)
+                (if (eq (.kind q) 1) (let h (length (.files w2)) (given (.files w2 (append (.files w2) (cons (File b 0) (nil File)))) h b 0 0))
+                    (let t (bytes_from_list (append "file " (append (digits (bytes_len b)) " -"))) (given w2 0 t 0 (bytes_len t))))))))))
+(def nth_put ((fs (list File)) (i int) (f File)) (list File)
+  (if (eq i 0) (cons f (tail fs)) (cons (head fs) (nth_put (tail fs) (sub i 1) f))))
+
+; The item whose reply is due.
+(def film_item ((w World)) int
+  (let (os (owed_due (.owed (.p w))) fs (.films (.p w)))
+    (if (is_empty os) 0
+        (match (films_get fs (films_reads fs true (sub (.who (head os)) (owed_film)))) ((None) 0) ((Some f) (.k f))))))
+
+; A reply, n and bytes i up to j of b, for whose turn it is: as play_replied
+; and film_reply take it, but into this world's areas.
+(def given ((w World) (n int) (b bytes) (i int) (j int)) World
+  (let (e (.e w) p0 (.p w) os (owed_due (.owed p0)))
+    (if (is_empty os) (wronged w "a reply nobody asked for")
+        (let (o (head os) a (sub (.who o) (owed_film)) p (.owed p0 (tail os)) cur (films_reads (.films p) true a))
+          (if (lt a 0) (.p w p)
+              (match (films_get (.films p) cur)
+                ((None) (.p (wronged w "a reply for no film") p))
+                ((Some f)
+                  (match (film_replied f n b i j)
+                    ((Err why) (.p w (film_lost e p cur why)))
+                    ((Ok r)
+                      (let (q (film_put p cur (.film r))
+                            q2 (if (lt (.shut r) 0) q (file_shut e (.owed q (owed_left (.owed q) (.who o))) (.shut r)))
+                            w2 (.p w q2))
+                        (.areas w2 (array_set (.areas w2) a (segs_in (array_get (.areas w2) a) b (.segs r)))))))))))))) 
+(def segs_in ((m (array int)) (b bytes) (ss (list RawSeg))) (array int)
+  (if (is_empty ss) m (let s (head ss) (segs_in (bytes_in m b (.i s) (.j s) (.dest s)) b (tail ss)))))
+(def bytes_in ((m (array int)) (b bytes) (i int) (j int) (at int)) (array int)
+  (if (ge i j) m (bytes_in (array_set m at (bytes_get b i)) b (add i 1) j (add at 1))))
+
+; Whether the n bytes of area m at off are the stream's from at.
+(def bytes_right ((m (array int)) (off int) (at int) (n int)) bool
+  (if (eq n 0) true (if (eq (array_get m off) (stream_byte at)) (bytes_right m (add off 1) (add at 1) (sub n 1)) false)))
+
+; --------------------------------------------------------------- the player
+
+; Request q on its way to the card for f, an open's if open.
+(def wanted ((w World) (cur bool) (f Film) (q Want) (open bool)) World
+  (let (p (.p w)
+        p2 (film_put (.owed p (owed_more (.owed p) (add (owed_film) (.area f)) open)) cur (.out f (add (.out f) 1)))
+        w2 (if (is_empty (.asks w)) (.reply w (add (.now w) (mul 1000 (.card (.ways w))))) w)
+        w3 (if (gt (length (.owed p2)) 8) (wronged w2 "more than 8 requests waiting") w2))
+    (.asks (.p w3 p2) (append (.asks w3) (cons q (nil Want))))))
+
+; What the clips need next done: as film_done does, but of this world.
+(def filmed ((w World) (t Turn)) World
+  (let (e (.e w) p (.p w) cur (.cur t))
+    (match (films_get (.films p) cur)
+      ((None) (.p w (film_done e p t)))
+      ((Some f)
+        (match (.task t)
+          ((FilmMeasure path) (wanted w cur f (Want 0 path 0) false))
+          ((FilmOpen path) (wanted w cur f (Want 1 path 0) true))
+          ((FilmRead h) (wanted w cur f (Want 2 "" h) false))
+          ((FilmClip) (opened w cur f))
+          ((FilmQueue id off) (queued w cur f id off))
+          ((FilmDrop) (closing w (film_done e p t)))
+          ((FilmIdle) w) ((FilmBegin a) w) ((FilmCheck) (.p w (film_done e p t))))))))
+
+; f's clip opened, or refused: as film_shared, its request the driver's.
+(def opened ((w World) (cur bool) (f Film)) World
+  (let (e (.e w) n (add (.last (.films (.p w))) 1) s (.ks w) p (.p w) p2 (.films p (.last (.films p) n)))
+    (if (eq n (.refuse (.ways w))) (.p w (film_lost e p2 cur "refused"))
+        (match (did (.p w p2) (hevc_clips_opened s 7 (ClipOpen n 1 0 (bytes_len (.rec f)) 0 4) (.rec f) (ten_pages 1)))
+          ((Did w2 r) (if (eq r "ok") (.p w2 (film_put (.p w2) cur (film_opened f n))) (.p (wronged w2 (append "an open refused: " r)) (film_lost e (.p w2) cur r))))))))
+(def ten_pages ((i int)) (list int) (if (gt i 10) (nil int) (cons (mul i 4096) (ten_pages (add i 1)))))
+
+; f's next frame queued, the bytes it names looked at.
+(def queued ((w World) (cur bool) (f Film) (id int) (off int)) World
+  (let (k (.queued f) s (.ks w) now (.now w) e (.e w)
+        right (bytes_right (array_get (.areas w) (.area f)) off (unit_at (.rec f) k) (unit_len (.rec f) k))
+        w1 (if right w (wronged w (append "the bytes of frame " (digits k)))))
+    (match (did w1 (hevc_clips_framed s 7 (ClipFrame (.number f) k id off) false now))
+      ((Did w2 r)
+        (if (starts_with r "ok ") (.p w2 (film_put (.p w2) cur (.queued f (add k 1))))
+            (eq r "full") (.p w2 (film_put (.p w2) cur (.full f true)))
+            (let w3 (if (.lost (.hold (.flow (.ks w2)))) w2 (wronged w2 (append "a frame refused: " r))) (.p w3 (film_lost e (.p w3) cur r))))))))
+
+; w with p its player, each clip p closed since closed by the driver.
+(def closing ((w World) (p Play)) World
+  (let (w2 (.p w p) c (hevc_clips_open (.ks w)))
+    (match c
+      ((None) w2)
+      ((Some k) (if (or (film_numbered (.cur (.films p)) (.clip k)) (film_numbered (.ahead (.films p)) (.clip k))) w2
+                    (let (s (.ks w2) now (.now w2)) (took w2 (hevc_clips_closed s 7 (.clip k) now))))))))
+(def film_numbered ((o (Option Film)) (n int)) bool (match o ((None) false) ((Some f) (eq (.number f) n))))
+
+; A photograph begun to be read, or there: ready in an empty buffer.
+(def photographed ((w World)) World
+  (let (p (.p w) i (set_to_load (.pool p) (.held p) 0) k (if (ge (.want p) 0) (.want p) (item_after (.cur p) (.dir p) (.n (.e w)) true (.bad p)))
+        ready (match (.ready p) ((None) false) ((Some r) true)))
+    (if (or ready (or (lt i 0) (eq k (.cur p)))) w
+        (lt (.photo w) 0) (.photo w (add (.now w) (mul 1000 (.photo (.ways w)))))
+        (lt (.now w) (.photo w)) w
+        (let (q (gate_pool (pool_loaded (gate_pool (pool_load (.pool p) i k)) i true))
+              pic (Picture 1000 1000 false 0 (Plane 0 0 0 0 0) (Plane 0 0 0 0 0)))
+          (.photo (.p w (.ready (.pool p q) (Some (Ready k i pic (NoCap))))) -1)))))
+
+; The item wanted shown, if it is ready: as play_wanted and play_shown.
+(def turned ((w World)) World
+  (let (e (.e w) p (.p w) now (.now w) k (.want p))
+    (if (eq k (.cur p))
+        (let (q (if (film_on (.cur (.films p))) (film_dropped e p true) p)) (closing w (.clock (.want q -1) (clock_started (.clock q) now (item_ms e k)))))
+        (match (.ready p)
+          ((None) (let t (film_turn e p now true) (if (turn_idle t) w (filmed w t))))
+          ((Some r)
+            (if (not (eq (.k r) k)) (.p w (play_discarded p r))
+                (not (play_can_ask e p)) w
+                (let w2 (closing w (films_moved e p k))
+                  (match (play_turned e (.p w2) r (film_on (.cur (.films p))) now)
+                    ((Err why) (wronged w2 why))
+                    ((Ok q) (let (w3 (stacked (.p w2 q) (play_scene q now)) p3 (.p w3)) (.p w3 (.pool p3 (pool_answered (.pool p3) (.slot r) true)))))))))))))
+
+; One thing done, as play_step does.
+(def stepped ((w World)) World
+  (let (e (.e w) p (.p w) now (.now w) want (play_scene p now))
+    (if (and (and (play_can_ask e p) (not (eq want (.sent (.frames p))))) (not (play_move_asked p))) (stacked w want)
+        (and (eq (.mark (.frames p)) 0) (play_fading p)) (if (or (ge (.want p) 0) (ge (clock_age (.clock p) now) (.len p))) (.p w (.line (play_faded p) (.line p))) w)
+        (and (not (is_empty (.line p))) (not (play_moves p now))) (.p (.said w (push (append (.line p) "\n") (.said w))) (.line p ""))
+        (and (eq (.mark (.frames p)) 0) (ge (.want p) 0)) (turned w)
+        (and (clock_over (.clock p) now) (lt (.want p) 0)) (.p w (play_timed e p))
+        (let t (film_turn e p now false) (if (turn_idle t) w (filmed w t))))))
+(def steps ((w World) (n int)) World (if (eq n 0) w (steps (stepped w) (sub n 1))))
+
+; The notices that have come taken in.
+(def heard ((w World)) World
+  (if (or (is_empty (.mail w)) (lt (.now w) (.at (head (.mail w))))) w
+      (let (m (head (.mail w)) w2 (.mail w (tail (.mail w)))) (heard (.p w2 (films_heard (.p w2) (.n m)))))))
+
+; w a ms on, and its first n ms.
+(def tick ((w World)) World
+  (steps (photographed (heard (replied (ended (decoded (.now w (add (.now w) 1000000))))))) 6))
+(def run ((w World) (n int)) World (if (le n 0) w (run (tick w) (sub n 1))))
+
+; w once the viewer asked c.
+(def key ((w World) (c Cmd)) World
+  (let (e (.e w) p (.p w) now (.now w))
+    (match c
+      ((CmdPause) (.p w (play_paused p now)))
+      ((CmdNext) (.p w (play_moved e p 1)))
+      ((CmdPrev) (.p w (play_moved e p -1)))
+      ((CmdQuit) (closing w (films_ended e p)))
+      ((CmdNone) w) ((CmdUp) w) ((CmdDown) w) ((CmdLeft) w) ((CmdRight) w) ((CmdEnter) w) ((CmdEsc) w))))
+
+; What w showed, said, and had go wrong.
+(def shows ((w World)) (list int) (rev (.shows w)))
+(def says ((w World)) (list int) (rev (.said w)))
+(def right ((w World)) int (check_str "wrong" (rev (.wrong w)) ""))
+
+; ----------------------------------------------------------------- the shows
+
+(def a_photo () Item (Item 0 1000 0))
+(def a_clip ((n int)) Item (Item n -1 0))
+(def of ((a Item) (b Item) (c Item)) (list Item) (cons a (cons b (cons c (nil Item)))))
+
+; Its items' three, twice and a bit round, in s seconds.
+(def played ((its (list Item)) (ways Ways) (s int)) World (run (world its ways 0) (mul s 1000)))
+
+; A photograph and two clips, round and round: each clip all its frames, and
+; no less than its length, 60 frames 2 s and 45 frames 1.5 s, told in 10 ms,
+; as the next slide is on the screen a refresh or two after it is asked for.
+(def test_loop () int
+  (let w (played (of (a_photo) (a_clip 60) (a_clip 45)) (fine) 10)
+    (add (right w)
+         (check_str "shown" (shows w) "still 0, still 1, clip 60 202, still 2, clip 45 152, still 0, still 1, clip 60 202, still 2, clip 45 152, still 0, "))))
+
+; A clip is read ahead while the one before it plays, from a card that takes
+; 20 ms for a reply, 0.4 s for the start of it: so it begins at once, not
+; that much later.
+(def test_read_ahead () int
+  (let w (played (of (a_photo) (a_clip 60) (a_clip 45)) (.card (fine) 20000) 5)
+    (add (right w) (check_bool "at once" (contains (says w) "p2, begun 17 ms") true))))
+
+; A clip of 2 s on a slide of 1 s is cut, in its 32nd frame; on one of 3 s
+; its last frame stays.
+(def test_own_times () int
+  (let w (played (of (a_photo) (Item 60 1000 0) (Item 60 3000 0)) (fine) 7)
+    (add (right w) (check_str "shown" (shows w) "still 0, still 1, clip 32 102, still 2, clip 60 302, still 0, still 1, "))))
+
+; One clip alone, round and round.
+(def test_alone () int
+  (let w (played (cons (a_clip 30) (nil Item)) (fine) 4)
+    (add (right w) (check_str "shown" (shows w) "still 0, clip 30 102, still 0, clip 30 102, still 0, clip 30 102, still 0, "))))
+
+; A clip the display refuses is its still picture, for the clip's length, and
+; the show goes on; the others play.
+(def test_refused () int
+  (let w (played (of (a_photo) (a_clip 60) (a_clip 45)) (.refuse (fine) 1) 6)
+    (add (right w) (check_str "shown" (shows w) "still 0, still 1, still 2, clip 45 152, still 0, still 1, "))))
+
+; So is one whose files are wrong, each way.
+(def test_files () int
+  (let (w (played (of (Item 60 -1 1) (Item 60 -1 2) (Item 60 -1 3)) (fine) 8) v (played (of (a_photo) (Item 60 -1 4) (Item 60 -1 5)) (fine) 6))
+    (add (add (right w) (check_str "shown" (shows w) "still 0, still 1, still 2, still 0, "))
+         (add (right v) (check_str "shown too" (shows v) "still 0, still 1, still 2, still 0, ")))))
+
+; Frames with no picture, and those that refer to them, are passed over, and
+; the clip keeps its time.
+(def test_failing () int
+  (let w (played (of (a_photo) (a_clip 60) (a_clip 45)) (.fails (fine) 7) 6)
+    (add (right w) (check_str "shown" (shows w) "still 0, still 1, clip 18 202, still 2, clip 12 152, still 0, still 1, "))))
+
+; The decoder stops for good in the first clip: its still picture comes back,
+; and is all that is shown of the others.
+(def test_stopped () int
+  (let w (played (of (a_photo) (a_clip 60) (a_clip 45)) (.stop (fine) 40) 10)
+    (add (right w) (check_str "shown" (shows w) "still 0, still 1, clip 32 103, still 1, still 2, still 0, still 1, still 2, still 0, "))))
+
+; A decoder slower than the clip, notices 40 ms late, and a card that brings
+; less than the clip needs: frames are passed over, in order and in time.
+; Such a card is the playing clip's alone, and the next one's slide is its
+; still picture.
+(def test_slow () int
+  (let (w (played (of (a_photo) (a_clip 60) (a_clip 45)) (.p1 (fine) 45000) 8)
+        v (played (of (a_photo) (a_clip 60) (a_clip 45)) (.late (fine) 40000) 8)
+        u (played (of (a_photo) (a_clip 120) (a_clip 45)) (.card (fine) 180000) 10))
+    (add (add (right w) (add (right v) (right u)))
+         (add (check_str "decoder" (shows w) "still 0, still 1, clip 56 202, still 2, clip 37 152, still 0, still 1, clip 56 202, still 2, ") (add (check_str "notices" (shows v) "still 0, still 1, clip 60 202, still 2, clip 45 152, still 0, still 1, clip 60 202, still 2, ") (check_str "card" (shows u) "still 0, still 1, clip 53 402, still 2, still 0, still 1, "))))))
+
+; Paused for a second in a clip, no frame is shown, and none is lost; paused
+; before it begins, it waits. The pause is no gap between its frames.
+(def test_paused () int
+  (let (w0 (run (world (of (a_photo) (a_clip 60) (a_clip 45)) (fine) 0) 2200)
+        w1 (run (key w0 (CmdPause)) 100)
+        w2 (run w1 900)
+        w (run (key w2 (CmdPause)) 4000)
+        v (run (key (run (key (run (world (of (a_clip 60) (a_photo) (a_photo)) (fine) 0) 50) (CmdPause)) 1000) (CmdPause)) 3000))
+    (add (add (right w) (add (add (check_int "held" (frame_on w2) (frame_on w1)) (check_bool "no gap" (contains (says w) "60 of 60 frames shown, 0 without a picture, the longest gap 34 ms") true)) (check_str "shown" (shows w) "still 0, still 1, clip 60 302, still 2, clip 45 152, still 0, still 1, ")))
+         (add (right v) (check_str "before" (shows v) "still 0, clip 60 202, still 1, ")))))
+
+; A key in a clip cuts to the next slide's still picture, and back; the
+; clip begins anew each time. After a move back the slide before is read
+; ahead, so the next comes the time to read it late, 0.1 s.
+(def test_keys () int
+  (let (w0 (run (world (of (a_photo) (a_clip 60) (a_clip 45)) (fine) 0) 1600)
+        w (run (key (run (key w0 (CmdNext)) 500) (CmdPrev)) 2500))
+    (add (right w) (check_str "shown" (shows w) "still 0, still 1, clip 15 47, still 2, clip 19 58, still 1, clip 60 212, still 2, "))))
+
+; A slide with a clip fades in as its still picture, and the clip begins once
+; that is over; from the clip the next slide is cut to.
+(def test_faded () int
+  (let w (run (world (of (a_photo) (a_clip 60) (a_photo)) (fine) 400) 6000)
+    (add (right w) (add (check_str "shown" (shows w) "still 0, fade 1, clip 60 202, still 2, fade 0, still 0, fade 1, ") (check_bool "begun after" (contains (says w) "p1, begun 4") true)))))
+
+; What was said of a clip played. Here is no display to be asked to close it,
+; which is said too.
+(def test_said () int
+  (let w (played (of (a_photo) (a_clip 60) (a_photo)) (fine) 4)
+    (check_str "said" (says w) "slide: 1 of 3, p0, for 1000 ms, asked by a key, or the first\nslide: 2 of 3, p1, for 2000 ms, 17 ms after its time\nclip: 2 of 3, p1, begun 17 ms into its slide\nclip of item 2: 60 of 60 frames shown, 0 without a picture, the longest gap 34 ms\nPLAYER a clip could not be closed: none\nslide: 3 of 3, p2, for 1000 ms, 16 ms after its time\n")))
+
+; w left at once: what the display still has is waited for, as show_released
+; does.
+(def left_now ((w World)) World
+  (let (w2 (key w (CmdQuit)) wrong (.wrong w2) w3 (freed_only (stacked w2 (nil StackedFine)) 300)) (.wrong w3 wrong)))
+(def freed_only ((w World) (n int)) World
+  (if (eq n 0) w (freed_only (heard (ended (decoded (.now w (add (.now w) 1000000))))) (sub n 1))))
+
+; Left as a clip plays, or as the next is read, nothing of either stays with
+; the display, and both areas are free.
+(def test_left () int
+  (let (w (left_now (run (world (of (a_clip 60) (a_clip 45) (a_photo)) (fine) 0) 900))
+        v (left_now (run (world (of (a_photo) (a_clip 45) (a_photo)) (fine) 0) 700)))
+    (add (add (right w) (right v))
+         (add (check_bool "over" (films_over (.films (.p w))) true)
+              (add (check_bool "over too" (films_over (.films (.p v))) true) (check_int "area" (area_for (.films (.p v))) 0))))))
+
+; What was left of closed clips: area 0's, which the driver may still read,
+; and area 1's, which it has done with, one picture of it on the screen.
+(def left_reading () Left (Left 1 0 0 0))
+(def left_shown () Left (Left 2 1 1 4))
+
+; A film is read into the area the driver no longer reads.
+(def test_area_read () int
+  (add (check_int "the other" (area_for (.left (films_new 0 4096) (cons (left_reading) (nil Left)))) 1)
+       (check_int "done with" (area_for (.left (films_new 0 4096) (cons (left_shown) (nil Left)))) 0)))
+
+; A clip is opened after one that is done with, and has one picture; not
+; after one not done with, one of two pictures, or two of them.
+(def test_opens_after () int
+  (let (one (cons (left_shown) (nil Left)))
+    (add (add (check_bool "one" (left_opens one false) true) (check_bool "refused before" (left_opens one true) false))
+         (add (check_bool "reading" (left_opens (cons (left_reading) (nil Left)) false) false)
+              (add (check_bool "two pictures" (left_opens (cons (.live (left_shown) 5) (nil Left)) false) false)
+                   (check_bool "two" (left_opens (cons (left_shown) one) false) false))))))
+
+; ---------------------------------------------------------------- any show
+
+; A seed, and a number below n of it.
+(def pick ((seed int) (n int)) int (rand_below seed n))
+
+; An item of any kind, most of them right.
+(def any_item ((s int)) Item
+  (let (n (mul 10 (add 1 (pick (rand_next s) 9))) t (pick (rand_next (add s 1)) 4) bad (pick (rand_next (add s 2)) 20))
+    (Item (if (eq (pick (rand_next (add s 3)) 3) 0) 0 n) (if (eq t 0) 400 (eq t 1) 1500 -1) (if (le bad 5) bad 0))))
+
+; A world of any kind: as fine, or with one thing or another slow or wrong.
+(def any_ways ((s int)) Ways
+  (let k (pick (rand_next s) 8)
+    (if (eq k 0) (.p1 (fine) 40000) (eq k 1) (.card (fine) 100000) (eq k 2) (.late (fine) 25000) (eq k 3) (.fails (fine) 11)
+        (eq k 4) (.stop (fine) (pick (rand_next (add s 1)) 200)) (eq k 5) (.refuse (fine) 2) (eq k 6) (.photo (fine) 600000) (fine))))
+
+; w played on with n keys, each some time after the last.
+(def any_keys ((w World) (s int) (n int)) World
+  (if (eq n 0) w
+      (let (c (pick (rand_next (add s 5)) 4) w2 (run w (add 1 (pick (rand_next s) 700))))
+        (any_keys (key w2 (if (eq c 0) (CmdNext) (eq c 1) (CmdPrev) (eq c 2) (CmdPause) (CmdNone))) (rand_next (rand_next s)) (sub n 1)))))
+
+; What went wrong in n shows of any kind, from seed s: also one that
+; leaves something with the display, or shows nothing new in 8 s of going on.
+(def any_wrong ((s int) (n int) (acc (list int))) (list int)
+  (if (eq n 0) (rev acc)
+      (let (its (of (any_item s) (any_item (rand_next (add s 7))) (any_item (rand_next (add s 9))))
+            w (any_keys (world its (any_ways (add s 11)) (mul 200 (mod n 2))) (rand_next (add s 13)) 12)
+            w2 (if (.paused (.clock (.p w))) (key w (CmdPause)) w)
+            before (length (.shows w2))
+            w3 (run w2 8000)
+            stuck (eq (length (.shows w3)) before)
+            w4 (left_now w3)
+            out (append (rev (.wrong w4)) (append (if stuck "it stopped\n" "") (if (films_over (.films (.p w4))) "" "something was left\n"))))
+        (any_wrong (rand_next (add s 17)) (sub n 1) (if (is_empty out) acc (push (append "show " (append (digits n) (append ": " out))) acc))))))
+(def test_any () int (check_str "wrong" (any_wrong 1 40 "") ""))

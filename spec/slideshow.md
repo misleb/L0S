@@ -2,10 +2,10 @@
 
 `showoff` ([user/bin/showoff](../user/bin/showoff/showoff.l0)) plays a
 slideshow full screen: photographs one after another, with fades, pushes,
-captions, pans and zooms where the display driver serves them. The show is
-a folder on a volume, a **show bundle**, as ShowOff, an app for the Mac,
-writes one: its photographs are already fitted to the screen, and stored
-as raw pixels, so nothing is decoded or scaled here.
+captions, pans, zooms and videos' clips where the display driver serves
+them. The show is a folder on a volume, a **show bundle**, as ShowOff, an
+app for the Mac, writes one: its photographs are already fitted to the
+screen, and stored as raw pixels, so nothing is decoded or scaled here.
 
 It is a command, not an app of the desktop. It has no window, and is the
 display driver's one client, so it runs in place of `wm`, never beside
@@ -81,8 +81,9 @@ What is wrong in a field of the show, an `image` or a `durationMs` refuses
 the show, with why. What is wrong in a transition, caption or pan leaves
 only that out: the show's own transition, or a cut; no caption; the fitted
 photograph, still. A video's `image` is a still picture of it, which is
-shown for the item's time, or for the show's `defaultDurationMs` if it
-gives none.
+shown until its clip plays, and for the item's time if none does. An
+item with no `durationMs` lasts its clip, or, without one, the show's
+`defaultDurationMs`.
 
 ### Clips
 
@@ -105,7 +106,8 @@ An item of kind `video` may have a `clip`, H.265 made for a Raspberry Pi
 | `durationMs` | how long that is: `frameCount * 1000 * den / num`, rounded down |
 
 A clip that is wrong in any of these is left out, and nothing else is.
-Neither file is opened to check it.
+Neither file is opened to check it until it is to play
+([below](#clips-played)).
 
 ## The raw images
 
@@ -205,9 +207,43 @@ those missed, reckoned at 60 a second, and
   left out from then on, and the slide before stays up meanwhile;
 - `caption left out:` and `pan left out:` the same way, the slide shown
   without;
+- `clip: K of N, FILE, begun MS ms into its slide`, and after it how many
+  of its frames were shown, how many had no picture, and the longest time
+  between two refreshes told; and `clip left out:`, with why;
 - `result: PASS`, status 0; `result: FAIL`, 1, a start that failed
   included; `result: BLOCKED-SAFE`, 3, the driver having told no frame for
   2 s, the screen then left as it is.
+
+### Clips played
+
+A clip plays where the driver lists `clip`, `yuv`, `stack`, `alpha` and
+`stackdone`, as `hvs-show` does on a Pi 5 whose decoder came up. Elsewhere
+its slide is its still picture. A slide that pans plays none.
+
+- **Read ahead**, as its slide's photograph is: its record whole, then its
+  stream, into one of two areas of 8 MiB shared with the driver, used as a
+  ring; the other is the playing clip's. The playing clip's reads come
+  first when less than half its area is ahead of what is decoded.
+- **Checked** before a byte of it is given to the driver: the record
+  against itself, against the stream's length, and against the manifest's
+  frames, size and rate.
+- **Opened** once the slide before has no clip left to play, as the driver
+  takes one at a time, and never while a photograph moves.
+- **Begun by a cut**, over the still picture, once its slide is on the
+  screen, no fade is, and four frames are decoded. The slide's time starts
+  again with the first frame, so a clip is not cut by what it waited. From
+  then on each refresh shows the newest decoded frame that is due: one that
+  comes late is passed over, and the clip keeps its time. A slide shorter
+  than its clip cuts it, and a longer one holds its last frame.
+- **Cut from**: the next slide does not fade or push in over a clip.
+- **Paused** with the show, on the frame it is at. Asked for again, it
+  plays from the start.
+
+A clip that cannot be read, is not what its record says, or is refused by
+the driver is left out from then on, and its slide is its still picture. A
+frame without a picture is passed over. If the driver gives its decoder up
+no clip plays again until the board restarts, and the show goes on. The
+state of the clips is `film.l0`'s, pure, and `films.l0` asks and is told.
 
 ## The sample show
 
@@ -251,8 +287,14 @@ of one slide, is there for the slideshows screen, a grid of the two.
 - **No start on a screen 4096 wide by 2160** where the driver has no
   `yuv`: a photograph's buffer there would be past the 64 MiB a process
   can share at once, and the player says so and ends.
-- **Videos are not played**: their still pictures are. A clip is read out
-  of the manifest and checked, and nothing uses it yet.
+- **A show's clips have not been played on a board**, only against stand-ins
+  for the driver: on the host, and by `showoff` itself on QEMU.
+- **Nothing fades or is pushed in beside a clip**, and one has no sound.
+- **Two clips one after another** begin later than one after a photograph:
+  the second is opened, and its first four frames decoded, only once its
+  slide is up.
+- **A clip on a card too slow for it** passes frames over, and the clip
+  after it is not read ahead meanwhile.
 - **One size of screen.** A show for another size than the display's mode
   is refused, not scaled.
 - **Nothing tells of a volume mounted**, so the folder is looked for every

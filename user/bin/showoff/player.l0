@@ -21,6 +21,10 @@
 ; A photograph that cannot be read, or is not what its header says, is
 ; said, left out, and not tried again. The last good one stays on the
 ; screen.
+;
+; A slide with a clip is its still picture until the clip can begin, then
+; the clip's frames, by the clock, over it (film.l0, films.l0). It is
+; cut to, and the next slide is cut to from it.
 
 ; --------------------------------------------------------------- the state
 
@@ -32,10 +36,11 @@
 ; 64ths, zoom; the screen's size; the show, its number of
 ; items, its captions and fades, and the options; the slide sets, made once
 ; for the player; the CRC table; and the player's PID for numbered
-; completion notices, -1 when using legacy frame notices.
+; completion notices, -1 when using legacy frame notices; and the clips'
+; input areas, none if no clip plays.
 (data Env
   (Env (d Display) (note int) (keys int) (line int) (alarm int) (rd int) (fsp int) (con int) (yuv bool) (fades bool) (zoom bool) (w int) (h int)
-       (show Bundle) (n int) (x Extras) (opts Opts) (slides SlideSets) (t (array int)) (stack_client int)))
+       (show Bundle) (n int) (x Extras) (opts Opts) (slides SlideSets) (t (array int)) (stack_client int) (areas (array Mem))))
 
 ; A photograph or its caption being read: its item, the buffer slot it goes
 ; to, its file's handle, -1 until the file server gives it, how many replies
@@ -72,19 +77,19 @@
 ; by it; the fade's pace; what is counted; the keyboard driver's pid, or
 ; what is known of it (no_keyboard, keyboard_asked, keyboard_refused), and
 ; when it is next looked for; the items whose pan cannot be shown; the file
-; server's replies still to come that nobody wants, in order, true for an
-; open's, whose file is to be closed; and how it ends.
+; server's replies still to come, in order (owed.l0); the clips; and how it
+; ends.
 (data Play
   (Play (pool Pool) (load (Option Load)) (ready (Option Ready)) (cur int) (want int) (dir int) (want_due int)
         (bad (Map int bool)) (clock Clock) (on (Option Still)) (from (Option Still)) (push Push) (len int) (cap_at int)
         (frames Frames) (held (Map int bool)) (line (list int)) (pace Paced) (c Tallied)
-        (keypid int) (key_at int) (nopan (Map int bool)) (stale (list bool)) (ending Ending) (line_held bool)))
+        (keypid int) (key_at int) (nopan (Map int bool)) (owed (list Owed)) (films Films) (ending Ending) (line_held bool)))
 
 ; A show about to start: item 0 wanted.
 (def play_new () Play
   (Play (pool_new (slot_ids 0 (sets_n))) ((None Load)) ((None Ready)) -1 0 1 -1
         ((MapEmpty int bool)) (clock_idle) ((None Still)) ((None Still)) (Push 0 0) 0 -1
-        (Frames (nil StackedFine) 0 0 0 0 0) ((MapEmpty int bool)) "" (paced_new 0) (Tallied 0 0 0 0 0 0 0) (no_keyboard) 0 ((MapEmpty int bool)) (nil bool) (Ending -1 "" 0) false))
+        (Frames (nil StackedFine) 0 0 0 0 0) ((MapEmpty int bool)) "" (paced_new 0) (Tallied 0 0 0 0 0 0 0) (no_keyboard) 0 ((MapEmpty int bool)) (nil Owed) (films_new 0 0) (Ending -1 "" 0) false))
 
 ; In place of the keyboard driver's pid: none has registered yet; one has
 ; been asked to send its keys, and has not answered; and one would not.
@@ -199,11 +204,13 @@
 
 ; A timed move while the pan on the screen is still going. The move waits.
 (def timed_pan_running ((p Play) (now int)) bool
-  (and (ge (.want_due p) 0) (play_moving p now)))
+  (and (ge (.want_due p) 0) (pan_moves p now)))
 
-; Whether the slide on the screen pans; and whether it is moving at now.
+; Whether the slide on the screen pans; whether it is panning at now; and
+; whether that, or a clip on it, moves then.
 (def play_pans ((p Play)) bool (match (.on p) ((None) false) ((Some s) (gt (pan_ns (.pan s)) 0))))
-(def play_moving ((p Play) (now int)) bool
+(def play_moves ((p Play) (now int)) bool (or (pan_moves p now) (clip_moves p)))
+(def pan_moves ((p Play) (now int)) bool
   (match (.on p)
     ((None) false)
     ((Some s) (and (and (eq (.mark (.frames p)) 0) (not (.paused (.clock p)))) (lt (clock_age (.clock p) now) (pan_ns (.pan s)))))))
@@ -211,10 +218,10 @@
 ; Whether the slide on the screen is still fading in, or pushing in.
 (def play_fading ((p Play)) bool (match (.from p) ((Some o) true) ((None) false)))
 
-; play_step with no fade moving: a line said, unless a pan would wait for
-; the serial line, a move, a slide's time up, or a file read.
+; play_step with no fade moving: a line said, unless a pan or a clip would
+; wait for the serial line, a move, a slide's time up, or a file read.
 (def play_rest ((e Env) (p Play) (now int)) Play
-  (if (and (not (is_empty (.line p))) (or (not (play_moving p now)) (or (ge (.want p) 0) (clock_over (.clock p) now)))) (let z (told (cons (.line p) (nil (list int)))) (.line p ""))
+  (if (and (not (is_empty (.line p))) (or (not (play_moves p now)) (or (ge (.want p) 0) (clock_over (.clock p) now)))) (let z (told (cons (.line p) (nil (list int)))) (.line p ""))
       (and (ge (.want p) 0) (not (timed_pan_running p now))) (play_wanted e p)
       (and (clock_over (.clock p) now) (lt (.want p) 0)) (play_timed e p)
       (play_ahead e p now)))
@@ -223,11 +230,12 @@
 ; starts as its first frame is told, so until then its first stack is its
 ; first instant, and one asked behind that a frame later. After it, what its
 ; clock says; but a stack asked now is told two frames from now, so a fade or
-; a pan is worked out for then, paused too, or it would step back as it stops.
+; a pan, or a clip once it is shown, is worked out for then, paused too, or
+; it would step back as it stops.
 (def play_time ((p Play) (now int)) int
   (if (gt (.mark (.frames p)) 0) (mul (max 0 (add (sub (.accepted (.frames p)) (.mark (.frames p))) 1)) (frame_ns))
       (let (age (clock_age (.clock p) now) t (add age (mul 2 (frame_ns))))
-        (if (not (or (play_fading p) (play_pans p))) age
+        (if (not (or (play_fading p) (or (play_pans p) (film_on (.cur (.films p)))))) age
             (or (.paused (.clock p)) (eq (play_out p) 0)) t
             (play_time_behind p t)))))
 
@@ -255,14 +263,15 @@
       (let (t (play_time p now) s (still_at s0 t))
         (match (if (push_is (.push p)) (.from p) ((None Still)))
           ((Some o) (push_layers s o (.push p) t (.len p)))
-          ((None) (scene_layers s (.from p) (fade_m t (.len p)) (cap_shown p t))))))))
+          ((None) (film_scene (.cur (.films p)) (play_frame p t) (scene_layers s (.from p) (fade_m t (.len p)) (cap_shown p t)))))))))
 
-; Stack ls asked of the display at now: the player ended if it refuses.
+; Stack ls asked of the display at now: the player ended if it refuses, or
+; the clip left out if ls shows one, as the driver may have given it up.
 (def play_asked ((e Env) (p Play) (ls (list StackedFine)) (now int)) Play
   (let r (if (ge (.stack_client e) 0) (display_stack_numbered (.d e) (.note e) ls (scene_fine ls))
               (play_legacy_stack e ls (StackAccepted (add (.accepted (.frames p)) 1) (.finished (.frames p)))))
     (match r
-      ((Err why) (play_over p 1 (append "the display refused " (append (item_text e (.cur p)) (append ": " why)))))
+      ((Err why) (if (film_on (.cur (.films p))) (film_lost e p true why) (play_over p 1 (append "the display refused " (append (item_text e (.cur p)) (append ": " why))))))
       ((Ok ticket) (play_admitted e p ls ticket now)))))
 
 ; The old protocol has no ticket. With one request on its way, the next
@@ -281,8 +290,11 @@
         through (.through reply)
         p (play_finished e p0 (min (.accepted (.frames p0)) through) now)
         mark (if (gt (.mark (.frames p)) (.accepted (.frames p))) ticket (.mark (.frames p)))
-        p2 (.frames p (.mark (.finished (.sent (.sent_t (.asked (.accepted (.frames p) ticket) now) (play_time p0 now)) ls) (max (.finished (.frames p)) through)) mark)))
-    (.held p2 (held_by ls (.held p2)))))
+        t (play_time p0 now)
+        k (play_frame p0 t)
+        p2 (.frames p (.mark (.finished (.sent (.sent_t (.asked (.accepted (.frames p) ticket) now) t) ls) (max (.finished (.frames p)) through)) mark))
+        p3 (.held p2 (held_by ls (.held p2))))
+    (.films p3 (.cur (.films p3) (film_admitted (.cur (.films p3)) k ticket)))))
 
 ; The fade or push over, or cut short by a key: the slide alone from now on,
 ; and how it went added to the line to say.
@@ -301,31 +313,35 @@
         (lt k 0) (play_over p 0 "the show's end")
         (.dir (.want_due (.want p k) due) 1))))
 
-; An item is wanted: shown if it is ready, read if not. The one on the
-; screen already has its time again.
+; An item is wanted: shown if it is ready, read if not, a clip that plays
+; going on until then. The one on the screen already has its time again,
+; and its clip plays again.
 (def play_wanted ((e Env) (p Play)) Play
   (let k (.want p)
     (if (eq k (.cur p))
-        (let c (clock_started (.clock p) (clock_ns) (item_ms e k)) (.clock (.want p -1) c))
+        (let (q (if (film_on (.cur (.films p))) (film_dropped e p true) p) c (clock_started (.clock q) (clock_ns) (item_ms e k))) (.clock (.want q -1) c))
         (match (.ready p)
-          ((None) (play_read e p k))
+          ((None) (let t (film_turn e p (clock_ns) true) (if (turn_idle t) (play_read e p k) (film_done e p t))))
           ((Some r)
             (if (not (eq (.k r) k)) (play_read e (play_discarded p r) k)
                 (play_can_ask e p) (play_shown e p r)
                 (play_waited e p (clock_ns))))))))
 
-; Nothing to show now: the item wanted or the next one read, or a message
+; Nothing to show now: what the clip on the screen cannot wait for done,
+; the item wanted or the next one read, or more for the clips, or a message
 ; waited for.
 (def play_ahead ((e Env) (p Play) (now int)) Play
+  (let t (film_turn e p now true) (if (turn_idle t) (load_ahead e p now) (film_done e p t))))
+(def load_ahead ((e Env) (p Play) (now int)) Play
   (match (.load p)
     ((Some l) (play_piece e p l now))
     ((None)
       (match (.ready p)
-        ((Some r) (play_waited e p now))
+        ((Some r) (play_idle e p now))
         ((None)
           (let k (if (ge (.want p) 0) (.want p) (item_after (.cur p) (.dir p) (.n e) (.loop (.show e)) (.bad p)))
             (if (or (lt k 0) (or (eq k (.cur p)) (lt (set_to_load (.pool p) (.held p) 0) 0)))
-                (play_waited e p now)
+                (play_idle e p now)
                 (play_begun e p k))))))))
 
 ; Item k read: more of it asked for, if it is being read; else another's
@@ -333,7 +349,7 @@
 (def play_read ((e Env) (p Play) (k int)) Play
   (match (.load p)
     ((Some l) (if (eq (.k l) k) (play_piece e p l (clock_ns)) (play_dropped e p l)))
-    ((None) (if (lt (set_to_load (.pool p) (.held p) 0) 0) (play_waited e p (clock_ns)) (play_begun e p k)))))
+    ((None) (if (lt (set_to_load (.pool p) (.held p) 0) 0) (play_idle e p (clock_ns)) (play_begun e p k)))))
 
 ; The set to load into: the first from i that is the client's, and whose
 ; caption the display does not still hold, or -1. A show loads only there.
@@ -355,7 +371,7 @@
     (.ready (.pool p q) ((None Ready)))))
 
 ; A message waited for, until the clock, the caption's time, the next step
-; of a fade or a pan, the display's time, the next look for a keyboard or a minute.
+; of a fade, a pan or a clip, the display's time, the next look for a keyboard or a minute.
 (def play_waited ((e Env) (p Play) (now int)) Play
   (let (due (.due (.clock p))
         runs (and (eq (.mark (.frames p)) 0) (not (.paused (.clock p))))
@@ -363,7 +379,7 @@
         t1 (if (and (lt (.want p) 0) (ge due 0)) (min (add now 60000000000) due) (add now 60000000000))
         t2 (if (gt (play_out p) 0) (min t1 (add (.asked (.frames p)) (add (told_ns) 1000000))) t1)
         t3 (if (and runs (and (ge (.cap_at p) 0) (gt to_cap 0))) (min t2 (add now to_cap)) t2)
-        t4 (if (and runs (and (eq (play_out p) 0) (or (play_fading p) (play_moving p now)))) (min t3 (add now 2000000)) t3)
+        t4 (if (and runs (and (eq (play_out p) 0) (or (play_fading p) (play_moves p now)))) (min t3 (add now 2000000)) t3)
         t5 (if (eq (.keypid p) (no_keyboard)) (min t4 (max (.key_at p) (add now 1000000))) t4))
     (if (not (eq (alarm_at (.alarm e) t5) 0))
         (play_over p 1 "no alarm could be set")
@@ -407,27 +423,31 @@
 (def message_from ((m Message)) int
   (match m ((Message from b) from) ((RecvFailed) -1)))
 
-; A notice of the display's taken in: a release, or a frame. The first
+; A notice of the display's taken in: a clip's, a release, or a frame. The first
 ; frame of a slide begins its time. A release of a buffer the pool does
 ; not have, such as the menu's, changes nothing.
 (def play_notice ((e Env) (p Play) (m Message)) Play
   (if (not (eq (message_from m) (display_pid (.d e)))) p
-      (let (rel (display_release_of m) fr (display_frame_of m))
-        (if
-        (map_has (.held p) rel) (.held p (map_remove (.held p) rel))
-        (ge (pool_index (.pool p) rel) 0) (let q (pool_released (.pool p) rel) (.pool p q))
-        (ge fr 0)
-        (let p2 (.pool p (pool_frame (.pool p) fr))
-          (if (ge (.stack_client e) 0) p2 (play_finished e p2 (add (.finished (.frames p2)) 1) (clock_ns))))
-        (ge (.stack_client e) 0) (play_finished e p (display_stack_done_of m (.stack_client e)) (clock_ns))
-        p))))
+      (match (display_clip_of m)
+        ((Some n) (films_heard p n))
+        ((None) (play_screened e p m)))))
+(def play_screened ((e Env) (p Play) (m Message)) Play
+  (let (rel (display_release_of m) fr (display_frame_of m))
+    (if
+    (map_has (.held p) rel) (.held p (map_remove (.held p) rel))
+    (ge (pool_index (.pool p) rel) 0) (let q (pool_released (.pool p) rel) (.pool p q))
+    (ge fr 0)
+    (let p2 (.pool p (pool_frame (.pool p) fr))
+      (if (ge (.stack_client e) 0) p2 (play_finished e p2 (add (.finished (.frames p2)) 1) (clock_ns))))
+    (ge (.stack_client e) 0) (play_finished e p (display_stack_done_of m (.stack_client e)) (clock_ns))
+    p)))
 
 ; Apply only new progress through an accepted screen. A background's
 ; frame, duplicate notice, or release cannot restart a numbered clock.
 (def play_finished ((e Env) (p Play) (n int) (now int)) Play
   (if (or (le n (.finished (.frames p))) (gt n (.accepted (.frames p)))) p
       (let (k (.mark (.frames p)) p2 (.frames p (.asked (.finished (.frames p) n) now)))
-        (if (eq k 0) (.pace p2 (paced (.pace p2) now (sub (sub n (.finished (.frames p))) 1)))
+        (if (eq k 0) (films_told e (.pace p2 (paced (.pace p2) now (sub (sub n (.finished (.frames p))) 1))) n now)
             (ge n k) (play_seen e (.frames p2 (.mark (.frames p2) 0)) now)
             p2))))
 
@@ -447,18 +467,22 @@
     ((CmdEsc) (if (.back (.opts e)) (play_over p 4 "back to the slideshows") (play_menu e p)))
     ((CmdNone) p)))
 
-; A release while the menu is up. A frame is not the slide's.
+; A release or a clip's notice while the menu is up. A frame is not the
+; slide's.
 (def menu_notice ((p Play) (d Display) (m Message)) Play
   (if (not (eq (message_from m) (display_pid d))) p
-      (let rel (display_release_of m)
-        (if (map_has (.held p) rel) (.held p (map_remove (.held p) rel))
-            (ge (pool_index (.pool p) rel) 0) (.pool p (pool_released (.pool p) rel))
-            p))))
+      (match (display_clip_of m) ((Some n) (films_heard p n)) ((None) (menu_released p m)))))
+(def menu_released ((p Play) (m Message)) Play
+  (let rel (display_release_of m)
+    (if (map_has (.held p) rel) (.held p (map_remove (.held p) rel))
+        (ge (pool_index (.pool p) rel) 0) (.pool p (pool_released (.pool p) rel))
+        p)))
 
-; The clock running again if the menu paused it, and no stack left on its way.
-(def menu_resumed ((p Play) (ran bool)) Play
+; The clock running again if the menu paused it, and no stack left on its
+; way: a clip whose first screen was on its begins now.
+(def menu_resumed ((e Env) (p Play) (ran bool)) Play
   (let p1 (if ran (.clock p (clock_toggled (.clock p) (clock_ns))) p)
-    (.frames p1 (.finished (.frames p1) (.accepted (.frames p1))))))
+    (films_told e (.frames p1 (.finished (.frames p1) (.accepted (.frames p1)))) (.accepted (.frames p1)) (clock_ns))))
 
 ; The show put back after the menu, or the screen cleared when nothing is on it yet.
 (def menu_restore ((e Env) (p Play)) Play
@@ -550,7 +574,7 @@
               fw (fw_none)
               p2 (menu_play e p g 0 "" false false under fw))
           (let (chose (ge (.status (.ending p2)) 0)
-                p3 (if chose (menu_cleared e p2) (menu_restore e (menu_resumed p2 ran)))
+                p3 (if chose (menu_cleared e p2) (menu_restore e (menu_resumed e p2 ran)))
                 n (if chose (menu_release (.d e) g (menu_clear (.d e))) (menu_free (.d e) g)))
             (play_kept p3 n))))))
 
@@ -563,7 +587,7 @@
 ; still waiting for its photograph, is taken back by a pause: the slide's
 ; time is up as it goes on, and asks for it again. A key's move stays.
 (def play_paused ((p Play) (now int)) Play
-  (let p2 (.clock p (clock_toggled (.clock p) now))
+  (let p2 (.films (.clock p (clock_toggled (.clock p) now)) (.cur (.films p) (film_held (.cur (.films p)))))
     (if (and (.paused (.clock p2)) (ge (.want_due p2) 0)) (.want_due (.want p2 -1) -1) p2)))
 
 ; A move of one item in direction dir asked for; none past an end.
@@ -573,32 +597,42 @@
 
 ; ------------------------------------------------------------------ showing
 
-; Photograph r made the slide on the screen, through the pool's gate, and
-; its first instant asked for: alone, or the start of a fade over the slide
-; before, or a push of it, as it last was. While paused it is cut to. The
-; buffer it takes the place of is the display's until no stack names it.
-(def play_shown ((e Env) (p Play) (r Ready)) Play
+; Photograph r made the slide on the screen, and its first instant asked
+; for, through the pool's gate. The buffer it takes the place of is the
+; display's until no stack names it.
+(def play_shown ((e Env) (p0 Play) (r Ready)) Play
+  (match (play_turned e (films_moved e p0 (.k r)) r (film_on (.cur (.films p0))) (clock_ns))
+    ((Err why) (play_over p0 1 why))
+    ((Ok p)
+      (let (now (clock_ns)
+            p2 (play_asked e p (play_scene p now) now)
+            q (pool_answered (.pool p2) (.slot r) (lt (.status (.ending p2)) 0)))
+        (.pool p2 q)))))
+
+; p with photograph r the slide on the screen from now on, its stack still
+; to be asked for: alone, or the start of a fade over the slide before, or
+; a push of it, as it last was; or why its buffer may not be shown. While
+; paused, and from a clip, if cut, it is cut to.
+(def play_turned ((e Env) (p Play) (r Ready) (cut bool) (now int)) (Result Play (list int))
   (match (pool_ask (.pool p) (.slot r))
-    ((PoolRefused q why) (play_over (.pool p q) 1 why))
+    ((PoolRefused q why) ((Err Play (list int)) why))
     ((PoolGranted q)
       (let (pic (.pic r)
             pan (pan_within (pan_fine (.pan (pan_of e p (.k r))) (pans_fine (.pans (.opts e)) (.k r)) (.zoom e)) (.w pic) (.h pic) (.w e) (.h e))
             at0 (if (gt (pan_ns pan) 0) (Rect 0 0 (.w e) (.h e)) (Rect (div (sub (.w e) (.w pic)) 2) (div (sub (.h e) (.h pic)) 2) (.w pic) (.h pic)))
             s (Still (.slot r) at0 (.cap r) pan)
-            t (play_time p (clock_ns))
+            t (play_time p now)
             d (item_ms e (.k r))
-            len (if (and (.fades e) (not (.paused (.clock p)))) (fade_len (array_get (.fades (.x e)) (.k r)) d) 0)
+            len (if (and (.fades e) (not (or cut (.paused (.clock p))))) (fade_len (array_get (.fades (.x e)) (.k r)) d) 0)
             from (if (gt len 0) (Some (match (.on p) ((None) (still_none)) ((Some o) (still_at o t)))) ((None Still)))
             u (push_of (array_get (.ways (.x e)) (.k r)) (.w e) (.h e))
             at (match (.cap r) ((NoCap) -1) ((CapAt w h x y) (cap_at_key (.delay (.x e)) len d (.paused (.clock p)))))
             mark (add (.accepted (.frames p)) 1)
             c (clock_waiting (.clock p))
-            p1 (.ready (.want (.cur (.line (.pool p q) (pan_said p)) (.k r)) -1) ((None Ready)))
-            p2 (.clock (.frames (.cap_at (.len (.push (.from (.on p1 (Some s)) from) u) (mul len 1000000)) (if (lt at 0) -1 (mul at 1000000))) (.mark (.frames p1) mark)) c)
-            now (clock_ns)
-            p3 (play_asked e p2 (play_scene p2 now) now)
-            q3 (pool_answered (.pool p3) (.slot r) (lt (.status (.ending p3)) 0)))
-        (.pool p3 q3)))))
+            how (pan_said p)
+            p1 (.ready (.want (.cur (.pool (if (is_empty how) p (play_noted p how)) q) (.k r)) -1) ((None Ready))))
+        ((Ok Play (list int))
+          (.clock (.frames (.cap_at (.len (.push (.from (.on p1 (Some s)) from) u) (mul len 1000000)) (if (lt at 0) -1 (mul at 1000000))) (.mark (.frames p1) mark)) c))))))
 
 ; Whether the slide on the screen pans or zooms by 64ths.
 (def play_pans_fine ((p Play)) bool
@@ -639,10 +673,12 @@
 (def play_noted ((p Play) (l (list int))) Play
   (.line p (if (is_empty (.line p)) l (append (.line p) (append "\nPLAYER " l)))))
 
-; How long item k is shown, in ms, 0 for until a key.
+; How long item k is shown, in ms, 0 for until a key: its own time, or its
+; clip's, a day at most, if it has none, or the show's.
 (def item_ms ((e Env) (k int)) int
-  (let ms (array_get (.durations (.show e)) k)
-    (if (eq ms 0) (.zero (.opts e)) ms)))
+  (let (ms (array_get (.durations (.show e)) k)
+        clip (match (clip_of e k) ((ClipNone) 0) ((ClipWrong why) 0) ((ClipAt c) (if (.own c) 0 (min 86400000 (.ms c))))))
+    (if (gt clip 0) clip (eq ms 0) (.zero (.opts e)) ms)))
 
 ; --------------------------------------------------------------------- end
 
@@ -652,11 +688,13 @@
 ; has come. A release still out is named, and the show ends as a photograph
 ; still out ends it. The result is said. The status.
 (def player_ended ((e Env) (p0 Play)) ShowOut
-  (let (p (match (.load p0) ((Some l) (play_dropped e p0 l)) ((None) p0))
+  (let (p1 (match (.load p0) ((Some l) (play_dropped e p0 l)) ((None) p0))
+        p (if (eq (.status (.ending p0)) 3) p1 (films_ended e (.line p1 "")))
+        z5 (if (or (eq (.status (.ending p0)) 3) (is_empty (.line p))) 0 (told (cons (.line p) (nil (list int)))))
         why (if (eq (.status (.ending p)) 3) "left as it is" (display_layers (.d e) (nil Placed)))
         p2 (if (is_empty why) (show_released e (.pool p (shown_leave (.pool p) 0)) (add (clock_ns) (told_ns))) p)
         owed (releases_owed p2)
-        kept (length owed)
+        kept (add (length owed) (areas_back e p2 0))
         status (ended_status (.status (.ending p)) p2)
         c (.c p)
         z0 (if (is_empty (pan_said p0)) 0 (told (cons (pan_said p0) (nil (list int)))))
@@ -665,7 +703,7 @@
              (cons " each, the longest " (cons (ms_text (.load_max c)) (nil (list int)))))))))
         z4 (if (is_empty owed) 0 (told (cons (releases_text owed) (nil (list int)))))
         z3 (play_result status (.why (.ending p)) c (add kept (.kept (.ending p)))))
-    (ShowOut status (.keypid p) (.line_held p) (.stale p))))
+    (ShowOut status (.keypid p) (.line_held p) (owed_opens (.owed p)) (.last (.films p)))))
 
 ; The line a show's end says. Going back to the slideshows screen is not
 ; the player's result.
@@ -698,9 +736,14 @@
         (if (pool_may_free p i) rest (cons id rest)))))
 
 ; Releases still owed: those photographs, then each caption and the
-; color the display still holds. Empty once every one has come.
+; color the display still holds, then the clips it is not done with. Empty
+; once every one has come.
 (def releases_owed ((p Play)) (list int)
-  (append (photos_owed (.pool p) 0) (sort (map_keys (.held p)))))
+  (append (photos_owed (.pool p) 0) (append (sort (map_keys (.held p))) (clips_owed (.left (.films p))))))
+
+; The first picture's id of each clip of ls the display still has some of.
+(def clips_owed ((ls (list Left))) (list int)
+  (if (is_empty ls) (nil int) (cons (film_id (.number (head ls)) 0) (clips_owed (tail ls)))))
 
 ; The line that names ids. Empty when nothing is still owed.
 (def releases_text ((ids (list int))) (list int)
@@ -714,18 +757,14 @@
       (and (or (eq status 0) (eq status 4)) (not (pool_clean (.pool p) (length (releases_owed p))))) 1
       status))
 
-; Whether every photograph is the client's and no caption or color is held.
+; Whether every photograph is the client's, no caption or color is held, and
+; no clip is left.
 (def handed_back ((p Play)) bool
-  (and (eq (pool_count (.pool p) (BufLeaving)) 0) (eq (map_size (.held p)) 0)))
+  (and (eq (pool_count (.pool p) (BufLeaving)) 0) (and (eq (map_size (.held p)) 0) (films_over (.films p)))))
 
 ; A display notice at the end of a show: a photograph's release, or a
-; caption's or the color's. Anything else is left as it was.
-(def release_heard ((e Env) (p Play) (m Message)) Play
-  (if (not (eq (message_from m) (display_pid (.d e)))) p
-      (let rel (display_release_of m)
-        (if (map_has (.held p) rel) (.held p (map_remove (.held p) rel))
-            (ge (pool_index (.pool p) rel) 0) (.pool p (pool_released (.pool p) rel))
-            p))))
+; caption's or the color's, or a clip's. Anything else is left as it was.
+(def release_heard ((e Env) (p Play) (m Message)) Play (menu_notice p (.d e) m))
 
 ; Releases after the screen was cleared, until the sets are the client's
 ; or deadline. Nothing is forgotten here.

@@ -1,0 +1,401 @@
+; film.l0 -- the clips of a show, purely: the one of the slide on the
+; screen and the one read ahead, what each needs done next, and which
+; picture is shown at a time. films.l0 does what is needed, of the file
+; server and the display, and gives back what came of it, so host tests
+; can stand in for both.
+;
+; A film is a clip as it is read and played. Its record is read first,
+; whole, then its stream's length asked, and the record checked against
+; the manifest and that length. Its stream is read into its area, pages the
+; display's driver reads the frames from: each frame in one piece, in the
+; order of the stream, round and round, over those that have ended. There
+; are two areas, so that one film is read as another plays.
+;
+; The clip is opened once four frames are there and the driver is done with
+; the clip before it, on the slide before if that has none. It closes as
+; its slide is left, and what the driver may still read or show of it is
+; remembered until the driver says that it no longer does.
+
+; ----------------------------------------------------------------- state
+
+; A film: its item, its area, and the clip as the manifest has it; its top
+; left pixel; what is done next, a stage below; the file being read, -1 for
+; none open, how many replies are to come, and how many bytes of it came;
+; the record, as it comes, the last first, and whole; the stream's length;
+; where in the area each frame goes, how many have a place, where the next
+; goes, and the frame that comes next, those before it whole; the clip's
+; number once it is open, or 0, and whether opening it waits until nothing
+; is left of those before; the frames queued, and whether the driver had
+; room for no more, until its next notice; that notice; the frame shown, or
+; -1; the ticket of its first screen, 0 for none, and how far into its
+; slide that was told, -1 until it is; when the last screen was told, -1
+; for none, and the longest between two; and how many frames were shown and
+; had no picture.
+(data Film
+  (Film (k int) (area int) (clip ShowClip) (x int) (y int) (stage int) (h int) (out int) (got int) (bits (list bytes)) (rec bytes) (len int)
+        (offs (array int)) (placed int) (next int) (filling int) (number int) (again bool) (queued int) (full bool) (notice ClipNotice)
+        (shown int) (first int) (start int) (told int) (gap int) (pictures int) (failed int)))
+
+; A film's stages: its record read, its stream's length asked, the record
+; checked, its stream read, and all of it there.
+(def film_record () int 0)
+(def film_length () int 1)
+(def film_checks () int 2)
+(def film_stream () int 3)
+(def film_whole () int 4)
+
+; A clip closed: its number, its area, its state as its last notice has it,
+; and which of its pictures are live.
+(data Left (Left (number int) (area int) (state int) (live int)))
+
+; The clips of a show: whether any may play; the last clip's number, which
+; the player's next show goes on from; the bytes in an area; the film of the
+; slide on the screen and the one read ahead; the clips closed and not done
+; with; and the items whose clip is left out.
+(data Films
+  (Films (on bool) (last int) (size int) (cur (Option Film)) (ahead (Option Film)) (left (list Left)) (out (Map int bool))))
+
+; No films, the last clip's number being last, for areas of size bytes, 0
+; if none may play.
+(def films_new ((last int) (size int)) Films
+  (Films (gt size 0) last size ((None Film)) ((None Film)) (nil Left) ((MapEmpty int bool))))
+
+; The film of item k, its clip c in the middle of a screen w by h, to be
+; read into area.
+(def film_new ((k int) (area int) (c ShowClip) (w int) (h int)) Film
+  (Film k area c (div (sub w (.w c)) 2) (div (sub h (.h c)) 2) (film_record) -1 0 0 (nil bytes) (bytes_from_list (nil int)) 0
+        (array_new 0 0) 0 0 0 0 false 0 false (ClipNotice 0 0 0 0 0 0) -1 0 -1 -1 0 0 0))
+
+; The film on the screen's slide if cur, or the one ahead; and fs with it f.
+(def films_get ((fs Films) (cur bool)) (Option Film) (if cur (.cur fs) (.ahead fs)))
+(def films_put ((fs Films) (cur bool) (f (Option Film))) Films (if cur (.cur fs f) (.ahead fs f)))
+
+; Whether fs has the film on the screen's slide if cur, or the one ahead;
+; and whether that film is of area a.
+(def films_has ((fs Films) (cur bool)) bool (match (films_get fs cur) ((None) false) ((Some f) true)))
+(def films_reads ((fs Films) (cur bool) (a int)) bool (match (films_get fs cur) ((None) false) ((Some f) (eq (.area f) a))))
+
+; ----------------------------------------------------------------- areas
+
+; Whether the driver may still read area a, a closed clip's.
+(def left_reads ((ls (list Left)) (a int)) bool
+  (if (is_empty ls) false
+      (and (eq (.area (head ls)) a) (eq (.state (head ls)) 0)) true
+      (left_reads (tail ls) a)))
+
+; Whether area a is free for a film; and the first that is, or -1.
+(def area_free ((fs Films) (a int)) bool
+  (not (or (left_reads (.left fs) a) (or (films_reads fs true a) (films_reads fs false a)))))
+(def area_for ((fs Films)) int (if (area_free fs 0) 0 (area_free fs 1) 1 -1))
+
+; Frame k's access unit in record rec: where it is in the stream, and its
+; length.
+(def unit_at ((rec bytes) (k int)) int (le_u32 rec (add (hevc_rec_header) (mul (hevc_rec_frame_size) k))))
+(def unit_len ((rec bytes) (k int)) int (le_u32 rec (add (hevc_rec_header) (add (mul (hevc_rec_frame_size) k) 4))))
+
+; How far into the stream the frames that have a place go.
+(def film_cover ((f Film)) int
+  (if (eq (.placed f) 0) 0 (let k (sub (.placed f) 1) (add (unit_at (.rec f) k) (unit_len (.rec f) k)))))
+
+; Where in an area of size bytes the next len go, after next, the end of
+; the last there, when oldest is where the first still in use is, or -1 if
+; none is; or -1 if there is no room yet. An end never meets the oldest, so
+; that a full area is not taken for an empty one.
+(def ring_place ((size int) (next int) (oldest int) (len int)) int
+  (if (lt oldest 0) (if (le len size) 0 -1)
+      (le next oldest) (if (lt (add next len) oldest) next -1)
+      (le (add next len) size) next
+      (lt len oldest) 0
+      -1))
+
+; f with a place in its area, of size bytes, for each frame there is room
+; for now.
+(def film_placed ((f Film) (size int)) Film
+  (let (k (.placed f) done (.done (.notice f)))
+    (if (ge k (.n (.clip f))) f
+        (let (len (unit_len (.rec f) k)
+              at (ring_place size (.next f) (if (ge done k) -1 (array_get (.offs f) done)) len))
+          (if (lt at 0) f
+              (film_placed (.next (.placed (.offs f (array_set (.offs f) k at)) (add k 1)) (add at len)) size))))))
+
+; --------------------------------------------------------------- reading
+
+; The length of f's record, as many frames as the manifest says.
+(def film_record_len ((f Film)) int (add (hevc_rec_header) (mul (hevc_rec_frame_size) (.n (.clip f)))))
+
+; A reply taken in: the film after it; where in its area which of the
+; reply's bytes go; and the file to be closed, or -1.
+(data Filmed (Filmed (film Film) (segs (list RawSeg)) (shut int)))
+
+; What f makes of a reply whose number is w and whose bytes are i up to j
+; of b; or why its clip cannot be played.
+(def film_replied ((f0 Film) (w int) (b bytes) (i int) (j int)) (Result Filmed (list int))
+  (let f (.out f0 (sub (.out f0) 1))
+    (if (eq (.stage f) (film_length)) (film_measured f w (bytes_to_list (bytes_slice b i j)))
+        (lt w 0) ((Err Filmed (list int)) (append (if (lt (.h f) 0) "cannot open: code " "read failed: code ") (digits w)))
+        (lt (.h f) 0) ((Ok Filmed (list int)) (Filmed (.h f w) (nil RawSeg) -1))
+        (eq (.stage f) (film_record)) (film_recorded f b i j)
+        (film_streamed f b i j))))
+
+; The film's stream's length from stat's reply, w and then text.
+(def film_measured ((f Film) (w int) (text (list int))) (Result Filmed (list int))
+  (let (ws (split_spaces text)
+        n (if (and (eq w 0) (and (ge (length ws) 2) (eq (head ws) "file"))) (word_number (nth ws 1)) ((None int))))
+    (match n
+      ((None) ((Err Filmed (list int)) (append "its stream is no file: code " (digits w))))
+      ((Some len) ((Ok Filmed (list int)) (Filmed (.stage (.len f len) (film_checks)) (nil RawSeg) -1))))))
+
+; Bytes i up to j of b, the next of the record; none at its end, when it is
+; put together and its file closed.
+(def film_recorded ((f Film) (b bytes) (i int) (j int)) (Result Filmed (list int))
+  (let got (add (.got f) (sub j i))
+    (if (gt got (film_record_len f)) ((Err Filmed (list int)) "its record is longer than its frames")
+        (lt i j) ((Ok Filmed (list int)) (Filmed (.bits (.got f got) (cons (bytes_slice b i j) (.bits f))) (nil RawSeg) -1))
+        (lt got (film_record_len f)) ((Err Filmed (list int)) "its record is shorter than its frames")
+        ((Ok Filmed (list int))
+          (Filmed (.stage (.h (.got (.bits (.rec f (bytes_concat (rev (.bits f)))) (nil bytes)) 0) -1) (film_length)) (nil RawSeg) (.h f))))))
+
+; Bytes i up to j of b, the next of the stream, given their places. The
+; file is closed once the last has come.
+(def film_streamed ((f Film) (b bytes) (i int) (j int)) (Result Filmed (list int))
+  (let got (add (.got f) (sub j i))
+    (if (ge i j) ((Err Filmed (list int)) "its stream ends early")
+        (gt got (film_cover f)) ((Err Filmed (list int)) "more of its stream came than was asked for")
+        (match (film_filled f i j (nil RawSeg))
+          ((Filmed f2 segs shut)
+            (if (lt got (.len f)) ((Ok Filmed (list int)) (Filmed f2 segs -1))
+                ((Ok Filmed (list int)) (Filmed (.stage (.h f2 -1) (film_whole)) segs (.h f)))))))))
+
+; f with the bytes from i up to j of a message given their places, after
+; segs: those of the frame that comes next, then of the ones after it.
+(def film_filled ((f Film) (i int) (j int) (segs (list RawSeg))) Filmed
+  (if (ge i j) (Filmed f segs -1)
+      (let (k (.filling f)
+            into (sub (.got f) (unit_at (.rec f) k))
+            left (sub (unit_len (.rec f) k) into)
+            n (min left (sub j i))
+            seg (RawSeg i (add i n) (add (array_get (.offs f) k) into)))
+        (film_filled (.filling (.got f (add (.got f) n)) (if (eq n left) (add k 1) k)) (add i n) j (cons seg segs)))))
+
+; f with its record checked against itself, its stream's length and the
+; manifest, and its frames given places in an area of size bytes; or why
+; it cannot be played.
+(def film_checked ((f Film) (size int)) (Result Film (list int))
+  (match (hevc_record_read (.rec f))
+    ((Err why) ((Err Film (list int)) why))
+    ((Ok r)
+      (let why (film_differs (.clip f) r)
+        (if (not (is_empty why)) ((Err Film (list int)) why)
+            (match (hevc_record_check (.rec f) r (.len f))
+              ((Err why2) ((Err Film (list int)) why2))
+              ((Ok frames)
+                (if (gt (longest_unit (.rec f) (.count r) 0 0) size) ((Err Film (list int)) "a frame of it is larger than an input area")
+                    ((Ok Film (list int)) (film_placed (.stage (.offs f (array_new (.count r) 0)) (film_stream)) size))))))))))
+
+; How record r is not of clip c, or empty.
+(def film_differs ((c ShowClip) (r HevcRecord)) (list int)
+  (if (not (eq (.count r) (.n c))) "its record has another number of frames than its show says"
+      (not (and (eq (.shown_w r) (.w c)) (eq (.shown_h r) (.h c)))) "its record has another size than its show says"
+      (not (eq (mul (.fps_num r) (.den c)) (mul (.num c) (.fps_den r)))) "its record has another rate than its show says"
+      ""))
+
+; ------------------------------------------------------------- what next
+
+; What a film needs done: nothing now; to be dropped; one begun in an area;
+; the file at a path measured; one opened; the open one read; its record
+; checked; its clip opened; or its next frame queued, whose picture is to
+; be buffer id, its bytes at off in its area.
+(data FilmTask
+  (FilmIdle)
+  (FilmDrop)
+  (FilmBegin (area int))
+  (FilmMeasure (path (list int)))
+  (FilmOpen (path (list int)))
+  (FilmRead (h int))
+  (FilmCheck)
+  (FilmClip)
+  (FilmQueue (id int) (off int)))
+
+; What is known besides the films: whether the file server may be asked for
+; more; whether a record may be checked, which can take a while; and whether
+; a clip may be opened, which can too, and is for one at a time: not the
+; one ahead if the slide on the screen has one.
+(data FilmMay (FilmMay (ask bool) (check bool) (open bool)))
+
+; How many frames are there, and decoded, before a clip of n is opened, and
+; shown.
+(def film_before ((n int)) int (min 4 n))
+
+; The buffers' ids of clips' pictures are from this on. Clip number's frame
+; k has one of 64 of its own: the driver has a picture of the last 32
+; frames at most, and of two clips before this one.
+(def film_ids () int 1000)
+(def film_id ((number int) (k int)) int (add (film_ids) (add (mul 64 (mod number 4)) (mod k 64))))
+
+; What is to be done next of the film on the screen's slide if cur, or of
+; the one ahead, when that slide's item is k and its clip c: a film of
+; another is dropped, and one that is not there is begun.
+(def films_task ((fs Films) (cur bool) (k int) (c ClipRef) (may FilmMay)) FilmTask
+  (match (films_get fs cur)
+    ((Some f) (if (or (not (.on fs)) (not (eq (.k f) k))) (FilmDrop) (film_task fs f may)))
+    ((None)
+      (match c
+        ((ClipNone) (FilmIdle))
+        ((ClipWrong why) (FilmIdle))
+        ((ClipAt clip)
+          (let a (area_for fs)
+            (if (or (not (.on fs)) (or (map_has (.out fs) k) (lt a 0))) (FilmIdle) (FilmBegin a))))))))
+
+; What film f, one of fs, needs done next.
+(def film_task ((fs Films) (f Film) (may FilmMay)) FilmTask
+  (let (k (.queued f) here (ge (.filling f) (film_before (.n (.clip f)))))
+    (if (and (gt (.number f) 0) (and (not (.full f)) (lt k (.filling f)))) (FilmQueue (film_id (.number f) k) (array_get (.offs f) k))
+        (eq (.stage f) (film_checks)) (if (.check may) (FilmCheck) (FilmIdle))
+        (and (and (eq (.number f) 0) here) (and (.open may) (left_opens (.left fs) (.again f)))) (FilmClip)
+        (.ask may) (film_reads f)
+        (FilmIdle))))
+
+; What f has to ask the file server next. A read is asked for only when
+; every byte it can bring has a place.
+(def film_reads ((f Film)) FilmTask
+  (let (n (fs_read_most) at (add (.got f) (mul (.out f) n)) c (.clip f))
+    (if (eq (.stage f) (film_whole)) (FilmIdle)
+        (and (lt (.h f) 0) (gt (.out f) 0)) (FilmIdle)
+        (eq (.stage f) (film_length)) (FilmMeasure (.stream c))
+        (lt (.h f) 0) (FilmOpen (if (eq (.stage f) (film_record)) (.frames c) (.stream c)))
+        (ge (.out f) (reads_ahead)) (FilmIdle)
+        (eq (.stage f) (film_record)) (if (le at (film_record_len f)) (FilmRead (.h f)) (FilmIdle))
+        (and (lt at (.len f)) (le (min (.len f) (add at n)) (film_cover f))) (FilmRead (.h f))
+        (FilmIdle))))
+
+; Whether a clip may be opened after ls: the driver is done decoding each,
+; and has at most one of them and one picture; and, if again, none.
+(def left_opens ((ls (list Left)) (again bool)) bool
+  (if (is_empty ls) true
+      (and (not again) (and (is_empty (tail ls)) (and (gt (.state (head ls)) 0) (le (bit_count (.live (head ls))) 1))))))
+
+; Whether f, on the screen, may soon have no frame to decode: less than
+; half its area is ahead of what has ended.
+(def film_low ((f Film) (size int)) bool
+  (let done (.done (.notice f))
+    (or (lt (.stage f) (film_stream))
+        (and (eq (.stage f) (film_stream)) (lt (sub (.got f) (if (ge done (.n (.clip f))) (.len f) (unit_at (.rec f) done))) (div size 2))))))
+
+; ------------------------------------------------------------- the driver
+
+; f open as clip number.
+(def film_opened ((f Film) (number int)) Film (.notice (.number f number) (ClipNotice 0 number 0 0 0 0)))
+
+; fs after notice n: that clip's film as it now is, or what is left of a
+; clip closed. Once the decoder was given up no clip plays again.
+(def films_noticed ((fs Films) (n ClipNotice)) Films
+  (let (on (and (.on fs) (not (eq (.state n) 2))) size (.size fs))
+    (.on (.left (.ahead (.cur fs (film_noticed (.cur fs) n size)) (film_noticed (.ahead fs) n size)) (left_noticed (.left fs) n)) on)))
+
+; Film o after notice n, if it is its clip's: frames that ended leave room
+; for more.
+(def film_noticed ((o (Option Film)) (n ClipNotice) (size int)) (Option Film)
+  (match o
+    ((None) o)
+    ((Some f)
+      (if (or (eq (.number f) 0) (not (eq (.number f) (.clip n)))) o
+          (let failed (add (.failed f) (newly_failed n (.done (.notice f))))
+            (Some (film_placed (.failed (.full (.notice f n) false) failed) size)))))))
+
+; ls after notice n: a clip done with, over and with no picture live, is
+; forgotten, as the driver forgets it.
+(def left_noticed ((ls (list Left)) (n ClipNotice)) (list Left)
+  (if (is_empty ls) ls
+      (eq (.number (head ls)) (.clip n)) (left_kept (.live (.state (head ls) (.state n)) (.live n)) (tail ls))
+      (cons (head ls) (left_noticed (tail ls) n))))
+(def left_kept ((l Left) (ls (list Left))) (list Left)
+  (if (and (gt (.state l) 0) (eq (.live l) 0)) ls (cons l ls)))
+
+; fs without the film on the screen's slide if cur, or the one ahead: what
+; the driver has of its clip is left.
+(def films_dropped ((fs Films) (cur bool)) Films
+  (match (films_get fs cur)
+    ((None) fs)
+    ((Some f)
+      (let (n (.notice f) fs2 (films_put fs cur ((None Film))))
+        (if (eq (.number f) 0) fs2
+            (.left fs2 (left_kept (Left (.number f) (.area f) (.state n) (.live n)) (.left fs2))))))))
+
+; fs with the film ahead that of the slide on the screen, which has none.
+(def films_turned ((fs Films)) Films
+  (let f (.ahead fs) (.ahead (.cur fs f) ((None Film)))))
+
+; fs with item k's clip left out from now on.
+(def films_without ((fs Films) (k int)) Films (.out fs (map_put (.out fs) k true)))
+
+; Whether nothing is left of a clip, nor is one open.
+(def films_over ((fs Films)) bool (and (is_empty (.left fs)) (not (or (films_has fs true) (films_has fs false)))))
+
+; ---------------------------------------------------------------- showing
+
+; The frame of o to show t ns into its slide, or -1 for the slide's still
+; picture. The first is shown once enough are decoded, if begin; it stays
+; until it is known to be on the screen, and the clip's time runs from
+; then. After that it is the newest there of those due, so one that comes
+; late is passed over, and the last stays.
+(def film_pick ((o (Option Film)) (t int) (begin bool)) int
+  (match o
+    ((None) -1)
+    ((Some f)
+      (let (n (.notice f) c (.clip f))
+        (if (eq (.number f) 0) -1
+            (lt (.shown f) 0)
+            (let k (first_ready n 0) (if (and begin (and (ge (.done n) (film_before (.n c))) (lt k (.done n)))) k -1))
+            (lt (.start f) 0) (.shown f)
+            (frame_ready n (.shown f) (min (sub (.n c) 1) (frame_due (max 0 (sub t (.start f))) (.num c) (.den c)))))))))
+
+; o with a screen of its frame k accepted as ticket t.
+(def film_admitted ((o (Option Film)) (k int) (t int)) (Option Film)
+  (match o
+    ((None) o)
+    ((Some f)
+      (if (lt k 0) o
+          (let (more (if (eq k (.shown f)) 0 1) pictures (add (.pictures f) more))
+            (Some (.first (.pictures (.shown f k) pictures) (if (eq (.first f) 0) t (.first f)))))))))
+
+; Whether the screens told up to ticket t have o's first among them, for
+; the first time.
+(def film_begins ((o (Option Film)) (t int)) bool
+  (match o ((None) false) ((Some f) (and (and (gt (.first f) 0) (lt (.start f) 0)) (ge t (.first f))))))
+
+; o with a screen told at now, age ns into its slide, its first if begins.
+(def film_told ((o (Option Film)) (begins bool) (age int) (now int)) (Option Film)
+  (match o
+    ((None) o)
+    ((Some f)
+      (if begins (Some (.told (.start f age) now))
+          (lt (.start f) 0) o
+          (let gap (if (lt (.told f) 0) (.gap f) (max (.gap f) (sub now (.told f))))
+            (Some (.told (.gap f gap) now)))))))
+
+; o as its slide is paused, or goes on: that time is no gap.
+(def film_held ((o (Option Film))) (Option Film) (match o ((None) o) ((Some f) (Some (.told f -1)))))
+
+; Whether o has a frame on the screen; and whether another is still to come.
+(def film_on ((o (Option Film))) bool (match o ((None) false) ((Some f) (ge (.shown f) 0))))
+(def film_runs ((o (Option Film))) bool
+  (match o ((None) false) ((Some f) (and (ge (.start f) 0) (lt (.shown f) (sub (.n (.clip f)) 1))))))
+
+; Frame k of f's clip, the whole of its window, in its place.
+(def film_layer ((f Film) (k int)) StackedFine
+  (let c (.clip f) (layer_at (film_id (.number f) k) (Rect (.x f) (.y f) (.w c) (.h c)) 4095)))
+
+; Scene ls, a slide's still picture and what lies over it, with frame k of
+; o over the picture; ls itself if k is -1. The picture stays beneath, so
+; that its buffer is not given back and it is there if the clip fails; the
+; driver fetches nothing of it where the clip is as large.
+(def film_scene ((o (Option Film)) (k int) (ls (list StackedFine))) (list StackedFine)
+  (match o
+    ((None) ls)
+    ((Some f) (if (or (lt k 0) (is_empty ls)) ls (cons (head ls) (cons (film_layer f k) (tail ls)))))))
+
+; How f went, to be said; empty if it was never shown.
+(def film_said ((f Film)) (list int)
+  (if (lt (.shown f) 0) ""
+      (join_with "" (cons "clip of item " (cons (digits (add (.k f) 1)) (cons ": " (cons (digits (.pictures f)) (cons " of " (cons (digits (.n (.clip f)))
+        (cons " frames shown, " (cons (digits (.failed f)) (cons " without a picture, the longest gap " (cons (ms_text (.gap f)) (nil (list int)))))))))))))))

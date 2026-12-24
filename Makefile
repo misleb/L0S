@@ -362,6 +362,10 @@ SHOWBUNDLE := $(JSON) user/lib/format/showbundle.l0 user/lib/format/showclip.l0 
 # phases scheduled, a clip's record, a frame's command list, who holds
 # each output buffer, and a frame's job, as the registers that start it.
 HEVC       := $(addprefix user/lib/media/,hevc_cabac.l0 hevc_setup.l0 hevc_sched.l0 hevc_record.l0 hevc_list.l0 hevc_hold.l0 hevc_job.l0)
+# What a program that plays clips through the display shares: when each
+# frame is due, and which picture may be shown. Linked with $(DISPLAY) and
+# $(HEVC).
+CLIPPLAY   := user/lib/media/clipplay.l0
 # The clips a driver that lists clip keeps for its clients: their requests
 # and notice, and the clips themselves, for that decoder. Linked with
 # $(DISPLAY_SERVER) and $(HEVC).
@@ -447,7 +451,7 @@ LIBS_rtc        := $(CLOCK) $(MAILBOX)
 LIBS_eeprom     := $(CLOCK) $(SHA256) $(BOOTLOADER)
 LIBS_hdmi-audio := $(AUDIODEV) $(MAILBOX)
 LIBS_play       := $(AUDIOLIB) $(WAV)
-LIBS_playclip   := $(RECT) $(DISPLAY) $(HEVC)
+LIBS_playclip   := $(RECT) $(DISPLAY) $(HEVC) $(CLIPPLAY)
 LIBS_rec        := $(AUDIOLIB) $(WAV)
 LIBS_listen     := $(TRANSCRIBE)
 LIBS_speak      := $(AUDIOLIB) $(WAV) $(PIPER) user/lib/speech/phonemes.l0
@@ -458,7 +462,9 @@ LIBS_init       := $(PATHS)
 LIBS_boot       := $(PATHS)
 LIBS_install    := $(RELEASE) $(BOOTLOADER)
 LIBS_draw       := $(RENDER) $(WMLIB) $(UI_CORE)
-LIBS_showoff    := $(RECT) $(DISPLAY) $(FSLIB) $(UUIDLIB) $(MAILBOX) $(RAWIMAGE) $(SHOWBUNDLE)
+LIBS_showoff    := $(RECT) $(DISPLAY) $(FSLIB) $(UUIDLIB) $(MAILBOX) $(RAWIMAGE) $(SHOWBUNDLE) $(HEVC) $(CLIPPLAY)
+# Its tests alone have the clips a driver keeps, to play whole shows on.
+TEST_LIBS_showoff := $(filter-out $(RECT),$(RENDER)) $(DISPLAY_SERVER) $(CLIPS)
 LIBS_windows    := $(RECT) $(WMLIB)
 LIBS_snip       := $(RECT) $(WMLIB) $(CLOCK) $(PATHS) $(CRC32) $(PNG)
 LIBS_open       := $(RECT) $(WMLIB)
@@ -761,6 +767,7 @@ $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showclip_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showextras_test.l0)
 $(foreach t,cabac setup sched record hold job,$(call l0_test,$(BASE) $(HEVC) user/lib/media/hevc_$(t)_test.l0))
 $(call l0_test,$(ULIB) $(RENDER) $(DISPLAY_SERVER) $(HEVC) $(CLIPS) user/lib/media/hevc_clip_test.l0)
+$(call l0_test,$(ULIB) $(RECT) $(DISPLAY) $(HEVC) $(CLIPPLAY) user/lib/media/clipplay_test.l0)
 $(call l0_test,$(ULIB) $(MAILBOX) $(HEVC) $(HEVCHW) user/lib/media/hevc_hw_test.l0)
 $(call l0_test,$(BASE) $(CLI) $(HEVC) user/lib/media/hevc_list_test.l0)
 $(call l0_test,$(BASE) $(CLI) $(CRC32) $(HEVC) user/lib/media/hevc_fixtures_test.l0)
@@ -772,7 +779,7 @@ $(call l0_test,$(ULIB) $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) user/lib/ui/ui
 $(call l0_test,$(ULIB) $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) user/lib/ui/uiloop_test.l0)
 $(call l0_test,$(ULIB) $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) user/lib/ui/run_test.l0)
 $(call l0_test,$(ULIB) $(RENDER) $(UI_CORE) $(UI_PREVIEW) user/lib/ui/preview_test.l0)
-$(foreach p,$(PROGRAMS),$(foreach t,$(TESTS_$(p)),$(call l0_test,$(ULIB) $(LIBS_$(p)) $(if $(filter user/lib/ui/widget.l0,$(LIBS_$(p))),$(UI_TESTING)) $(SRCS_$(p)) $(t))))
+$(foreach p,$(PROGRAMS),$(foreach t,$(TESTS_$(p)),$(call l0_test,$(ULIB) $(LIBS_$(p)) $(TEST_LIBS_$(p)) $(if $(filter user/lib/ui/widget.l0,$(LIBS_$(p))),$(UI_TESTING)) $(SRCS_$(p)) $(t))))
 $(call l0_test,$(L0SDOC) tools/l0sdoc/l0sdoc_test.l0)
 $(call l0_test,$(MKFS) tools/mkfs/mkfs_test.l0)
 $(call l0_test,$(MKEEPROM) tools/mkeeprom/mkeeprom_test.l0)
