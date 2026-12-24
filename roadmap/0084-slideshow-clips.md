@@ -1,12 +1,12 @@
-# 0085: A slideshow plays its clips
+# 0084: A slideshow plays its clips
 
-Track: Display · Status: blocked · Needs: 0074 (met), 0082, 0084 · Spec: slideshow.md, programs.md, testing.md
+Track: Display · Status: blocked · Needs: 0074 (met), 0082, 0083 · Spec: slideshow.md, programs.md, testing.md
 
 ## Why
 
 A slide that has a clip shows its still picture in `showoff`, whatever the
 display can do. Where the display driver lists `clip`
-([0084](0084-hevc-decoder.md)) it can play.
+([0083](0083-hevc-decoder.md)) it can play.
 
 The project the player came from has this written, some 1,300 lines and
 as many of tests. On 2026-12-22 all 17 clips of a test show played on a

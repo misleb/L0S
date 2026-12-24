@@ -8,7 +8,7 @@ Track: Storage · Status: ready · Needs: – · Spec: storage.md, pi5.md, progr
 25 MHz ([storage.md's Limits](../spec/storage.md#limits)), and `fs` asks
 for a file one cluster at a time. That bus carries at most 3.1 MB/s. A
 photograph is late in a show whose slides are short, and a clip
-([0085](0085-slideshow-clips.md)) can need more than that a second.
+([0084](0084-slideshow-clips.md)) can need more than that a second.
 
 The project the slideshow player came from changed both, and measured
 them on one Pi 5. By DMA, raw reads went from 3.07 MB/s on one line at
@@ -64,4 +64,4 @@ something until a spare one has been written and read back.
 
 ## Log
 
-- 2026-12-23: written. To follow 0083's request to L0.
+- 2026-12-23: written. To follow L0's part of 0083.

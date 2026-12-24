@@ -1,6 +1,6 @@
-# 0084: H.265 clips decoded on the Pi 5, for the display to show
+# 0083: H.265 clips decoded on the Pi 5, for the display to show
 
-Track: Display · Status: blocked · Needs: 0073 (met), 0078 (met), 0083 · Spec: display.md, programs.md, pi5.md, testing.md
+Track: Display · Status: active · Needs: 0073 (met), 0078 (met), probes/media/REQUEST-pi5-hevc.md · Spec: display.md, programs.md, pi5.md, testing.md
 
 ## Why
 
@@ -15,6 +15,13 @@ lines of libraries for the decoder, 1,900 more in `hvs-show`, the
 protocol's requests, and their tests. A pattern clip's 12 frames came
 out of a Pi 5 as `ffmpeg` decodes them, in every sample. What moves here
 is that, a part at a time.
+
+**L0 gives a program no way to the decoder today.** Its registers, its
+interrupt control and the IOMMU in front of it are no regions, and its
+interrupt is not one L0 gives.
+[REQUEST-pi5-hevc.md](../probes/media/REQUEST-pi5-hevc.md) asks L0 for
+them, and the change is L0's, in its own repository. The steps before the
+decoder's device code do not need it.
 
 **Where it came from is checked first.** The decoder has no public data
 sheet. What its registers mean was learned by reading Raspberry Pi's
@@ -44,6 +51,8 @@ it is opened.
 
 ## Steps
 
+- [x] The request to L0, for three regions and an interrupt, with
+  `want.l0`, which opens the three and says how many it was given.
 - [ ] The comparison with Linux's driver, before any code moves.
 - [ ] The pure parts, as libraries: a clip's record read and checked, its
   settings as register words, a frame's command list, the scheduler of
@@ -85,5 +94,4 @@ it is opened.
 
 ## Log
 
-- 2026-12-23: written. It waits for 0083, but the comparison with Linux's
-  driver and the pure parts do not need it.
+- 2026-12-23: written, and the request to L0. None of the three opens yet.

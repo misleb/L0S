@@ -53,9 +53,8 @@ move independently, so several can be active at once.
 | [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | idea | – | 0078 (met) | display.md, slideshow.md, programs.md, pi5.md |
 | [0080](0080-card-of-several-systems.md) A Pi 5 card of several systems, and the way back between them | Pi 5 | ready | 0/4 | – | pi5.md, slideshow.md, programs.md, testing.md |
 | [0082](0082-faster-card-reads.md) The Pi 5's card read faster | Storage | ready | 0/6 | – | storage.md, pi5.md, programs.md, testing.md |
-| [0083](0083-pi5-hevc-regions.md) L0 gives the Pi 5's HEVC decoder to a program | Pi 5 | ready | 0/3 | – | pi5.md |
-| [0084](0084-hevc-decoder.md) H.265 clips decoded on the Pi 5, for the display to show | Display | blocked | 0/7 | 0073 (met), 0078 (met), 0083 | display.md, programs.md, pi5.md, testing.md |
-| [0085](0085-slideshow-clips.md) A slideshow plays its clips | Display | blocked | 0/5 | 0074 (met), 0082, 0084 | slideshow.md, programs.md, testing.md |
+| [0083](0083-hevc-decoder.md) H.265 clips decoded on the Pi 5, for the display to show | Display | active | 1/8 | 0073 (met), 0078 (met), probes/media/REQUEST-pi5-hevc.md | display.md, programs.md, pi5.md, testing.md |
+| [0084](0084-slideshow-clips.md) A slideshow plays its clips | Display | blocked | 0/5 | 0074 (met), 0082, 0083 | slideshow.md, programs.md, testing.md |
 
 ## Ready
 
@@ -110,13 +109,12 @@ own mode, is active: `hvs` turns the clocks on itself, and a Pi 5 on a
 Pi OS, is ready: first a reader of the card's `autoboot.txt` and
 `tryboot.txt`, so that `showoff`'s menu offers the way back only where
 there is one.
-[0083](0083-pi5-hevc-regions.md), L0 giving a program the Pi 5's H.265
-decoder, is ready: first the request to L0.
+[0083](0083-hevc-decoder.md), H.265 clips decoded on the Pi 5, is active:
+the request to L0 for the decoder is written, and L0's change is next.
 [0082](0082-faster-card-reads.md), the Pi 5's card read faster, is
 ready to follow it: first `fs` reading files ahead.
-[0084](0084-hevc-decoder.md), a driver for it, and
-[0085](0085-slideshow-clips.md), clips in slideshows, have their steps
-and wait for these.
+[0084](0084-slideshow-clips.md), clips in slideshows, has its steps and
+waits for both.
 Every other goal left is an `idea`, without steps. On the display,
 [0050](0050-hvs-crowded-lines.md) (crowded lines and the whole-screen
 flash at 4K) follows from 0038's runs.
@@ -164,12 +162,11 @@ graph LR
   0078 --> 0079[0079 one Pi 5 driver]
   0074 --> 0081[0081 finer zooms]
   0078 --> 0081
-  0083[0083 HEVC regions] --> 0084[0084 H.265 decoder]
-  0073 --> 0084
-  0078 --> 0084
-  0084 --> 0085[0085 slideshow clips]
-  0082[0082 faster card reads] --> 0085
-  0074 --> 0085
+  0073 --> 0083[0083 H.265 decoder]
+  0078 --> 0083
+  0083 --> 0084[0084 slideshow clips]
+  0082[0082 faster card reads] --> 0084
+  0074 --> 0084
 ```
 
 ## Done
