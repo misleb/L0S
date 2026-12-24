@@ -284,9 +284,12 @@ boot should check these, on the debug UART (`dmesg` repeats them):
 
 ## The HEVC decoder
 
-The BCM2712 has a decoder for H.265, apart from the VideoCore. `/sbin/hevc-check`
-tries it by itself, and nothing else uses it yet. What it needs of the board
-(`user/lib/media/hevc_hw.l0`):
+The BCM2712 has a decoder for H.265, apart from the VideoCore. `hvs-show`
+starts it as it comes up, on a D0 with ends of frame, and holds it for as
+long as it runs ([display.md](display.md#photographs-hvs-show)): it says
+the decoder's clock's rate, or why it did not start, and on a board
+without one nothing. `/sbin/hevc-check` tries it by itself. What it needs of
+the board (`user/lib/media/hevc_hw.l0`):
 
 - **Regions**: its registers at 0x1000800000 (64 KB), its interrupt
   control at 0x1000840000, and the IOMMU in front of it, `iommu2`, at
@@ -299,7 +302,9 @@ tries it by itself, and nothing else uses it yet. What it needs of the board
   tables. It lets the decoder reach pages only from 40 GB up, each one
   mapped there by the driver.
 - **Its interrupt**, 130, one for both of its phases. The interrupt
-  control's latches say which has ended.
+  control's latches say which has ended. One program can have it, and
+  takes it before it changes anything of the decoder's, so a second one
+  stops there with the first undisturbed.
 
 A frame is decoded in two phases. The first reads the stream by a list of
 register writes and leaves its results in two work buffers; the second
@@ -316,6 +321,8 @@ make pi5-card PI5_ETC=pi5/show HEVC_CLIP=user/lib/media/testdata/hevc-pattern
 ```
 
 ```
+ps                                      # which pid hvs-show has
+kill PID                                # ends it, as it holds the decoder
 run hevc-check                          # starts it, and says its clock's rate
 run hevc-check /etc/hevc/hevc-pattern   # decodes the clip, and compares each frame
 ```

@@ -413,9 +413,10 @@ PNGREAD    := $(INFLATE) user/lib/format/png_read.l0
 LIBS_virtio-gpu := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER)
 LIBS_hvs        := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER) $(MAILBOX)
 # hvs-show's front end over hvs's files: every one but the desktop's front
-# end, hvs.l0 and capture.l0, and main.l0.
+# end, hvs.l0 and capture.l0, and main.l0; and the HEVC decoder's, for its
+# clips ($(HEVCHW)'s iommu.l0 is one of hvs's).
 HVS_HW          := $(filter-out %_test.l0 %/hvs.l0 %/capture.l0 %/main.l0,$(sort $(wildcard user/sbin/hvs/*.l0)))
-LIBS_hvs-show   := $(LIBS_hvs) $(HVS_HW)
+LIBS_hvs-show   := $(LIBS_hvs) $(HVS_HW) $(HEVC) $(CLIPS) user/lib/media/hevc_hw.l0
 LIBS_hevc-check := $(CRC32) $(MAILBOX) $(HEVC) $(HEVCHW)
 LIBS_virtio-input := $(VIRTIO) $(KEYMAP)
 LIBS_pcie       := $(PCILIB)

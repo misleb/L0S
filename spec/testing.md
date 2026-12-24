@@ -693,7 +693,7 @@ wrong with it; and that after five slides it says `PLAYER result: PASS`
 and the board stops with status 0. `make showoff` is the same in QEMU's
 window, going round until Q, and no test.
 
-The Pi 5's driver that shows photographs, `hvs-show`, which no emulator
+The Pi 5's driver that shows photographs and clips, `hvs-show`, which no emulator
 runs, is driven whole on the host by its `bench_test.l0`: a **bench**
 stands in for the hardware, saying whether the channel takes each list and
 when, so requests, ends of frame, alarms and clients' exits go in, and the
@@ -706,6 +706,20 @@ screen's edge and two fading, by whole pixels and by 64ths, and the numbered one
 random steps, cuts and stacks, check that no two lists the channel may
 read share line memory, by a rule written apart from the planner's, but
 for the one case [display.md's Limits](display.md#limits) names.
+
+Its clips are driven the same way by `clips_test.l0`, with a second bench
+(`clip_decoder.l0`'s `ClipBench`) in the place of the decoder, of the
+kernel's pages and of the clients' ports. The test ends each phase, and
+reads back the phases started with their register writes, the notices sent,
+the pages given back and who holds each picture. It has a frame from its
+request to its release; a picture's list of planes, the same as that of a
+photograph in columns with the same pixels; a window inside the coded
+picture; every refusal, with the pages given back and nothing else changed;
+two clips on one screen; a client gone; a port full and one gone; a phase
+that never ends; and a pool kept, replaced, refused while a picture is
+held, and given up when the kernel has no room or the IOMMU does not take
+it. In 60 runs of 150 random steps, no list that may be read ever names a
+picture that is not held for the HVS, or that the decoder may write.
 
 [tests/keyboard.sh](../tests/keyboard.sh) boots the same way, types
 `run keys` at the serial line, then presses `h`, `i`, Shift-1, Space,

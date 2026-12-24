@@ -550,7 +550,7 @@ registers `display` too, so it runs instead of `hvs`, never beside it:
 
 | Request | In `hvs-show` |
 |---|---|
-| `info` | `display W H scale S hz 0 can stack alpha fine resize zoom stackdone yuv columns background` on D0: no pointer, the mode's rate not known, and `stackdone` only where the driver has ends of frame to tell a ticket at. On C0 no `can`, and none of them is served |
+| `info` | `display W H scale S hz 0 can stack alpha fine resize zoom stackdone yuv columns background clip` on D0: no pointer, the mode's rate not known, `stackdone` only where the driver has ends of frame to tell a ticket at, and `clip` only there too, where the board's H.265 decoder came up ([pi5.md](pi5.md#the-hevc-decoder)). On C0 no `can`, and none of them is served |
 | `buffer`, `forget`, `damage`, `layers`, `frames` | as in `hvs` |
 | `nv12` | a photograph's planes fetched as they are, on D0 |
 | `nv12col` | the same, on D0, in `layers` and `stack`. A stack's layer of one that is another size than its part, or starts at an FX and FY but -1 -1, is refused: `this display does not scale an nv12col buffer`, or `does not filter` one |
@@ -558,6 +558,7 @@ registers `display` too, so it runs instead of `hvs`, never beside it:
 | `premult` | on D0; shown by `layers`, such a buffer is as any other, its alpha not read |
 | `stackdone`, `stackfinedone`, `stackzoomdone` | on D0, one client at a time: while one waits for a ticket, another's screen is refused, `another numbered stack is on its way`, and so is its own to be told on another port. Its own `layers` or `stack` finishes its tickets |
 | `background` | written at the next end of frame, the latest asked by then, and told as a frame |
+| `clipopen`, `clipframe`, `clipclose` | where `clip` is listed, one clip open at a time, below. The record's pages are given back with the reply, as are the input area's if the clip is refused, else before the notice that the clip has STATE 1 or 2 |
 | `shape`, `cursor`, `move`, `capture` | refused, `not served by hvs-show` |
 
 It differs from `hvs` in what a client can see, and in how it plans:
@@ -594,9 +595,41 @@ It differs from `hvs` in what a client can see, and in how it plans:
   them. A buffer of a client that cannot be watched is refused.
 - **A buffer refused gives its pages back** if no other buffer has any of
   them and no list may read them, and the error then ends `; the pages
-  were given back`: they are no longer mapped in the driver. A buffer is
+  were given back`: they are no longer mapped in the driver. The tables of
+  its IOMMUs and its clips' pages are never given back, though a client
+  names them, and are refused as a buffer's. A buffer is
   refused too if its pages cannot be cleaned out of the caches, which
   `hvs` does not look at.
+
+**Its clips.** `hvs-show` holds the decoder itself, so one program knows
+both who writes a picture and who reads it, and the HVS fetches each where
+the decoder wrote it. Which frame may be queued, what is decoded next and
+who holds each picture is `hevc_clip.l0`'s and the libraries' under it;
+`clips.l0` does what they ask.
+
+- **What the decoder reads is the driver's own copy.** The record is
+  copied before any of it is checked, and a frame's slice as its first
+  phase starts, so nothing a client writes later reaches the decoder.
+- **There is one pool of memory** (`clip_pool.l0`), taken as the first
+  clip opens, 85 MB: ten pictures, and three sets of a slice, its commands
+  and the two work buffers. Each has room for 1920 by 1080, either way up,
+  so clips of any size to that share it. A larger clip has a larger pool
+  taken in its place, once no picture of the clips before it is held;
+  until then it is refused. If the decoder's IOMMU does not take its
+  tables again, the pages are kept for good, and every later clip is
+  refused.
+- **A picture is a layer of a stack** (`clip_shown.l0`), as an `nv12col`
+  buffer is, at its own size and by whole pixels. Its pixels are those of
+  the clip's shown window: a part is counted from the window's corner and
+  refused past its edges. `layers` does not show one.
+- **A picture is the HVS's** from when a screen that names it is accepted
+  until no list that may still be read does, two ends of frame after a
+  screen without it as a rule. No `release` is told of it: LIVE says so.
+- **A client's exit** takes its pictures off the screen and closes its
+  clip.
+- **A phase that has not ended in 100 ms**, though the driver looked for
+  its end again, ends the decoder's use until the board restarts: the clip
+  has STATE 2, and every later one is refused.
 
 **Its planes.** A photograph of 4-byte pixels is a plane as `hvs` makes it.
 An NV12 one is `nv12.l0`'s: its luma and its chroma each fetched from where
@@ -655,9 +688,12 @@ writes the second, and gives up what was shown, either way.
   lists written over, nor a 4K screen, or C0.
 - **An `nv12col` buffer has not been shown on a board by `hvs-show`**: its
   planes' words are checked on the host alone. Nothing here asks for one.
-- **No driver lists `clip`**: its requests are read and its clips kept by
-  libraries tested on the host alone (`display_clip.l0`, `hevc_clip.l0`),
-  which no driver links.
+- **`hvs-show`'s clips have not run on a board**: they are tested on the
+  host alone, on a bench in the decoder's place. No program here asks for
+  one.
+- **Opening the first clip takes as long as taking its memory does**, and
+  the driver answers nothing else meanwhile. It says how long that was;
+  no board has said yet.
 - **The first list `hvs-show` writes over the firmware's** is the latest
   screen as it was planned, clear of the list pointed at and not of the
   one fetched, which may still be read: until the channel is seen to take

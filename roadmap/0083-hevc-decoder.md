@@ -72,7 +72,7 @@ it is opened.
   step is written again first.
 - [x] The ability `clip` and its requests in the display protocol: a clip
   opened, a frame queued, a clip closed, and the notice of what is done.
-- [ ] `hvs-show` serves them, with the bench.
+- [x] `hvs-show` serves them, with the bench.
 - [ ] A Pi 5 plays the pattern clip, and clips of several sizes one after
   another.
 
@@ -91,15 +91,15 @@ it is opened.
 - **A Pi 5 stopped twice at one clip of 1440×1080**, and not in the runs
   of 2026-12-22. Those never replaced the pool of picture buffers, which
   is one suspect: a show that starts with a small clip would try it.
+  `hvs-show`'s pool now has room for 1920 by 1080 from the first clip, so
+  only a clip larger than that replaces it.
   `hevc-check` decoded four clips of 1440 by 1080 with no stop, but it
   neither shows a picture nor replaces a pool.
 
 ## Spec changes
 
-- display.md: that `hvs-show` lists `clip`, and how it shows a clip's frames.
-- programs.md: `hvs-show`'s row, and that it links the clips' libraries.
-- pi5.md: that `hvs-show` holds the decoder.
-- testing.md: the bench.
+- display.md: what a Pi 5 showed of `hvs-show`'s clips, in place of the two
+  Limits that say none has.
 
 ## Not here
 
@@ -145,3 +145,9 @@ it is opened.
   together in the first run, and nine in ten under 6; the clips are 30
   frames a second. The fullest rows wrote 22% of their share of the
   coefficients and 15% of the prediction units.
+- 2026-12-24: `hvs-show` serves clips, in four files of its own written
+  again over the libraries, some 860 lines for the 1,600 there were: the
+  requests and what the decoder is told, a picture on the screen, the
+  pool, and the decoder with the bench that stands in for it. It lists
+  `clip` where the decoder came up. Host tests alone; `hvs` builds to the
+  same bytes.

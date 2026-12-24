@@ -1,0 +1,252 @@
+; clip_pool.l0 -- the memory hvs-show's clips are decoded in: the pictures,
+; which the decoder writes and the HVS reads where they lie, and three
+; sets of what the decoder needs for a frame, as two frames can be in its
+; phases and one between them.
+;
+; There is one pool, kept from clip to clip, as it is large and slow to
+; take. It has room for any clip up to 1920 by 1080, either way up; one that
+; needs more gets another in its place, as large in each part as any before
+; it. That is only once no clip
+; may have a frame in the decoder and no picture is live, as nothing then
+; reads or writes the pages: they leave both IOMMUs' tables first, and the
+; kernel then has them back.
+
+; -------------------------------------------------------------- what of it
+
+; Pages of the driver's for the decoder: where the driver sees them, how
+; many, where the decoder reaches them, and they opened, if the driver
+; writes them.
+(data ClipBuf (ClipBuf (va int) (n int) (at int) (mem (Option IoRegion))))
+
+; What the decoder needs for a frame: its slice data, its commands, and
+; the coefficients and prediction units between its phases.
+(data ClipSet (ClipSet (slice ClipBuf) (commands ClipBuf) (coeffs ClipBuf) (units ClipBuf)))
+
+; The bytes a clip needs of each: a picture, a frame's slice data, and the
+; two work buffers.
+(data ClipNeed (ClipNeed (picture int) (slice int) (coeffs int) (units int)))
+
+; The pool: what it has room for, its pictures and its sets; none of them
+; if there is no pool.
+(data ClipPool (ClipPool (need ClipNeed) (pictures (list ClipBuf)) (sets (list ClipSet))))
+(def clip_pool_none () ClipPool (ClipPool (ClipNeed 0 0 0 0) (nil ClipBuf) (nil ClipSet)))
+
+; The driver's clips: the decoder; the clips themselves (hevc_clip.l0);
+; the pool; the open clip's input area; where the decoder reaches what, its
+; IOMMU's aperture; when its alarm is set to, or -1; and whether that IOMMU
+; once did not take its tables, after which no pool is taken: each try
+; would keep its pages for good.
+(data Clips (Clips (decoder Decoder) (known HevcClips) (pool ClipPool) (area ClipArea) (reach Aperture) (alarm int) (untold bool)))
+
+; Decoder d with no clips and no pool.
+(def clips_new ((d Decoder)) Clips
+  (Clips d (hevc_clips_new) (clip_pool_none) (clip_area_none) (aperture_new) -1 false))
+
+; How many pictures a pool has: up to 5 that later frames refer to, 2 or 3
+; the HVS may read, as a list shown is read until the next one is seen to
+; be, and 2 decoded ahead. How many sets.
+(def clip_pictures () int 10)
+(def clip_sets () int 3)
+
+; What the clip of record rec, read from b, needs, or 1920 by 1080 either
+; way up if that is more, so that no clip of an ordinary show has the pool
+; replaced. No frame's slice data should be near a byte a pixel, so room
+; for that is enough for any clip of a size. The decoder is given 64 bytes
+; past a slice's end.
+(def clip_need ((rec HevcRecord) (b bytes)) ClipNeed
+  (let own (clip_need_of (hevc_sizes (.coded_w rec) (.coded_h rec)))
+    (need_most (.slice own (max (.slice own) (add 64 (hevc_longest_slice b (.count rec)))))
+               (need_most (clip_need_of (hevc_sizes 1920 1088)) (clip_need_of (hevc_sizes 1088 1920))))))
+
+; What pictures of sizes z need, a byte a pixel for a slice's data.
+(def clip_need_of ((z HevcSizes)) ClipNeed (ClipNeed (.picture z) (.luma z) (.coeffs z) (.units z)))
+
+; Whether what a needs fits in b; and the most of each.
+(def need_within ((a ClipNeed) (b ClipNeed)) bool
+  (and (and (le (.picture a) (.picture b)) (le (.slice a) (.slice b)))
+       (and (le (.coeffs a) (.coeffs b)) (le (.units a) (.units b)))))
+(def need_most ((a ClipNeed) (b ClipNeed)) ClipNeed
+  (ClipNeed (max (.picture a) (.picture b)) (max (.slice a) (.slice b)) (max (.coeffs a) (.coeffs b)) (max (.units a) (.units b))))
+
+; Pages to take: how many, and whether the driver writes them.
+(data ClipWant (ClipWant (n int) (written bool)))
+
+; The pages of a pool for need, in order: its pictures, then its sets.
+(def clip_wants ((need ClipNeed)) (list ClipWant)
+  (append (repeat (clip_pictures) (ClipWant (pages_for (.picture need)) false))
+          (clip_set_wants need (clip_sets))))
+(def clip_set_wants ((need ClipNeed) (sets int)) (list ClipWant)
+  (if (le sets 0) (nil ClipWant)
+      (cons (ClipWant (pages_for (.slice need)) true) (cons (ClipWant 1 true)
+        (cons (ClipWant (pages_for (.coeffs need)) false) (cons (ClipWant (pages_for (.units need)) false)
+          (clip_set_wants need (sub sets 1))))))))
+
+; Buffers bufs, in clip_wants's order past the pictures, as sets.
+(def clip_sets_of ((bufs (list ClipBuf))) (list ClipSet)
+  (if (is_empty bufs) (nil ClipSet)
+      (cons (ClipSet (nth bufs 0) (nth bufs 1) (nth bufs 2) (nth bufs 3)) (clip_sets_of (drop bufs 4)))))
+
+; The place in memory of each of bufs, as the driver sees it, by which a
+; picture is known to the clips and to the lists.
+(def clip_vas ((bufs (list ClipBuf))) (list int)
+  (if (is_empty bufs) (nil int) (cons (.va (head bufs)) (clip_vas (tail bufs)))))
+
+; The one of bufs at va, if one is.
+(def clip_buf_at ((bufs (list ClipBuf)) (va int)) (Option ClipBuf)
+  (if (is_empty bufs) ((None ClipBuf))
+      (eq (.va (head bufs)) va) (Some (head bufs))
+      (clip_buf_at (tail bufs) va)))
+
+; Whether the n pages at va and any of the clips' share one: the open
+; clip's input area, the pool, or the decoder's tables. No buffer may be
+; there, nor another clip.
+(def clips_meet ((c Clips) (va int) (n int)) bool
+  (or (or (pages_meet va n (.va (.area c)) (.n (.area c))) (decoder_tables_meet (.decoder c) va n))
+      (or (clip_bufs_meet (.pictures (.pool c)) va n) (clip_sets_meet (.sets (.pool c)) va n))))
+(def clip_bufs_meet ((bufs (list ClipBuf)) (va int) (n int)) bool
+  (if (is_empty bufs) false
+      (pages_meet va n (.va (head bufs)) (.n (head bufs))) true
+      (clip_bufs_meet (tail bufs) va n)))
+(def clip_sets_meet ((sets (list ClipSet)) (va int) (n int)) bool
+  (if (is_empty sets) false
+      (clip_bufs_meet (clip_set_bufs (head sets)) va n) true
+      (clip_sets_meet (tail sets) va n)))
+
+; A set's buffers, and every buffer of a pool.
+(def clip_set_bufs ((s ClipSet)) (list ClipBuf)
+  (cons (.slice s) (cons (.commands s) (cons (.coeffs s) (cons (.units s) (nil ClipBuf))))))
+(def clip_pool_bufs ((p ClipPool)) (list ClipBuf) (append (.pictures p) (clip_sets_bufs (.sets p))))
+(def clip_sets_bufs ((sets (list ClipSet))) (list ClipBuf)
+  (if (is_empty sets) (nil ClipBuf) (append (clip_set_bufs (head sets)) (clip_sets_bufs (tail sets)))))
+
+; ------------------------------------------------------------------ taken
+
+; The driver with a pool that has room for a clip, or why it has not.
+(data Pooled (Pooled (v Show)) (NotPooled Show (list int)))
+
+; The driver with a pool that has room for need: the one it has, or
+; another in its place, or a first one.
+(def clip_pool_ready ((v Show) (need ClipNeed)) Pooled
+  (let (pool (.pool (.clips v))
+        s (hevc_clips_unpooled (.known (.clips v))))
+    (if (need_within need (.need pool)) (Pooled v)
+        (is_empty (.pictures pool)) (clip_pool_taken v need)
+        (not (is_empty (.outs (.hold (.flow s)))))
+        (NotPooled v "a clip larger than those before it, while a picture of theirs is still held")
+        (clip_pool_taken (clip_bufs_dropped (.clips v (.pool (.known (.clips v) s) (clip_pool_none))) (clip_pool_bufs pool))
+                         (need_most need (.need pool))))))
+
+; Buffers taken, all if why is empty.
+(data ClipBufs (ClipBufs (c Clips) (bufs (list ClipBuf)) (why (list int))))
+
+; A driver of no pool with one for need, said with how long it took: its
+; pages taken, reached by the decoder, and its pictures by the HVS too. If
+; any of that fails, what was taken is given up. None is taken once the
+; decoder's IOMMU did not take its tables, as when the pool this one is to
+; replace was dropped just now.
+(def clip_pool_taken ((v Show) (need ClipNeed)) Pooled
+  (if (.untold (.clips v)) (NotPooled v "the decoder's IOMMU did not take a clip's pages") (clip_pool_taken_new v need)))
+(def clip_pool_taken_new ((v Show) (need ClipNeed)) Pooled
+  (let (t0 (clock_ns)
+        c0 (.clips v)
+        v1 (.clips v (clips_new (NoDecoder))))
+    (match (clip_bufs_taken c0 (clip_wants need) (nil ClipBuf))
+      ((ClipBufs c bufs why)
+        (let v2 (.clips v1 c)
+          (if (not (is_empty why)) (NotPooled (clip_bufs_dropped v2 bufs) (append "no memory for a clip's pictures: " why))
+              (not (decoder_told (.decoder c))) (NotPooled (clip_bufs_dropped v2 bufs) "the decoder's IOMMU did not take a clip's pages")
+              (match (clip_pictures_mapped v2 (take bufs (clip_pictures)))
+                ((NotPooled v3 no) (NotPooled (clip_bufs_dropped v3 bufs) no))
+                ((Pooled v3)
+                  (let (pool (ClipPool need (take bufs (clip_pictures)) (clip_sets_of (drop bufs (clip_pictures))))
+                        n (info_as "hvs-show" (clip_pool_line (clip_bufs_pages bufs 0) (sub (clock_ns) t0))))
+                    (Pooled (.clips v3 (.pool (.clips v3) pool))))))))))))
+
+; What is said of a pool of n pages that took ns nanoseconds to take.
+(def clip_pool_line ((n int) (ns int)) (list int)
+  (append (digits (div n 256)) (append " MB taken for clips, in " (append (digits (div ns 1000000)) " ms"))))
+
+; The pages of bufs, and n.
+(def clip_bufs_pages ((bufs (list ClipBuf)) (n int)) int
+  (if (is_empty bufs) n (clip_bufs_pages (tail bufs) (add n (.n (head bufs))))))
+
+; Pages for each of ws taken and given a place where the decoder reaches
+; them, after acc reversed, up to the first that cannot be. The decoder's
+; IOMMU is still to be told.
+(def clip_bufs_taken ((c Clips) (ws (list ClipWant)) (acc (list ClipBuf))) ClipBufs
+  (if (is_empty ws)
+      (ClipBufs c (rev acc) "")
+      (let n (.n (head ws))
+        (match (decoder_pages (.decoder c) n)
+          ((DecoderPages d got)
+            (match got
+              ((HevcNoPages why) (ClipBufs (.decoder c d) (rev acc) why))
+              ((HevcPages va mem addrs)
+                (match (clip_reached (.decoder c d) va n addrs)
+                  ((NotReached c2)
+                    (ClipBufs c2 (rev (cons (ClipBuf va n 0 (Some mem)) acc)) "no room left in the decoder's IOMMU's aperture"))
+                  ((Reached c2 at)
+                    (let kept (if (.written (head ws)) (Some mem) (let z (decoder_closed (.decoder c2) mem) ((None IoRegion))))
+                      (clip_bufs_taken c2 (tail ws) (cons (ClipBuf va n at kept) acc))))))))))))
+
+; The clips with pages the decoder reaches at an address, or as they were
+; if its aperture has no room.
+(data Reach (Reached (c Clips) (at int)) (NotReached Clips))
+
+; The n pages at va, whose addresses are addrs, given a place in the
+; decoder's aperture, and their entries in its IOMMU's tables written.
+(def clip_reached ((c Clips) (va int) (n int) (addrs (array int))) Reach
+  (match c
+    ((Clips d known pool area reach alarm untold)
+      (match (aperture_take reach va n)
+        ((NoRoom) (NotReached c))
+        ((Taken reach2 first)
+          (let m (decoder_mapped d first addrs) (Reached (Clips d known pool area reach2 alarm untold) (aperture_address first))))))))
+
+; The driver with each of pictures where the HVS reaches it too, as a
+; buffer's pages are, or why not.
+(def clip_pictures_mapped ((v Show) (pictures (list ClipBuf))) Pooled
+  (if (is_empty pictures)
+      (Pooled v)
+      (match (show_placed v (.va (head pictures)) (.n (head pictures)) (clip_buf_addrs v (head pictures)))
+        ((NoPlace v2) (NotPooled v2 "no room left in the IOMMU's aperture for a clip's pictures"))
+        ((Placed v2 first) (clip_pictures_mapped v2 (tail pictures))))))
+
+; Where the pages of p, the driver's own, are in memory; none on the bench.
+(def clip_buf_addrs ((v Show) (p ClipBuf)) (array int)
+  (match (.bench v) ((Some b) (array_from (nil int) 0)) ((None) (dma_addresses (.va p) (.n p)))))
+
+; --------------------------------------------------------------- given up
+
+; The driver without bufs, which nothing reads or writes any more. They
+; leave the decoder's tables before anything else, and if its IOMMU cannot
+; be told so, as it might still reach them, they are kept for good, and no
+; more are taken.
+(def clip_bufs_dropped ((v Show) (bufs (list ClipBuf))) Show
+  (let (c (.clips v)
+        u (clip_bufs_unmapped c bufs))
+    (if (decoder_told (.decoder c))
+        (clip_bufs_back v bufs)
+        (let w (warn_as "hvs-show" "the decoder's IOMMU did not let go of a clip's pages, which are kept: no clip plays until the board restarts")
+          (.clips v (.untold (.clips v) true))))))
+
+; The entries of each of bufs in the decoder's IOMMU's tables cleared: 0.
+(def clip_bufs_unmapped ((c Clips) (bufs (list ClipBuf))) int
+  (if (is_empty bufs)
+      0
+      (let u (match (aperture_mapped (.reach c) (.va (head bufs))) ((None) 0) ((Some m) (decoder_unmapped (.decoder c) (.first m) (.pages m))))
+        (clip_bufs_unmapped c (tail bufs)))))
+
+; Each of bufs taken from where the HVS reaches it, if it does, closed, and
+; given back to the kernel, its place in the decoder's aperture free.
+(def clip_bufs_back ((v Show) (bufs (list ClipBuf))) Show
+  (if (is_empty bufs)
+      v
+      (let (b (head bufs)
+            v2 (show_aperture_given v (.va b))
+            c (.clips v2)
+            z (match (.mem b) ((None) 0) ((Some mem) (decoder_closed (.decoder c) mem)))
+            d (decoder_pages_back (.decoder c) (.va b) (.n b))
+            c2 (.decoder c d)
+            va (.va b))
+        (clip_bufs_back (.clips v2 (.reach c2 (aperture_give (.reach c2) va))) (tail bufs)))))
