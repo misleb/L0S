@@ -1,0 +1,97 @@
+; yuv.l0 -- hvs-show's NV12 photographs, purely. One is kept among the
+; driver's buffers as a stand-in of 4-byte pixels its width apart
+; (yuv_stand_in), so that pieces.l0 cuts its layer to the screen, and to
+; what shows, as any other; each of its pieces is then an NV12 plane
+; (nv12.l0's Nv12Plane), its luma and chroma addressed from where the cut
+; starts in the photograph. Where the chroma's filter kernel is in list
+; memory, and which pages some of its rows are in, are here too; its units
+; of line memory are units.l0's.
+;
+; A cut moves each plane's address in its own samples: the luma starts at
+; the first pixel shown, the chroma at the pair that pixel is in. From an
+; odd row or column that is one pixel into the pair, which the filter's
+; phase makes up (nv12.l0's nv12_chroma_word), so the chroma lands where
+; it lands uncut. Whole photographs have been seen on a Pi 5; one cut at
+; an odd pixel has not.
+
+; --------------------------------------------------------------- buffers
+
+; The stand-in for photograph b, its pages at HVS address addr: a buffer
+; of 4-byte pixels, rows its width apart, square. A piece of it starts
+; 4 × (row × W + column) past addr, where row and column are where the cut
+; starts in the photograph (yuv_origin). Only the cutting reads its pixels'
+; size; nothing fetches them.
+(def yuv_stand_in ((b Nv12) (addr int)) Buffer
+  (Buffer (.w b) (.h b) (.w b) (.va b) (.n b) addr (square)))
+
+; Where a cut starts in a photograph: its first pixel's column and row.
+(data Origin (Origin (ox int) (oy int)))
+
+; Where the piece of photograph b's stand-in, from base, that starts at
+; at, starts in the photograph.
+(def yuv_origin ((b Nv12) (base int) (at int)) Origin
+  (let q (div (sub at base) 4) (Origin (mod q (.w b)) (div q (.w b)))))
+
+; The luma's first byte for a cut at o, the stand-in from base: the pixel
+; itself, ox bytes along row oy.
+(def yuv_luma_at ((b Nv12) (base int) (o Origin)) int
+  (add base (add (mul (.oy o) (.ys b)) (.ox o))))
+
+; The chroma's first byte for a cut at o, the stand-in from base: the pair
+; the first pixel is in, pair ox / 2 of chroma row oy / 2, each of two
+; bytes.
+(def yuv_chroma_at ((b Nv12) (base int) (o Origin)) int
+  (add base (add (.coff b) (add (mul (div (.oy o) 2) (.cs b)) (mul 2 (div (.ox o) 2))))))
+
+; Whether n is odd.
+(def odd ((n int)) bool (eq (mod n 2) 1))
+
+; The NV12 plane of photograph n in rectangle r, cut at o, its stand-in
+; from base: its luma's UPM ya, its chroma's ca, its LBM from unit lbm; at
+; its own size, all of it seen.
+(def yuv_plane ((n Nv12) (base int) (r Rect) (o Origin) (ya Alloc) (ca Alloc) (lbm int)) Nv12Plane
+  (match ya
+    ((Alloc yk yu ym yh)
+      (match ca
+        ((Alloc ck cu cm ch)
+          (Nv12Plane (.x r) (.y r) (.w r) (.h r) (yuv_luma_at n base o) (.ys n) yu yh (yuv_chroma_at n base o) (.cs n) cu ch
+                     lbm (yuv_kernel_at) (odd (.ox o)) (odd (.oy o)) 4095 false 0 0 (.w r) (.h r)))))))
+
+; ------------------------------------------------------------ the kernel
+
+; Where hvs-show keeps the chroma filter's kernel in list memory: its last
+; 11 words, 4,085 to 4,095, written once as it starts. No list reaches
+; them: hvs-show's start at word 32 or 672, the firmware's (bringup.l0's
+; fw_list_a and fw_list_b), or 2,064, the second half's, and each is at
+; most show_list_most words, 385, so ends by word 2,449. hvs never runs
+; beside it.
+(def yuv_kernel_at () int (sub (dlist_words) (ppf_kernel_words_n)))
+
+; The most words a list of hvs-show's takes: each plane takes at least one
+; of the UPM's 32 handles and at most 12 words for each it takes, a packed
+; plane 9 for one and an NV12 plane 20 or, filtered, 24 for two; and the
+; end.
+(def show_list_most () int (add (mul (upm_handles) 12) 1))
+
+; ---------------------------------------------------------------- damage
+
+; The pages some of a buffer's rows are in: the first, from 0, and how
+; many.
+(data RowPages (RowPages (first int) (n int)))
+
+; The pages of photograph b that its rows y up to y + n are in: those of
+; its luma rows, then those of its chroma rows, half as many, from row
+; y / 2 up to (y + n) / 2 rounded up; none for rows it has none of.
+(def yuv_rows_pages ((b Nv12) (y int) (n int)) (list RowPages)
+  (let (y0 (max y 0)
+        y1 (min (add y n) (.h b)))
+    (if (le y1 y0)
+        (nil RowPages)
+        (cons (bytes_pages 0 (mul y0 (.ys b)) (mul y1 (.ys b)) (.n b))
+          (cons (bytes_pages (.coff b) (mul (div y0 2) (.cs b)) (mul (ceil_div y1 2) (.cs b)) (.n b)) (nil RowPages))))))
+
+; The pages bytes from up to to past at are in, of n pages.
+(def bytes_pages ((at int) (from int) (to int) (n int)) RowPages
+  (let (p0 (div (add at from) (page_size))
+        p1 (min (ceil_div (add at to) (page_size)) n))
+    (RowPages p0 (max 0 (sub p1 p0)))))

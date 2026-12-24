@@ -1,0 +1,179 @@
+; owed.l0 -- the releases hvs-show owes its client, purely: each buffer
+; id a screen asked has named, until the client is told it is released.
+;
+; The contract (spec/display.md's release notice, as hvs-show keeps it):
+; a client is told release ID once, after the last layers that named ID,
+; when no list that may still be read uses the pages ID was shown over,
+; whichever ID those pages were given under. So a release follows the
+; pages, not the id alone: two ids over one buffer's pages are released
+; only once neither is read; an id named again before its release is
+; not released for the screen it left, but for the one it leaves last;
+; and an id in a screen replaced before it was ever written is released
+; as soon as nothing reads its pages. showing.l0 tells what this
+; decides (show_owed_settled).
+;
+; "Before its release" runs until the release is told, not until it is
+; decided. A release decided as a list is taken waits for the end of
+; the frame that shows that list (frames.l0's frames_released). It is
+; saved, with the pages its id was shown over, until then; a screen
+; asked meanwhile that names the id, or reads those pages under any id,
+; takes it back, and the id is owed again (owed_unsaved). A write over
+; the firmware's lists while what the channel reads is not known takes
+; back every release saved before it starts, as the ends of frame in its
+; wait would tell them; each is owed again until a screen is seen taken
+; (owed_saved_due). After a screen is seen taken there, a write takes
+; nothing back. An id taken back is owed again even if none of its pages
+; is still read.
+
+; An id owed a release, and where the pages it was shown over are, each
+; place its buffer was at in a screen that named it, as long as a list
+; may still read them.
+(data Owed (Owed (id int) (vas (list int))))
+
+; The ids owed, and those to tell released now, each in the order owed.
+(data Owing (Owing (owed (list Owed)) (rel (list int))))
+
+; os with each id of layers ls that has a buffer in bufs owed, waiting
+; on that buffer's pages too.
+(def owed_named ((os (list Owed)) (ls (list Layer)) (bufs (Map int Buffer))) (list Owed)
+  (if (is_empty ls)
+      os
+      (owed_named (owed_with os (.id (head ls)) bufs) (tail ls) bufs)))
+
+; os with id owed over its buffer's pages in bufs, if it has a buffer.
+(def owed_with ((os (list Owed)) (id int) (bufs (Map int Buffer))) (list Owed)
+  (match (map_get bufs id)
+    ((None) os)
+    ((Some b) (owed_put os id (.va b)))))
+
+; os with id waiting on the pages at va too: added to its entry, or a
+; new entry last.
+(def owed_put ((os (list Owed)) (id int) (va int)) (list Owed)
+  (if (is_empty os) (cons (Owed id (cons va (nil int))) (nil Owed))
+      (eq (.id (head os)) id) (cons (Owed id (if (any_eq va (.vas (head os))) (.vas (head os)) (cons va (.vas (head os))))) (tail os))
+      (cons (head os) (owed_put (tail os) id va))))
+
+; Of os, with the screen last asked ls and the pages reading still read:
+; each id waits now only on those of its pages still read, and is told
+; released if it waits on none and ls does not name it.
+(def owed_due ((os (list Owed)) (ls (list Layer)) (reading (list int))) Owing
+  (owed_split os ls reading (nil Owed) (nil int)))
+
+; owed_due over os, the ids kept onto keep and those released onto rel,
+; both reversed.
+(def owed_split ((os (list Owed)) (ls (list Layer)) (reading (list int)) (keep (list Owed)) (rel (list int))) Owing
+  (if (is_empty os)
+      (Owing (rev keep) (rev rel))
+      (let (o (head os)
+            vas (vas_read (.vas o) reading (nil int)))
+        (if (or (in_layers ls (.id o)) (not (is_empty vas)))
+            (owed_split (tail os) ls reading (cons (Owed (.id o) vas) keep) rel)
+            (owed_split (tail os) ls reading keep (cons (.id o) rel))))))
+
+; Those of vas that reading has, onto acc, in vas's order.
+(def vas_read ((vas (list int)) (reading (list int)) (acc (list int))) (list int)
+  (if (is_empty vas)
+      (rev acc)
+      (vas_read (tail vas) reading (if (any_eq (head vas) reading) (cons (head vas) acc) acc))))
+
+; The pages a release waits on, of lists ls: every list that may still
+; be read; but as a list is just taken (took), not the list fetched
+; before it, read through the frame that shows the new one, as what is
+; released then is told at that frame's end (frames.l0's
+; frames_released).
+(def owed_reading ((ls Lists) (took bool)) (list int)
+  (if took
+      (append (.vas (.live ls)) (append (option_vas (.pending ls)) (option_vas (.want ls))))
+      (lists_reading ls)))
+
+; os without the entries of ids.
+(def owed_without ((os (list Owed)) (ids (list int))) (list Owed)
+  (if (is_empty os) os
+      (any_eq (.id (head os)) ids) (owed_without (tail os) ids)
+      (cons (head os) (owed_without (tail os) ids))))
+
+; ---------------------------------------------------------------- saved
+
+; saved with the entries of os whose ids rel releases, as they were
+; owed, over every page their ids were shown over: each replacing any
+; saved before under its id, last.
+(def owed_saved ((saved (list Owed)) (os (list Owed)) (rel (list int))) (list Owed)
+  (if (is_empty os) saved
+      (any_eq (.id (head os)) rel)
+      (owed_saved (append (owed_without saved (cons (.id (head os)) (nil int))) (cons (head os) (nil Owed))) (tail os) rel)
+      (owed_saved saved (tail os) rel)))
+
+; The releases saved, parted as a screen is asked: those taken back,
+; and those kept.
+(data Unsaved (Unsaved (back (list Owed)) (kept (list Owed))))
+
+; Of the releases saved, those still to be told, the ids the changes'
+; releases rs hold, parted: taken back if layers ls name the id or the
+; pages vas, read by ls, include one it was shown over; else kept.
+; Those already told are dropped.
+(def owed_unsaved ((saved (list Owed)) (rs (list Rel)) (ls (list Layer)) (vas (list int))) Unsaved
+  (unsaved_split saved (owed_rels_ids rs (nil int)) ls vas (nil Owed) (nil Owed)))
+
+; owed_unsaved over saved, with due the ids still to be told, onto back
+; and kept, both reversed.
+(def unsaved_split ((saved (list Owed)) (due (list int)) (ls (list Layer)) (vas (list int)) (back (list Owed)) (kept (list Owed))) Unsaved
+  (if (is_empty saved)
+      (Unsaved (rev back) (rev kept))
+      (let o (head saved)
+        (if (not (any_eq (.id o) due)) (unsaved_split (tail saved) due ls vas back kept)
+            (or (in_layers ls (.id o)) (not (is_empty (vas_read (.vas o) vas (nil int)))))
+            (unsaved_split (tail saved) due ls vas (cons o back) kept)
+            (unsaved_split (tail saved) due ls vas back (cons o kept))))))
+
+; Of the releases saved, those still to be told: the ids the changes'
+; releases rs hold, in order.
+(def owed_saved_due ((saved (list Owed)) (rs (list Rel))) (list Owed)
+  (owed_of_ids saved (owed_rels_ids rs (nil int))))
+
+; Those of os whose ids are in ids, in order.
+(def owed_of_ids ((os (list Owed)) (ids (list int))) (list Owed)
+  (if (is_empty os) os
+      (any_eq (.id (head os)) ids) (cons (head os) (owed_of_ids (tail os) ids))
+      (owed_of_ids (tail os) ids)))
+
+; The ids releases rs hold, onto acc.
+(def owed_rels_ids ((rs (list Rel)) (acc (list int))) (list int)
+  (if (is_empty rs) acc (match (head rs) ((Rel k ids) (owed_rels_ids (tail rs) (append ids acc))))))
+
+; Releases rs with none of ids: each taken back, and a change left
+; releasing nothing dropped.
+(def owed_rels_without ((rs (list Rel)) (ids (list int))) (list Rel)
+  (if (is_empty rs)
+      rs
+      (match (head rs)
+        ((Rel k rel)
+          (let left (ids_without rel ids)
+            (if (is_empty left)
+                (owed_rels_without (tail rs) ids)
+                (cons (Rel k left) (owed_rels_without (tail rs) ids))))))))
+
+; xs without those ids has.
+(def ids_without ((xs (list int)) (ids (list int))) (list int)
+  (if (is_empty xs) xs
+      (any_eq (head xs) ids) (ids_without (tail xs) ids)
+      (cons (head xs) (ids_without (tail xs) ids))))
+
+; The ids of os, in order.
+(def owed_ids ((os (list Owed))) (list int)
+  (if (is_empty os) (nil int) (cons (.id (head os)) (owed_ids (tail os)))))
+
+; os with each of back owed again, over every page it was shown over,
+; and owed still if it was shown over none that may be read: its pages
+; were retired before its release was decided.
+(def owed_returned ((os (list Owed)) (back (list Owed))) (list Owed)
+  (if (is_empty back) os (owed_returned (owed_vas_put os (.id (head back)) (.vas (head back))) (tail back))))
+
+; os with id waiting on each of vas too (owed_put), and owed, over no
+; pages, if vas has none and os does not owe it.
+(def owed_vas_put ((os (list Owed)) (id int) (vas (list int))) (list Owed)
+  (if (is_empty vas) (owed_present os id) (owed_vas_put (owed_put os id (head vas)) id (tail vas))))
+
+; os with id owed: as it is if os owes it, else with id last, over no
+; pages.
+(def owed_present ((os (list Owed)) (id int)) (list Owed)
+  (if (any_eq id (owed_ids os)) os (append os (cons (Owed id (nil int)) (nil Owed)))))

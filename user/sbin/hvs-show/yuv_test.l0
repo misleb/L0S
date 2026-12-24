@@ -1,0 +1,124 @@
+; yuv_test.l0 -- tests of hvs-show's NV12 photographs: where a cut
+; starts in each plane, against an obvious version; the kernel's place
+; in list memory; and the pages a damaged row is in.
+
+; --------------------------------------------------------------- fixtures
+
+; A 1920 by 1080 photograph as nv12 shares it: rows 1,920 bytes apart in
+; both planes, the chroma from byte 2,073,600, just after the luma, in
+; 760 pages.
+(def photo_nv12 ((id int)) Nv12 (Nv12 id 1920 1080 4096 760 1920 1920 2073600))
+
+; One with loose pitches, 10 by 6: luma rows 16 bytes apart, chroma rows
+; 32, the chroma from byte 128, in one page.
+(def small_nv12 () Nv12 (Nv12 5 10 6 4096 1 16 32 128))
+
+; The stand-in base every fixture is at.
+(def base () int 1048576)
+
+; Origin o as text, column then row.
+(def origin_text ((o Origin)) (list int) (append (digits (.ox o)) (append " " (digits (.oy o)))))
+
+; ------------------------------------------------------------- the edges
+
+; A piece of the stand-in starts 4 × (row × W + column) past its base:
+; row 5, column 7 of a 1080p photograph.
+(def test_origin () int
+  (check_str "7 5" (origin_text (yuv_origin (photo_nv12 1) (base) (add (base) (mul 4 (add (mul 5 1920) 7))))) "7 5"))
+
+; Cut at column 7, row 5: the luma at its pixel, 5 × 1,920 + 7 bytes in;
+; the chroma at its pair, pair 3 of chroma row 2, 2,073,600 + 2 × 1,920 +
+; 6 bytes in.
+(def test_cut_addresses () int
+  (let (b (photo_nv12 1)
+        o (Origin 7 5))
+    (add (check_int "luma" (sub (yuv_luma_at b (base) o) (base)) 9607)
+         (check_int "chroma" (sub (yuv_chroma_at b (base) o) (base)) 2077446))))
+
+; The obvious place of pixel ox, oy's chroma: the pair's first byte, ox
+; less its oddness, in chroma row oy over 2, after the luma.
+(def chroma_obvious ((b Nv12) (ox int) (oy int)) int
+  (add (base) (add (.coff b) (add (mul (div (sub oy (mod oy 2)) 2) (.cs b)) (sub ox (mod ox 2))))))
+
+; The chroma's phase for a cut from pixel at, in 64ths of its sample, as
+; nv12_chroma_word has it in its low 7 bits, signed.
+(def phase_of ((at int)) int
+  (let p (bit_and (nv12_chroma_word 10 10 (odd at) 0) 127) (if (ge p 64) (sub p 128) p)))
+
+; For every cut of the 10 by 6 photograph, with loose pitches, made as
+; the driver makes it, from a layer pushed up and left off the screen by
+; c and r: how many of the luma, the chroma and the two parities agree
+; with the obvious version, onto n.
+(def cuts_agree ((c int) (r int) (n int)) int
+  (if (gt r 5) n
+      (gt c 9) (cuts_agree 0 (add r 1) n)
+      (cuts_agree (add c 1) r (add n (cut_agrees c r)))))
+
+; Whether the cut of the 10 by 6 photograph at column c, row r, made by
+; pieces.l0 from a layer at -c, -r, agrees with the obvious version: 1
+; or 0.
+(def cut_agrees ((c int) (r int)) int
+  (let (b (small_nv12)
+        ps (screen_pieces 20 20 (cons (Layer 5 (sub 0 c) (sub 0 r) 0) (nil Layer)) (small_bufs) (no_cursor)))
+    (match (head ps)
+      ((Piece k at pitch alpha key cover)
+        (let o (yuv_origin b (base) at)
+          (if (and (eq (yuv_luma_at b (base) o) (add (base) (add (mul r 16) c)))
+                   (and (eq (yuv_chroma_at b (base) o) (chroma_obvious b c r))
+                        (eq (phase_of (.ox o)) (if (eq (mod c 2) 1) 16 -16))))
+              1 0))))))
+
+; The small photograph's stand-in as the driver keeps it.
+(def small_bufs () (Map int Buffer)
+  (map_put ((MapEmpty int Buffer)) 5 (yuv_stand_in (small_nv12) (base))))
+
+; Every one of the 60 cuts agrees.
+(def test_cuts_property () int
+  (check_int "all 60" (cuts_agree 0 0 0) 60))
+
+; A push by an odd d, 3, reads the photograph's rows from row 3 as a
+; ring: its first piece, keyed 80, starts at row 3, so its chroma at
+; chroma row 1, byte 128 + 32, and its phase a quarter after it, +16; its
+; second, the rows above, keyed 88, at row 0.
+(def test_push_odd () int
+  (let (ps (screen_pieces 20 20 (cons (Layer 5 0 0 3) (nil Layer)) (small_bufs) (no_cursor))
+        texts (cuts_text ps (nil (list int))))
+    (check_strs "pieces" texts (split_spaces "80,3,160,16 88,0,128,-16"))))
+
+; pieces as text, each its key, its origin's row, its chroma's byte and
+; its vertical phase, onto acc reversed.
+(def cuts_text ((ps (list Piece)) (acc (list (list int)))) (list (list int))
+  (if (is_empty ps)
+      (rev acc)
+      (match (head ps)
+        ((Piece k at pitch alpha key cover)
+          (let o (yuv_origin (small_nv12) (base) at)
+            (cuts_text (tail ps)
+              (cons (append (digits key) (append "," (append (digits (.oy o)) (append "," (append (digits (sub (yuv_chroma_at (small_nv12) (base) o) (base))) (append "," (digits (phase_of (.oy o)))))))))
+                acc)))))))
+
+; ------------------------------------------------------------ the kernel
+
+; The kernel is list memory's last 11 words, from 4,085; the longest
+; list in the second half, from 2,064, ends well before it, and one over
+; the firmware's second list, from 672, before the second half.
+(def test_kernel_place () int
+  (add (check_int "at" (yuv_kernel_at) 4085)
+       (add (check_bool "past the second half's lists" (le (add (dlist_half_start 1) (show_list_most)) (yuv_kernel_at)) true)
+            (check_bool "past the firmware's" (le (add (fw_list_b) (show_list_most)) (dlist_half_start 1)) true))))
+
+; ------------------------------------------------------------------ damage
+
+; Pages as text, each first and count.
+(def pages_text ((rs (list RowPages))) (list int)
+  (if (is_empty rs) ""
+      (append (digits (.first (head rs))) (append " " (append (digits (.n (head rs))) (if (is_empty (tail rs)) "" (append " | " (pages_text (tail rs)))))))))
+
+; Rows 0 and 1 of a 1080p photograph: luma bytes 0 to 3,840, page 0;
+; chroma row 0, from 2,073,600, page 506. Its last row: luma bytes
+; 2,071,680 to 2,073,600, pages 505 and 506; chroma row 539, bytes
+; 3,108,480 to 3,110,400, pages 758 and 759.
+(def test_rows_pages () int
+  (add (check_str "first rows" (pages_text (yuv_rows_pages (photo_nv12 1) 0 2)) "0 1 | 506 1")
+       (add (check_str "the last row" (pages_text (yuv_rows_pages (photo_nv12 1) 1079 1)) "505 2 | 758 2")
+            (check_str "past it" (pages_text (yuv_rows_pages (photo_nv12 1) 2000 5)) ""))))

@@ -1,0 +1,305 @@
+; hvs-show_test.l0 -- tests of hvs-show's own: what it says and serves,
+; what it refuses, and the display lists of photographs shown and cut
+; between, word for word, as show_layers_as makes them.
+
+; ------------------------------------------------------------------ start
+
+; Under an operating system there is no HVS: no region is given, and no
+; HVS is no failure.
+(def test_no_hvs () int
+  (check_int "exits 0" (hvs_show (nil (list int))) 0))
+
+; hvs's stages are not hvs-show's.
+(def test_arguments_refused () int
+  (check_int "probe" (hvs_show (split_spaces "probe")) 1))
+
+; What it says as it starts: the screen, the layout, the scale, and what
+; it can do, which is only on D0.
+(def test_screen_line () int
+  (add (check_str "D0" (show_screen_line (HvsD0) 1920 1080 1)
+         "a screen of 1920x1080 on HDMI0, HVS D0, scale 1, serving display for photographs, can: yuv background")
+       (check_str "C0" (show_screen_line (HvsC0) 3840 2160 2)
+         "a screen of 3840x2160 on HDMI0, HVS C0, scale 2, serving display for photographs, can: nothing more")))
+
+; No pointer of its own, the rate not known, and its abilities only on
+; D0, where they have been seen.
+(def test_info_reply () int
+  (add (check_str "D0" (show_info_reply (HvsD0) 1920 1080 1) "display 1920 1080 scale 1 hz 0 can yuv background")
+       (check_str "C0" (show_info_reply (HvsC0) 1920 1080 1) "display 1920 1080 scale 1 hz 0")))
+
+; ---------------------------------------------------------------- requests
+
+; A driver on layout g with a 1920 by 1080 screen, its buffers bufs and
+; layers ls, over hardware that is not there: enough for the requests
+; that are answered without touching it.
+(def show_on ((g HvsGen) (bufs (Map int Buffer)) (ls (list Layer))) Show
+  (let v (show_new (Hw (IoRegion 0) g (IoRegion 0) (IoRegion 0) (IoRegion 0) 0 (array_from (nil int) 0) (frames_polled)) 1920 1080 0)
+    (.layers (.bufs v bufs) ls)))
+
+; No nv12 buffers.
+(def no_yuv () (Map int Nv12) ((MapEmpty int Nv12)))
+
+; The answer to request body, from client 1, on driver v.
+(def reply_to ((v Show) (body (list int))) (list int)
+  (match (show_handle v 1 body) ((Served v2 reply) reply)))
+
+; The answer on an empty driver on D0.
+(def d0_reply ((body (list int))) (list int)
+  (reply_to (show_on (HvsD0) ((MapEmpty int Buffer)) (nil Layer)) body))
+
+; info, asked as a client asks it.
+(def test_info_request () int
+  (check_str "info" (d0_reply "info") "display 1920 1080 scale 1 hz 0 can yuv background"))
+
+; The desktop's own requests are refused whatever their numbers.
+(def test_desktop_refused () int
+  (add (check_str "shape" (d0_reply "shape 1 4 4 4 4") "error: not served by hvs-show")
+       (add (check_str "cursor" (d0_reply "cursor 1 0 0") "error: not served by hvs-show")
+            (check_str "move" (d0_reply "move 10 10") "error: not served by hvs-show"))))
+
+; The desktop's capture, and a request no driver knows.
+(def test_unknown_refused () int
+  (add (check_str "capture" (d0_reply "capture 2 0 0 8 8") "error: not served by hvs-show")
+       (check_str "none such" (d0_reply "blink 3") "error: no request blink")))
+
+; background on C0, which info does not list, is refused as unknown;
+; on D0, a part past 255 or a part short.
+(def test_background_refused () int
+  (add (check_str "C0" (reply_to (show_on (HvsC0) ((MapEmpty int Buffer)) (nil Layer)) "background 0 0 0") "error: no request background")
+       (add (check_str "past 255" (d0_reply "background 0 256 0") "error: a color's parts are 0 to 255")
+            (check_str "two parts" (d0_reply "background 0 0") "error: a background is three numbers, red, green and blue"))))
+
+; A buffer with no pixels, one with too large an id, one whose rows are
+; too many to count its pages, and one whose pages are not shared, as none
+; are under l0 test. No unmap succeeds here, so no reply says the pages
+; were given back.
+(def test_buffer_refused () int
+  (add (check_str "no pixels" (d0_reply "buffer 1 0 10 4096") "error: a buffer has no pixels, or its stride is less than its width")
+       (add (check_str "id" (d0_reply "buffer 1000001 10 10 4096") "error: a buffer's id is from 0 to 1000000")
+            (add (check_str "rows" (d0_reply "buffer 1 1 4611686018427387904 4096") "error: a buffer is larger than the display can reach")
+                 (check_str "not shared" (d0_reply "buffer 1 10 10 4096") "error: the buffer is not shared with the display")))))
+
+; Pages another buffer holds are kept: the reply does not say they were
+; given back. Photograph 1's pages start at 1048576. A request one page
+; later is inside those 2,025 pages, so it is kept too.
+(def test_refused_pages_kept () int
+  (add (check_str "held" (reply_to (show_on (HvsD0) (photo_bufs) (nil Layer)) "buffer 9 10 10 1048576")
+         "error: the buffer is not shared with the display")
+       (check_str "inside" (reply_to (show_on (HvsD0) (photo_bufs) (nil Layer)) "buffer 9 10 10 1052672 1")
+         "error: the buffer is not shared with the display")))
+
+; A buffer on the screen cannot be forgotten; one never given can.
+(def test_forget () int
+  (add (check_str "on the screen" (reply_to (show_on (HvsD0) (photo_bufs) (photo 1)) "forget 1") "error: buffer 1 is in use")
+       (check_str "never given" (reply_to (show_on (HvsD0) (photo_bufs) (photo 1)) "forget 9") "ok")))
+
+; damage of a buffer the driver has not, and frames with no port.
+(def test_damage_and_frames_refused () int
+  (add (check_str "no buffer" (d0_reply "damage 7 0 0 10 10") "error: no buffer 7")
+       (check_str "no port" (d0_reply "frames -1") "error: frames takes a port")))
+
+; ------------------------------------------------------------------ damage
+
+; A 1080p buffer's rows are 7,680 bytes: row 0 is in pages 0 and 1; row
+; 1,079 starts at byte 8,286,720, page 2,023, and ends at 8,294,400, the
+; end of page 2,024; rows past the buffer are in none.
+(def test_rows_pages () int
+  (let b (Buffer 1920 1080 1920 0 2025 0 (square))
+    (add (check_str "row 0" (row_pages_text (packed_rows_pages b 0 1)) "0 2")
+         (add (check_str "the last row" (row_pages_text (packed_rows_pages b 1079 1)) "2023 2")
+              (check_str "past it" (row_pages_text (packed_rows_pages b 2000 10)) "0 0")))))
+
+; The first page and how many, as text.
+(def row_pages_text ((r RowPages)) (list int) (append (digits (.first r)) (append " " (digits (.n r)))))
+
+; ------------------------------------------------------------------- lists
+
+; Photographs, where the client has them and where the HVS reaches them
+; through the aperture: 1 and 2, 1920 by 1080, 2,025 pages each, one
+; after the other from the aperture's start; 3, 3840 by 2160, 8,100
+; pages, after them.
+(def photo_bufs () (Map int Buffer)
+  (map_put (map_put (map_put ((MapEmpty int Buffer))
+    1 (Buffer 1920 1080 1920 1048576 2025 (aperture_address 0) (square)))
+    2 (Buffer 1920 1080 1920 2097152 2025 (aperture_address 2025) (square)))
+    3 (Buffer 3840 2160 3840 3145728 8100 (aperture_address 4050) (square))))
+
+; Photograph id alone on the screen.
+(def photo ((id int)) (list Layer) (cons (Layer id 0 0 0) (nil Layer)))
+
+; The list for layers ls on layout g, a screen w by h, beside the lists
+; ls2 keep (pending.l0's lists_allocs): each plane's nine words in hex, a
+; bar after each plane, then the word that ends the list; or why it cannot
+; be shown.
+(def photo_list ((g HvsGen) (w int) (h int) (ls (list Layer)) (ls2 Lists)) (list int)
+  (match (screen_planned w h ls (photo_bufs) (no_yuv) (lists_allocs ls2))
+    ((NoScreenPlan why) (append "refused: " why))
+    ((ScreenPlan ps as) (planes_hex (show_list_words g ps) 0))))
+
+; Screen ls over bufs as a list, planned beside shown; none if it cannot
+; be shown.
+(def list_of ((g HvsGen) (w int) (h int) (ls (list Layer)) (bufs (Map int Buffer)) (shown (list Alloc))) Listed
+  (match (screen_planned w h ls bufs (no_yuv) shown)
+    ((NoScreenPlan why) (listed_none))
+    ((ScreenPlan ps as) (Listed (show_list_words g ps) as ls (show_layers_vas ls bufs (nil int)) 0))))
+
+; The lists with s first written into the half the channel is not on, from
+; half 0, and then taken at frame 1.
+(def lists_with ((s Listed)) Lists
+  (.lists (lists_ended (.lists (lists_asked (lists_new 0) s false 0 0)) true 1 0 (nil int))))
+
+; Words in hex, a bar after every ninth, and the last, the list's end,
+; as end.
+(def planes_hex ((ws (list int)) (i int)) (list int)
+  (if (is_empty ws) ""
+      (is_empty (tail ws)) (append "end " (hex_digits (head ws) 8))
+      (append (hex_digits (head ws) 8)
+        (append (if (eq (mod (add i 1) 9) 0) " | " " ") (planes_hex (tail ws) (add i 1))))))
+
+; The lists with photographs ls shown.
+(def lists_showing ((g HvsGen) (w int) (h int) (ls (list Layer))) Lists
+  (lists_with (list_of g w h ls (photo_bufs) (nil Alloc))))
+
+; A 1080p photograph, one plane over the whole screen from the
+; aperture's start: CTL0 Linux's for an opaque plane, POS0 0 0, CTL2 the
+; layout's opaque one, POS2 1079 << 16 | 1919, the context word, PTR0
+; UPM unit 0 and handle 0 with the address's top byte 0x0a, its low
+; word 0, the pitch 7,680 (0x1e00), the plane's ninth word, and the end.
+(def test_photo_1080 () int
+  (add (check_str "D0" (photo_list (HvsD0) 1920 1080 (photo 1) (lists_new 0))
+         "490cc007 00000000 0000fff0 0437077f c0c0c0c0 0000000a 00000000 00001e00 80000000 | end 80000000")
+       (check_str "C0" (photo_list (HvsC0) 1920 1080 (photo 1) (lists_new 0))
+         "4900c007 00000000 4000fff0 0437077f c0c0c0c0 0000000a 00000000 00001e00 80000000 | end 80000000")))
+
+; A cut from photograph 1 to 2, planned while 1's list is shown: 2's
+; plane reads from 2,025 pages on, 0x7e9000, and takes over 1's UPM,
+; unit 0 and handle 0, as wide and left by the list it replaces
+; (units.l0's clear_taken_over, as Linux keeps a plane's UPM over a page
+; flip).
+(def test_cut_1080 () int
+  (check_str "D0"
+    (photo_list (HvsD0) 1920 1080 (photo 2) (lists_showing (HvsD0) 1920 1080 (photo 1)))
+    "490cc007 00000000 0000fff0 0437077f c0c0c0c0 0000000a 007e9000 00001e00 80000000 | end 80000000"))
+
+; The same cut on C0: the C0 words of test_photo_1080 (CTL0 0x4900c007,
+; CTL2 with C0's opaque mode, 0x4000fff0) with 2's address, and the same
+; UPM, taken over from 1's.
+(def test_cut_1080_c0 () int
+  (check_str "C0"
+    (photo_list (HvsC0) 1920 1080 (photo 2) (lists_showing (HvsC0) 1920 1080 (photo 1)))
+    "4900c007 00000000 4000fff0 0437077f c0c0c0c0 0000000a 007e9000 00001e00 80000000 | end 80000000"))
+
+; Sixteen strips, 10 to 25, each 1920 by 270, in two columns of eight
+; over a 4K screen, each in pages of its own after the photographs'.
+(def strip_bufs () (Map int Buffer)
+  (strips_into (photo_bufs) 10))
+
+; strip_bufs from strip i to 25 into m. A strip's rows are 7,680 bytes,
+; 270 of them 2,073,600, 507 pages.
+(def strips_into ((m (Map int Buffer)) (i int)) (Map int Buffer)
+  (if (gt i 25)
+      m
+      (strips_into (map_put m i (Buffer 1920 270 1920 (add 16777216 (mul i 4194304)) 507 (aperture_address (add 12150 (mul (sub i 10) 507))) (square))) (add i 1))))
+
+; The sixteen strips as layers: strip i at column (i - 10) mod 2, row
+; (i - 10) / 2.
+(def strips () (list Layer) (strips_from 25 (nil Layer)))
+
+; Strips 10 to i as layers onto acc.
+(def strips_from ((i int) (acc (list Layer))) (list Layer)
+  (if (lt i 10) acc (strips_from (sub i 1) (cons (Layer i (mul 1920 (mod (sub i 10) 2)) (mul 270 (div (sub i 10) 2)) 0) acc))))
+
+; The lists with the strips shown, on a 4K screen on D0.
+(def strips_shown () Lists
+  (lists_with (list_of (HvsD0) 3840 2160 (strips) (strip_bufs) (nil Alloc))))
+
+; Screen ls over the strips' buffers, planned beside the strips shown: how
+; many planes, or why not.
+(def beside_strips ((ls (list Layer))) (list int)
+  (match (screen_planned 3840 2160 ls (strip_bufs) (no_yuv) (lists_allocs (strips_shown)))
+    ((NoScreenPlan why) why)
+    ((ScreenPlan ps as) (append (digits (length ps)) " planes"))))
+
+; The strips shown take 16 times 61 units, 976 of the 1,024: a 4K
+; photograph after them needs 121 and can take none of theirs, so it is
+; refused.
+(def test_cut_no_room () int
+  (add (check_int "strips' units" (allocs_units (.allocs (.live (strips_shown))) 0) 976)
+       (check_str "refused" (beside_strips (photo 3)) "the screen's layers are too wide for the HVS's line memory")))
+
+; A screen is shown whole or refused: the 4K photograph on top, at row
+; 1,890, needs 121 units, more than are free, 48, or than either strip it
+; hides leaves, 61. hvs would leave it out and show the 14 strips that it
+; does not hide. The strips alone, asked again, keep their units.
+(def test_cut_part_fits () int
+  (add (check_str "refused" (beside_strips (append (strips) (cons (Layer 3 0 1890 0) (nil Layer)))) "the screen's layers are too wide for the HVS's line memory")
+       (check_str "again" (beside_strips (strips)) "16 planes")))
+
+; A 4K photograph is one plane: POS2 2159 << 16 | 3839, from 4,050
+; pages on, 0xfd2000, rows 15,360 bytes (0x3c00) apart.
+(def test_photo_4k () int
+  (check_str "D0" (photo_list (HvsD0) 3840 2160 (photo 3) (lists_new 0))
+    "490cc007 00000000 0000fff0 086f0eff c0c0c0c0 0000000a 00fd2000 00003c00 80000000 | end 80000000"))
+
+; A cut on a 4K screen from the 1080p photograph 1, at its top left, to
+; the 4K one: its rows need 121 units, not 1's 61, so it takes none of
+; 1's and keeps clear of them while that list may still be fetched: the
+; lowest free, unit 61 (0x3d), and handle 1.
+(def test_cut_wider () int
+  (check_str "D0"
+    (photo_list (HvsD0) 3840 2160 (photo 3) (lists_showing (HvsD0) 3840 2160 (photo 1)))
+    "490cc007 00000000 0000fff0 086f0eff c0c0c0c0 003d040a 00fd2000 00003c00 80000000 | end 80000000"))
+
+; A cut's releases: photograph 1 shown, then 2. Taking 1's list
+; releases nothing; 2's is written into the half 1's left, half 0, and
+; taking it releases 1.
+(def test_cut_releases () int
+  (let (shown1 (lists_showing (HvsD0) 1920 1080 (photo 1))
+        s2 (list_of (HvsD0) 1920 1080 (photo 2) (photo_bufs) (lists_allocs shown1))
+        asked (lists_asked shown1 s2 false 2 0)
+        took (lists_ended (.lists asked) true 3 0 (nil int)))
+    (add (check_int "1's list in half 1" (.half shown1) 1)
+         (add (check_str "2's written into half 0" (match (.wr asked) ((None) "none") ((Some lw) (digits (.half lw)))) "0")
+              (check_strs "released" (numbers_words (.rel took)) (split_spaces "1"))))))
+
+; The pages a list of photographs 1 and 2 reads, by where the client has
+; them, for the pages of a buffer forgotten while a list still reads it.
+(def test_layers_vas () int
+  (check_strs "1 and 2"
+    (numbers_words (show_layers_vas (cons (Layer 1 0 0 0) (cons (Layer 2 0 0 0) (nil Layer))) (photo_bufs) (nil int)))
+    (split_spaces "2097152 1048576")))
+
+; ------------------------------------------------------------- given back
+
+; Four pages at 4096: 4096, 8192, 12288 and 16384.
+(def span_buf () Buffer (Buffer 8 8 8 4096 4 0 (square)))
+
+; Pages are given back only when no page of the range overlaps a
+; buffer or an aperture mapping a list names. A buffer at 8192 sits
+; inside span_buf. A mapping of one page at 12288 overlaps a range of
+; four pages at 4096.
+(def test_pages_free () int
+  (let (b (cons (span_buf) (nil Buffer))
+        ap (match (aperture_take (aperture_new) 12288 1) ((Taken a first) a) ((NoRoom) (aperture_new))))
+    (add (check_bool "free" (pages_free (nil Buffer) (aperture_new) (nil int) 20480 2) true)
+         (add (check_bool "held inside" (pages_free b (aperture_new) (nil int) 8192 1) false)
+              (check_bool "named inside" (pages_free (nil Buffer) ap (cons 12288 (nil int)) 4096 4) false)))))
+
+; Four pages mapped at 4096, and no buffer record. A list that names
+; 4096 still reads every page of that mapping. One page at 8192 is the
+; second of them, so it is kept. Once the list no longer names it, the
+; same page is given back.
+(def test_forgotten_interior () int
+  (let ap (match (aperture_take (aperture_new) 4096 4) ((Taken a first) a) ((NoRoom) (aperture_new)))
+    (add (check_bool "kept" (pages_free (nil Buffer) ap (cons 4096 (nil int)) 8192 1) false)
+         (check_bool "retired" (pages_free (nil Buffer) ap (nil int) 8192 1) true))))
+
+; ---------------------------------------------------------------- clients
+
+; Clients 5 and 6 with a buffer or two each: 5's, in order, and none of a
+; client with none; and once one is dropped, the other.
+(def test_client_ids () int
+  (let c (client_owning (client_owning (client_owning (.clients (show_on (HvsD0) (photo_bufs) (nil Layer))) 5 2) 6 3) 5 1)
+    (add (check_strs "5's" (numbers_words (client_ids (.owners c) 5)) (split_spaces "1 2"))
+      (add (check_int "7's" (length (client_ids (.owners c) 7)) 0)
+           (check_strs "without 1" (numbers_words (client_ids (.owners (client_without c 1)) 5)) (split_spaces "2"))))))

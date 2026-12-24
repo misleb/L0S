@@ -23,6 +23,19 @@ What is known to differ:
   `hvs`: a list seen taken late is dated a refresh late, and in the
   fallback the firmware's second list is written over whether or not the
   channel was seen on the first.
+- `hvs-show` plans line memory clear of every list that may still be read,
+  by `units.l0`'s `clear_got`, `clear_kept` and `clear_taken_over`, which
+  stand in for `pieces.l0`'s `upm_got`, `upm_kept` and `upm_taken_over`:
+  those plan beside one list.
+- It tells a release by the pages a buffer was shown over (`owed.l0`),
+  where `hvs` goes by the ID alone (`pending.l0`'s `rel`).
+- It watches its clients and gives up what they shared when they exit
+  (`clients.l0`), gives back the pages of a buffer it refuses, and refuses
+  one it cannot clean out of the caches; `hvs` does none of these.
+- It reads `background` and `nv12` in a file of its own, `asked.l0`, which
+  belongs in `display_server.l0`: linked there, its texts alone moved the
+  places of `hvs`'s, and so its bytes.
+- It has a black first frame, where `hvs` shows the wallpaper.
 
 ## Done when
 

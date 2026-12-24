@@ -491,8 +491,8 @@ line, which is refused the device, `virtio-blk_nodisk` the disk's driver
 on a board with no disk, `fs_nodisk` the file server there,
 `virtio-net_nocard` the network's driver on a board with no card, and
 `inet_nocard` the stack with no driver, `virtio-rng_nodev` the
-entropy device's driver on a board with none, `hvs_nohvs` the Pi 5's
-display driver on a board with no HVS, and `gem_norp1` its network
+entropy device's driver on a board with none, `hvs_nohvs` and
+`hvs-show_nohvs` the Pi 5's display drivers on a board with no HVS, and `gem_norp1` its network
 driver on a board with no RP1, none of which is a failure.
 `eeprom_nombox` asks for the Pi 5's bootloader configuration on a board
 with no mailbox, and `eeprom_show` reads a file that is no bootloader
@@ -554,6 +554,16 @@ and centered; that the three damaged files are refused, each for what is
 wrong with it; and that after five slides it says `PLAYER result: PASS`
 and the board stops with status 0. `make showoff` is the same in QEMU's
 window, going round until Q, and no test.
+
+The Pi 5's driver that shows photographs, `hvs-show`, which no emulator
+runs, is driven whole on the host by its `bench_test.l0`: a **bench**
+stands in for the hardware, saying whether the channel takes each list and
+when, so requests, ends of frame, alarms and clients' exits go in, and the
+lists' words, the notices, the line memory and the pages kept come out. The
+cases are cuts, two buffers over the same pages, a list not taken, the
+firmware's lists written over and not seen taken, and a client gone; and
+500 runs of 20 to 59 random steps check that no two lists the channel may
+read share line memory, by a rule written apart from the planner's.
 
 [tests/keyboard.sh](../tests/keyboard.sh) boots the same way, types
 `run keys` at the serial line, then presses `h`, `i`, Shift-1, Space,

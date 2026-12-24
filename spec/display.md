@@ -221,7 +221,8 @@ of `wm`'s, so it costs no layer or region of its own beyond its content.
 
 ## The display on the Raspberry Pi 5
 
-On the Pi 5 the display protocol is served by `hvs` (`user/sbin/hvs/`), a
+On the Pi 5 the display protocol is served by `hvs` (`user/sbin/hvs/`),
+or for a slideshow by [`hvs-show`](#photographs-hvs-show), below. `hvs` is a
 first draft that has shown the desktop on HDMI0 at 1920×1080, and at
 3840×2160 and 60 Hz at scale 2 on a 4K monitor, the mode set by `hvs`
 itself, steady with five windows (below). L0 gives the HVS
@@ -510,45 +511,101 @@ of them could be confirmed from Linux's source:
 - the pointer's alpha: not premultiplied, as the toolkit paints it
 - that the 9th word of a plane, which CTL0's NEXT counts, is skipped
 
-**Planes that `hvs` does not ask for.** Four of its files say how a plane
-is seen through or scaled, tested on the host word by word, and no
-program calls them yet, so no board has run them. `look.l0` gives a
-packed plane an alpha of its own, 0 to 4,095, and pixels whose alpha is
-none, theirs, or multiplied in already, on C0 and D0. The rest are D0's
-alone. `nv12.l0` makes one plane of an NV12 photograph: 20 words, or 24
-where its luma goes through the HVS's filter too, as it does where the
-plane starts within a pixel or is scaled either way; so a zoom keeps one
-shape of plane if its frame at the photograph's own size asks for the
-filter, as `stackfine` can. Each scaling
-word's phase is where the middle of the first pixel shown falls between
-two samples, worked out from the sizes. `scaler.l0` has the filter's
-kernel, a triangle, 11 words of list memory, and the line buffer a plane
-takes, 120 of 1,024 units for 1,920 pixels across. `matrix.l0` has
-BT.709's full range matrix, ten registers. The places of all these words
-and fields are as Linux's `vc4` driver gives them; the kernel, the
-phases and the matrix's factors are worked out here.
+### Photographs: `hvs-show`
 
-**Taking a list, more strictly than `hvs` does.** Two more files no
-program calls yet, tested on the host, change nothing of what `hvs` does.
-`dated.l0` tells frames by `STATUS`'s `MODE` as well as its count, which
-goes on about 0.1 ms after a frame ends: the frame counted has ended only
-while `MODE` is 3, and runs while it is 2. A list seen taken once the next
-frame runs is then noted in the frame that shows it, where `hvs`, by the
-count alone, notes it a refresh late. Both lose count after about a second
-with no end of frame taken, `dated.l0` after 62 frames and `hvs` after 63.
-`fallback.l0` writes the second of
-the firmware's two lists only once the channel is seen on the first. If it
-is not, every list, its pages and the screen wanted are kept, nothing is
-given up, and the screen is to be written again each second until the
-channel is seen to take it. `hvs` writes the second, and gives up what was
-shown, either way.
+`hvs-show` ([user/sbin/hvs-show](../user/sbin/hvs-show/hvs-show.l0)) is a
+second driver of the same hardware, for a slideshow in place of the
+desktop. It is a front end over `hvs`'s hardware files and its bring-up
+(the Makefile's `HVS_HW`), so it says what `hvs` says as it comes up, and
+"no HVS on the board" and exits 0 on QEMU. It takes no argument and
+registers `display` too, so it runs instead of `hvs`, never beside it:
+[pi5/show](../pi5/show/inittab) starts it, with `showoff`
+([pi5.md](pi5.md#a-card-that-plays-a-slideshow)).
+
+| Request | In `hvs-show` |
+|---|---|
+| `info` | `display W H scale S hz 0 can yuv background` on D0: no pointer, and the mode's rate not known. On C0 no `can`, and neither is served |
+| `buffer`, `forget`, `damage`, `layers`, `frames` | as in `hvs` |
+| `nv12` | a photograph's planes fetched as they are, on D0 |
+| `background` | written at the next end of frame, the latest asked by then, and told as a frame |
+| `shape`, `cursor`, `move`, `capture` | refused, `not served by hvs-show` |
+
+It differs from `hvs` in what a client can see, and in how it plans:
+
+- **The first frame is black**, not the wallpaper, and what layers leave
+  uncovered is the background.
+- **A screen is shown whole or refused**, with why: too many layers for
+  the 32 handles of line memory (UPM), rows too wide for its 1,024 units,
+  or photographs too wide for the line buffer (LBM), 1,024 units of which
+  1,920 pixels of NV12 take 120. `hvs` leaves out what does not fit.
+- **Line memory is planned clear of every list that may still be read**
+  (`units.l0`), which can be more than one while the channel is not seen
+  to take a list. Two such lists may share an allocation only if it is the
+  same one, the same units and handle, and in the LBM the same layer's.
+- **A release is told once nothing reads the pages** the buffer was shown
+  over, under any ID (`owed.l0`): two IDs over the same pages are released
+  together, and an ID shown again before its release was told is not
+  released for the screen it left.
+- **A client's exit gives up what it shared.** Each client that gives a
+  buffer is watched (`proc_watch`). When it exits its layers leave the
+  screen, the rest staying as they were, or the background alone if what
+  is left cannot be shown; and its pages are given up once no list reads
+  them. A buffer of a client that cannot be watched is refused.
+- **A buffer refused gives its pages back** if no other buffer has any of
+  them and no list may read them, and the error then ends `; the pages
+  were given back`: they are no longer mapped in the driver. A buffer is
+  refused too if its pages cannot be cleaned out of the caches, which
+  `hvs` does not look at.
+
+**Its planes.** A photograph of 4-byte pixels is a plane as `hvs` makes it.
+An NV12 one is `nv12.l0`'s: its luma and its chroma each fetched from
+where the part shown starts (`yuv.l0`), 20 words. The same files say how a
+plane is seen through or scaled, tested on the host word by word, and no
+driver asks for that: `look.l0` gives a packed plane an alpha of its own,
+0 to 4,095, and pixels whose alpha is none, theirs, or multiplied in
+already, on C0 and D0; `nv12.l0` a photograph that starts within a pixel
+or is scaled either way, 24 words, its luma going through the HVS's
+filter too. Each scaling word's phase is where the middle of the first
+pixel shown falls between two samples, worked out from the sizes.
+`scaler.l0` has the filter's kernel, a triangle, 11 words of list memory,
+which `hvs-show` writes in its last 11, and the line buffer a plane takes.
+`matrix.l0` has BT.709's full range matrix, ten registers, which it writes
+as it starts and says as they were and are. The places of all these words
+and fields are as Linux's `vc4` driver gives them; the kernel, the phases
+and the matrix's factors are worked out here.
+
+**When its lists are taken** is `pending.l0`'s, as `hvs`'s are, but two
+files answer in place of five functions of `hvs`'s. `dated.l0` tells
+frames by `STATUS`'s `MODE` as well as its count, which goes on about 0.1
+ms after a frame ends: the frame counted has ended only while `MODE` is 3,
+and runs while it is 2. A list seen taken once the next frame runs is then
+noted in the frame that shows it, where `hvs`, by the count alone, notes
+it a refresh late. Both lose count after about a second with no end of
+frame taken, `dated.l0` after 62 frames and `hvs` after 63. `fallback.l0`
+writes the second of the firmware's two lists only once the channel is
+seen on the first. If it is not, every list, its pages and the screen
+wanted are kept, nothing is released or given up, and the screen is
+written again each second until the channel is seen to take it. `hvs`
+writes the second, and gives up what was shown, either way.
 
 ## Limits
 
-- **No driver places, fades or scales.** Neither `virtio-gpu` nor `hvs`
-  lists any of the abilities. One program, `showoff`, asks for them where
-  a driver does, and without them cuts from slide to slide
+- **No driver places, fades or scales.** `hvs-show` lists `yuv` and
+  `background`, on D0 alone, and `virtio-gpu` and `hvs` none of the
+  abilities. One program, `showoff`, asks for the rest where a driver
+  lists them, and without them cuts from slide to slide
   ([slideshow.md](slideshow.md#limits)); that side is tested on the host.
+- **`hvs-show` has run on one Pi 5**, a D0, at 1920×1080, where it showed
+  photographs, NV12 and packed. No board has been seen to take its
+  fallback, the firmware's lists written over, nor
+  an NV12 photograph cut at an odd pixel, a 4K screen, or C0.
+- **The first list `hvs-show` writes over the firmware's** is the latest
+  screen as it was planned, clear of the list pointed at and not of the
+  one fetched, which may still be read: until the channel is seen to take
+  it, the two may share line memory.
+- **Pages of `hvs-show`'s that two buffers have in part** are not always
+  given up: if the buffer that had more of them is forgotten first, what
+  the other does not have stays mapped until the driver ends.
 - **The wallpaper is drawn at two sizes**, 1920×1080 and 3840×2160, at
   the build. A screen of another size shows the one its scale picks,
   centered and cut, or on its corner's color where the screen is the

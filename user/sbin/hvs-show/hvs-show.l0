@@ -1,0 +1,212 @@
+; hvs-show.l0 -- a second front end to the Raspberry Pi 5's HVS driver, for
+; showing photographs rather than the desktop: it serves display as hvs
+; does, over the same hardware files and bring-up (../hvs, linked by the
+; Makefile's HVS_HW), and runs in its place, never beside it, until the
+; two are joined (roadmap 0079). spec/display.md says what it serves, what
+; it refuses and how it differs from hvs.
+;
+; In this file: the driver's state, the bench its tests give it in place
+; of the hardware, how it starts, and the loop that takes requests, ends
+; of frame and clients' exits. Beside it:
+;
+;   asked.l0     a background, an NV12 buffer and info's answer, purely
+;   requests.l0  each request read and answered, and the background
+;   showing.l0   a screen asked, its list written, seen taken and released
+;   buffers.l0   the pages clients share: mapped, cleaned and given back
+;   clients.l0   whose each buffer is, and what a client's exit gives up
+;   units.l0     a screen as planes and their line memory, purely
+;   yuv.l0       NV12 photographs, purely
+;   owed.l0      the releases owed, purely
+;
+; The hardware is reached through a few functions that, given a Bench,
+; stand in for it, so the tests drive requests and ends of frame through
+; the whole driver; the board never has one.
+
+; ------------------------------------------------------------- the driver
+
+; The driver: its hardware; the screen's width and height; the buffers
+; shared with it; the layers last asked; the background register's word,
+; whether it is still to be written, and by when, in clock_ns; the IOMMU's
+; aperture; its display lists (pending.l0); the UPM and LBM of the screens
+; written over the firmware's lists since one was last seen taken there,
+; and wanted no more (showing.l0's show_unsynced_kept); the releases it
+; owes (owed.l0), and those decided but saved for a frame's end, each with
+; the pages it was shown over; the buffers that are NV12 photographs, each
+; in bufs too as its stand-in (yuv.l0's yuv_stand_in); the frame STATUS
+; counted just before the channel was last pointed at a list, which so
+; cannot have taken it; its clients; and, under its tests only, the bench.
+(data Show (Show (hw Hw) (w int) (h int) (bufs (Map int Buffer)) (layers (list Layer)) (bg int) (bg_due bool) (bg_by int) (ap Aperture) (lists Lists) (fw_kept (list Alloc)) (owed (list Owed)) (saved (list Owed)) (yuv (Map int Nv12)) (since int) (clients Clients) (bench (Option Bench))))
+
+; Who gave the driver pages: each buffer's client; the clients watched, so
+; that an exit notice comes; and the port it comes to, -1 until the driver
+; serves (clients.l0).
+(data Clients (Clients (owners (Map int int)) (watched (Map int bool)) (port int)))
+
+; A driver of a screen w by h on hardware hw, with no buffers, no layers
+; and no clients, the background black as the bring-up wrote it, and its
+; lists in half k of the list memory.
+(def show_new ((hw Hw) (w int) (h int) (k int)) Show
+  (Show hw w h ((MapEmpty int Buffer)) (nil Layer) 0 false 0 (aperture_new) (lists_new k) (nil Alloc) (nil Owed) (nil Owed) ((MapEmpty int Nv12)) 0
+        (Clients ((MapEmpty int int)) ((MapEmpty int bool)) -1) ((None Bench))))
+
+; The driver's ends of frame, and the driver with f as them.
+(def show_frames ((v Show)) Frames (.frames (.hw v)))
+(def show_frames_kept ((v Show) (f Frames)) Show (.hw v (.frames (.hw v) f)))
+
+; ------------------------------------------------------------- the bench
+
+; What stands in for the hardware under hvs-show's tests, of whose
+; registers it neither reads nor writes any:
+;
+;   taken      whether the channel takes each list of the driver's
+;   late       how many readings of that answer no first, so that the
+;              channel can take a list between two of them
+;   fw         whether it is seen on a list over the firmware's
+;   fw_eofs    how many ends of frame come while the driver waits for that
+;   fw_writes  how many lists were written over the firmware's, counted
+;   cleaned    whether pages are cleaned out of the caches
+;   unmap      whether pages given up are this process's to give
+;   ahead      how many frames STATUS counts past those the driver has
+;   ended      whether the last of them has ended, rather than runs
+;   slow       whether the driver comes to each end of frame only once the
+;              next frame runs
+;   told       what was told the frames' ports, each notice as text
+(data Bench (Bench (taken bool) (late int) (fw bool) (fw_eofs int) (fw_writes int) (cleaned bool) (unmap bool) (ahead int) (ended bool) (slow bool) (told (list (list int)))))
+
+; HDMI0's channel's STATUS, read now; on the bench, one that counts the
+; frames counted, ended, or as many past them as the bench is ahead.
+(def show_status ((v Show)) int
+  (match (.bench v)
+    ((None) (region_get32 (.hvs (.hw v)) (disp_status (.gen (.hw v)) (hdmi0_channel))))
+    ((Some b) (bench_status (add (frames_count (show_frames v)) (.ahead b)) (or (eq (.ahead b) 0) (.ended b))))))
+
+; STATUS as the bench makes it up: frame n counted, ended or running.
+(def bench_status ((n int) (ended bool)) int
+  (bit_or (bit_shl (bit_and n 63) 16) (bit_shl (if ended 3 2) 13)))
+
+; v with notices ws told on its bench, if it has one.
+(def bench_told ((v Show) (ws (list (list int)))) Show
+  (match (.bench v)
+    ((None) v)
+    ((Some b) (.bench v (Some (.told b (append (.told b) ws)))))))
+
+; Releases rel, then frame fr if it is one, from 1, as notices' text, in
+; the order frames.l0's shown_told tells them.
+(def told_texts ((fr int) (rel (list int))) (list (list int))
+  (if (is_empty rel)
+      (if (gt fr 0) (cons (append "frame " (digits fr)) (nil (list int))) (nil (list int)))
+      (cons (append "release " (digits (head rel))) (told_texts fr (tail rel)))))
+
+; ------------------------------------------------------------ the start
+
+; What ends hvs-show, said as hvs-show: 1. The bring-up's own failures are
+; said as hvs (bringup.l0's complain).
+(def show_complain ((why (list int))) int (fail_as "hvs-show" why))
+
+; hvs-show, given its arguments, which are none: the HVS brought up as hvs
+; brings it up, and display served. hvs's stages, which look at the HVS a
+; step at a time, are hvs's.
+(def hvs_show ((as (list (list int)))) int
+  (if (is_empty as) (hvs (StageFull)) (show_complain "usage: hvs-show, with no arguments")))
+
+; The front end that bringup.l0's started hands the hardware to, once the
+; IOMMU is on: a screen w by h, the lists in half k, serving display.
+(def serve_from ((hw Hw) (w int) (h int) (k int)) int
+  (show_start (show_new hw w h k)))
+
+; Registers as display, takes the ends of frame, readies the HVS for
+; photographs (show_yuv_readied), says what it serves, and serves.
+(def show_start ((v Show)) int
+  (let (port (port_new)
+        r (name_register_or_why port "display"))
+    (if (is_empty r)
+        (let (v2 (show_frames_kept v (frames_started))
+              g (.gen (.hw v2))
+              y (show_yuv_readied (.hvs (.hw v2)) g)
+              n (info_as "hvs-show" (show_screen_line g (.w v2) (.h v2) (scale_of (.w v2) (.h v2) (boot_args))))
+              z (sizes_said (.hvs (.hw v2)) (hvs_sizes) ""))
+          (show_serving v2 port))
+        (show_complain r))))
+
+; What hvs-show says as it starts serving: the screen, where, and what it
+; can do beyond the first requests.
+(def show_screen_line ((g HvsGen) (w int) (h int) (s int)) (list int)
+  (append "a screen of " (append (digits w) (append "x" (append (digits h)
+    (append " on HDMI0, HVS " (append (hvs_gen_name g)
+      (append ", scale " (append (digits s)
+        (append ", serving display for photographs, can: "
+          (if (is_empty (show_abilities g)) "nothing more" (unwords (show_abilities g)))))))))))))
+
+; What an NV12 plane needs of the HVS beside its own words, written once,
+; on a layout that serves nv12: the color matrix its CTL2 chooses
+; (matrix.l0's cfc_709_words), said as it was and as it is now, and the
+; chroma filter's kernel (scaler.l0's ppf_kernel_words) in list memory at
+; yuv.l0's yuv_kernel_at. 0.
+(def show_yuv_readied ((d IoRegion) (g HvsGen)) int
+  (if (not (any_eq "yuv" (show_abilities g)))
+      0
+      (let (was (cfc_said d "was")
+            z (cfc_written d (cfc_offsets) (cfc_709_words))
+            now (cfc_said d "is"))
+        (words_written d (yuv_kernel_at) (ppf_kernel_words)))))
+
+; ws written into the registers offs of the matrix cfc_709_full: 0.
+(def cfc_written ((d IoRegion) (offs (list int)) (ws (list int))) int
+  (if (or (is_empty offs) (is_empty ws))
+      0
+      (let z (region_set32 d (add (cfc_base (cfc_709_full)) (head offs)) (head ws))
+        (cfc_written d (tail offs) (tail ws)))))
+
+; The registers of the matrix cfc_709_full read and said, after verb: 0.
+(def cfc_said ((d IoRegion) (verb (list int))) int
+  (info_as "hvs-show" (append "the BT.709 full range matrix " (append verb (append ":" (cfc_text d (cfc_offsets)))))))
+
+; The registers offs of the matrix cfc_709_full as text, each after a
+; space.
+(def cfc_text ((d IoRegion) (offs (list int))) (list int)
+  (if (is_empty offs)
+      ""
+      (append " 0x" (append (hex_digits (region_get32 d (add (cfc_base (cfc_709_full)) (head offs))) 8) (cfc_text d (tail offs))))))
+
+; --------------------------------------------------------------- the loop
+
+; Serving on port, where clients' exits come too, and on the ends of
+; frame's port beside it as one set if there are ends of frame; with none,
+; on port alone.
+(def show_serving ((v Show) (port int)) int
+  (let (fp (frames_port (show_frames v))
+        v2 (.clients v (.port (.clients v) port)))
+    (if (lt fp 0)
+        (show_serve v2 port)
+        (match (port_set (cons port (cons fp (nil int))))
+          ((PortSetMade) (show_serve_set v2 port))
+          ((PortSetNotYours) (show_complain "its ports are not its own"))
+          ((PortSetSize) (show_complain "cannot wait on two ports"))))))
+
+; Each message on port taken, for as long as the port lasts.
+(def show_serve ((v Show) (port int)) int
+  (match (port_receive port)
+    ((RecvFailed) (show_complain "lost its port"))
+    ((Message from mb) (show_serve (show_message v from mb) port))))
+
+; show_serve on the set of port and the ends of frame's port: an end of
+; frame taken (showing.l0's show_eof), each message on port as there.
+(def show_serve_set ((v Show) (port int)) int
+  (match (port_receive_set)
+    ((SetRecvFailed) (show_complain "lost its ports"))
+    ((SetMessage p m)
+      (if (not (eq p port))
+          (show_serve_set (show_eof v m) port)
+          (match m
+            ((RecvFailed) (show_serve_set v port))
+            ((Message from mb) (show_serve_set (show_message v from mb) port)))))))
+
+; The driver after message mb from pid from: a client's exit, which is not
+; answered, its pages let go (clients.l0); anything else a request, and
+; answered.
+(def show_message ((v Show) (from int) (mb bytes)) Show
+  (match (exit_of (Message from mb))
+    ((Exited pid status) (show_client_exited v pid))
+    ((NotExit)
+      (match (show_handle v from (msg_text_from mb 4))
+        ((Served v2 reply) (let r (msg_answer mb reply) v2))))))
