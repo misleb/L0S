@@ -1,7 +1,7 @@
 ; asked.l0 -- what hvs-show reads and answers of the display protocol
 ; beyond what display_server.l0 has for every driver, purely: a
-; background's color, an NV12 buffer's numbers, and info's answer with
-; what the driver can do. It is here, not in display_server.l0, so that
+; background's color, an NV12 buffer's numbers, a stack's layers, and
+; info's answer with what the driver can do. It is here, not in display_server.l0, so that
 ; hvs builds to the same bytes until the two drivers are one (roadmap
 ; 0079).
 
@@ -100,3 +100,116 @@
 (def span_outside ((at int) (n int) (size int)) bool
   (if (or (lt at 0) (gt at size)) true
       (gt n (sub size at))))
+
+; ----------------------------------------------------------------- stack
+
+; stack ID X Y W H A SX SY SW SH ...: the screen, bottom first, ten numbers
+; a layer: the part SX SY SW SH of buffer ID, in its own pixels, in the
+; screen's rectangle X Y W H, at opacity A. stackfine has two more, how far
+; into the part's first pixel it starts, across and down; stackdone and
+; stackfinedone are the two with a port before them (display.l0).
+
+; How far into its first pixel a layer's part starts, across and down, in
+; 64ths of a pixel, 0 to 63, the layer then filtered even from 0 and 0, so
+; that one moving past a whole pixel looks no sharper there; or -1 and -1,
+; not filtered.
+(data Fine (Fine (fx int) (fy int)))
+
+; A layer that is not filtered, and whether one starting at f is.
+(def fine_none () Fine (Fine -1 -1))
+(def fine_filtered ((f Fine)) bool (ge (.fx f) 0))
+
+; A layer of a stack: its buffer; where it goes on the screen and how
+; large; its opacity; the part of the buffer it shows; and how far into
+; that part's first pixel it starts.
+(data StackLayer (StackLayer (id int) (x int) (y int) (w int) (h int) (a int) (sx int) (sy int) (sw int) (sh int) (fine Fine)))
+
+; A stack's layers as its request has them, or why not.
+(data Stack (StackOf (list StackLayer)) (NoStack (list int)))
+
+; The most opaque a layer is, all of it over what is beneath: the HVS's 12
+; bits of plane alpha.
+(def full_opacity () int 4095)
+
+; A stack's numbers read, twelve a layer if fine, else ten; or why not.
+; None is a screen of nothing but the background.
+(def stack_of ((ns (list int)) (fine bool)) Stack
+  (let n (if fine 12 10)
+    (if (not (eq (mod (length ns) n) 0))
+        (NoStack (if fine "a fine stack's layers are twelve numbers each" "a stack's layers are ten numbers each"))
+        (StackOf (stack_layers ns n (nil StackLayer))))))
+
+; Each n of ns a layer, n 10 or 12, after acc reversed.
+(def stack_layers ((ns (list int)) (n int) (acc (list StackLayer))) (list StackLayer)
+  (if (is_empty ns)
+      (rev acc)
+      (stack_layers (drop_n ns n) n
+        (cons (StackLayer (nth ns 0) (nth ns 1) (nth ns 2) (nth ns 3) (nth ns 4) (nth ns 5) (nth ns 6) (nth ns 7) (nth ns 8) (nth ns 9)
+                          (if (eq n 12) (Fine (nth ns 10) (nth ns 11)) (fine_none)))
+              acc))))
+
+; Why layer l can be no layer of a stack, whatever its buffer; empty if it
+; can.
+(def stack_layer_refusal ((l StackLayer)) (list int)
+  (if (not (buffer_id_ok (.id l))) (append "no buffer " (digits (.id l)))
+      (or (lt (.w l) 1) (lt (.h l) 1)) "a layer has no pixels"
+      (or (lt (.sw l) 1) (lt (.sh l) 1)) "a layer shows none of its buffer"
+      (or (lt (.a l) 0) (gt (.a l) (full_opacity))) "an opacity is 0 to 4095"
+      (fine_wrong (.fine l)) "a layer starts 0 to 63 64ths into a pixel each way, or -1 -1"
+      ""))
+
+; Whether f is no place a layer can start: neither 0 to 63 both ways nor
+; -1 both ways.
+(def fine_wrong ((f Fine)) bool
+  (let (x (.fx f) y (.fy f))
+    (not (or (and (eq x -1) (eq y -1)) (and (and (ge x 0) (le x 63)) (and (ge y 0) (le y 63)))))))
+
+; Why layer l cannot show its buffer, bw by bh; empty if its part is all in
+; it. One starting within a pixel ends within another, which must be there
+; too.
+(def stack_source_refusal ((l StackLayer) (bw int) (bh int)) (list int)
+  (let f (.fine l)
+    (if (or (span_outside (.sx l) (.sw l) (fine_room (.fx f) bw)) (span_outside (.sy l) (.sh l) (fine_room (.fy f) bh)))
+        "a layer's part must be in its buffer"
+        "")))
+
+; How much of a buffer's side is left for the whole pixels of a part that
+; starts f 64ths into one: one fewer if it starts within it.
+(def fine_room ((f int) (size int)) int (if (gt f 0) (sub size 1) size))
+
+; ---------------------------------------------------------------- screen
+
+; A screen asked: as layers, or as a stack.
+(data Screen (ScreenLayers (list Layer)) (ScreenStack (list StackLayer)))
+
+; Screen s's layers, a stack's at their places with tops of 0: what holds
+; buffers and releases them. One at opacity 0 is among them, so its buffer
+; is held until a screen leaves it out, and a fade can bring it back.
+(def screen_layers ((s Screen)) (list Layer)
+  (match s
+    ((ScreenLayers ls) ls)
+    ((ScreenStack ls) (stack_as_layers ls (nil Layer)))))
+
+; A stack's layers as layers, after acc reversed.
+(def stack_as_layers ((ls (list StackLayer)) (acc (list Layer))) (list Layer)
+  (if (is_empty ls)
+      (rev acc)
+      (let l (head ls) (stack_as_layers (tail ls) (cons (Layer (.id l) (.x l) (.y l) 0) acc)))))
+
+; Screen s without its layers of buffers ids, the rest as they were.
+(def screen_without ((s Screen) (ids (list int))) Screen
+  (match s
+    ((ScreenLayers ls) (ScreenLayers (layers_without ls ids (nil Layer))))
+    ((ScreenStack ls) (ScreenStack (stack_without ls ids (nil StackLayer))))))
+
+; ls without the layers of buffers ids, after acc reversed.
+(def layers_without ((ls (list Layer)) (ids (list int)) (acc (list Layer))) (list Layer)
+  (if (is_empty ls)
+      (rev acc)
+      (layers_without (tail ls) ids (if (any_eq (.id (head ls)) ids) acc (cons (head ls) acc)))))
+
+; layers_without, of a stack's layers.
+(def stack_without ((ls (list StackLayer)) (ids (list int)) (acc (list StackLayer))) (list StackLayer)
+  (if (is_empty ls)
+      (rev acc)
+      (stack_without (tail ls) ids (if (any_eq (.id (head ls)) ids) acc (cons (head ls) acc)))))

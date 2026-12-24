@@ -161,26 +161,40 @@
 ; pieces.l0's cut_for says; and if those do not fit or take more than half
 ; the UPM, whole, as screen_planes does.
 (def screen_planned ((w int) (h int) (ls (list Layer)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (shown (list Alloc))) ScreenPlan
-  (let p (pieces_planned (screen_pieces w h ls bufs (no_cursor)) bufs yuv shown)
+  (let p (shots_planned (pieces_shots (screen_pieces w h ls bufs (no_cursor)) (nil Shot)) bufs yuv shown)
     (if (and (cut_for w) (match p ((ScreenPlan ps as) (not (within_half (allocs_of as false (nil Alloc))))) ((NoScreenPlan why) true)))
-        (pieces_planned (screen_pieces_cut w h ls bufs (no_cursor) false) bufs yuv shown)
+        (shots_planned (pieces_shots (screen_pieces_cut w h ls bufs (no_cursor) false) (nil Shot)) bufs yuv shown)
         p)))
 
-; pieces, the bottom first, as planes beside shown.
-(def pieces_planned ((pieces (list Piece)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (shown (list Alloc))) ScreenPlan
-  (let upm (allocs_of shown false (nil Alloc))
-    (planes_planned pieces bufs yuv
-      (Beside upm (allocs_of shown true (nil Alloc)) (allocs_unkeyed upm (planes_keys pieces yuv (nil int)) (nil Alloc)))
-      (nil Alloc) (nil Alloc) (nil ShowPlane))))
+; A piece of the screen as its plane is to show it: how it looks, a
+; photograph's its opacity alone, as its pixels have no alpha; and how far
+; into its first pixel it starts, which only a photograph's can.
+(data Shot (Shot (piece Piece) (look Look) (fine Fine)))
 
-; The keys of pieces's UPM, onto acc: each piece's, and for a photograph's
-; its chroma's too (chroma_key).
-(def planes_keys ((pieces (list Piece)) (yuv (Map int Nv12)) (acc (list int))) (list int)
+; pieces as shots, whole and not filtered, after acc reversed: the pixels
+; of one with alpha have their own.
+(def pieces_shots ((pieces (list Piece)) (acc (list Shot))) (list Shot)
   (if (is_empty pieces)
-      acc
+      (rev acc)
       (match (head pieces)
         ((Piece r addr pitch alpha key cover)
-          (planes_keys (tail pieces) yuv
+          (pieces_shots (tail pieces) (cons (Shot (head pieces) (look_of alpha) (fine_none)) acc))))))
+
+; shots, the bottom first, as planes beside shown.
+(def shots_planned ((shots (list Shot)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (shown (list Alloc))) ScreenPlan
+  (let upm (allocs_of shown false (nil Alloc))
+    (planes_planned shots bufs yuv
+      (Beside upm (allocs_of shown true (nil Alloc)) (allocs_unkeyed upm (planes_keys shots yuv (nil int)) (nil Alloc)))
+      (nil Alloc) (nil Alloc) (nil ShowPlane))))
+
+; The keys of shots's UPM, onto acc: each piece's, and for a photograph's
+; its chroma's too (chroma_key).
+(def planes_keys ((shots (list Shot)) (yuv (Map int Nv12)) (acc (list int))) (list int)
+  (if (is_empty shots)
+      acc
+      (match (.piece (head shots))
+        ((Piece r addr pitch alpha key cover)
+          (planes_keys (tail shots) yuv
             (if (map_has yuv (piece_buffer key)) (cons key (cons (chroma_key key) acc)) (cons key acc)))))))
 
 ; The buffer the piece keyed key is of (pieces.l0's keys).
@@ -190,29 +204,29 @@
 ; are 16 times a buffer's id plus 0 to 3 or 8 to 11.
 (def chroma_key ((key int)) int (add key 4))
 
-; The rest of pieces as planes after acc reversed, beside b, taken the UPM
+; The rest of shots as planes after acc reversed, beside b, taken the UPM
 ; and lb the LBM this screen has taken already, both reversed.
-(def planes_planned ((pieces (list Piece)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (b Beside) (taken (list Alloc)) (lb (list Alloc)) (acc (list ShowPlane))) ScreenPlan
-  (if (is_empty pieces)
+(def planes_planned ((shots (list Shot)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (b Beside) (taken (list Alloc)) (lb (list Alloc)) (acc (list ShowPlane))) ScreenPlan
+  (if (is_empty shots)
       (ScreenPlan (rev acc) (append (rev taken) (rev lb)))
-      (match (piece_planned (head pieces) bufs yuv b taken lb)
+      (match (shot_planned (head shots) bufs yuv b taken lb)
         ((NoPiecePlan why) (NoScreenPlan why))
         ((PiecePlan p ups lbs)
-          (planes_planned (tail pieces) bufs yuv b (rev_onto ups taken) (rev_onto lbs lb) (cons p acc))))))
+          (planes_planned (tail shots) bufs yuv b (rev_onto ups taken) (rev_onto lbs lb) (cons p acc))))))
 
 ; A piece planned: its plane, and the UPM and LBM it takes; or why it
 ; cannot be.
 (data PiecePlan (PiecePlan (plane ShowPlane) (upm (list Alloc)) (lbm (list Alloc))) (NoPiecePlan (list int)))
 
-; Piece p as a plane beside b: a photograph's if its buffer is one of yuv,
+; Shot s as a plane beside b: a photograph's if its buffer is one of yuv,
 ; else a packed one, as pieces.l0's planes_from makes it.
-(def piece_planned ((p Piece) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (b Beside) (taken (list Alloc)) (lb (list Alloc))) PiecePlan
-  (match p
+(def shot_planned ((s Shot) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (b Beside) (taken (list Alloc)) (lb (list Alloc))) PiecePlan
+  (match (.piece s)
     ((Piece r addr pitch alpha key cover)
       (match (map_get yuv (piece_buffer key))
         ((Some n)
           (let base (match (map_get bufs (piece_buffer key)) ((Some sb) (.addr sb)) ((None) 0))
-            (photo_planned n base r (yuv_origin n base addr) key b taken lb)))
+            (photo_planned n base r (yuv_origin n base addr) (.a (.look s)) (.fine s) key b taken lb)))
         ((None)
           (match (clear_got key (upm_for (mul 4 (.w r))) (.upm b) (.vacated b) taken)
             ((NoUnits) (NoPiecePlan (upm_short)))
@@ -220,13 +234,16 @@
             ((Got a)
               (match a
                 ((Alloc k u m hd)
-                  (PiecePlan (PlanePacked (Looked (Plane (.x r) (.y r) (.w r) (.h r) addr pitch u hd alpha) (look_of alpha)))
+                  (PiecePlan (PlanePacked (Looked (Plane (.x r) (.y r) (.w r) (.h r) addr pitch u hd alpha) (.look s)))
                              (cons a (nil Alloc)) (nil Alloc)))))))))))
 
 ; The piece keyed key of photograph n, its stand-in from base, in
-; rectangle r and cut at o: its luma's UPM and its chroma's, each sized by
-; its pitch, as Linux's vc6_upm_size sizes them, and its LBM.
-(def photo_planned ((n Nv12) (base int) (r Rect) (o Origin) (key int) (b Beside) (taken (list Alloc)) (lb (list Alloc))) PiecePlan
+; rectangle r and cut at o, at opacity a and starting at fine within its
+; first pixel: its luma's UPM and its chroma's, each sized by its pitch, as
+; Linux's vc6_upm_size sizes them, and its LBM. A filtered one's is always
+; for the pixel more it fetches from within one, so that a pan needs as
+; many units at each step and keeps its own.
+(def photo_planned ((n Nv12) (base int) (r Rect) (o Origin) (a int) (fine Fine) (key int) (b Beside) (taken (list Alloc)) (lb (list Alloc))) PiecePlan
   (match (clear_got key (upm_for (.ys n)) (.upm b) (.vacated b) taken)
     ((NoUnits) (NoPiecePlan (upm_short)))
     ((NoHandle) (NoPiecePlan (handles_short)))
@@ -235,7 +252,7 @@
         ((NoUnits) (NoPiecePlan (upm_short)))
         ((NoHandle) (NoPiecePlan (handles_short)))
         ((Got ca)
-          (match (lbm_got key (lbm_for (.w r) (odd (.ox o))) (.lbm b) lb)
+          (match (lbm_got key (lbm_for (add (.w r) (if (fine_filtered fine) 1 0)) (odd (.ox o))) (.lbm b) lb)
             ((None) (NoPiecePlan (lbm_short)))
             ((Some la)
-              (PiecePlan (PlaneNv12 (yuv_plane n base r o ya ca (alloc_unit la))) (cons ya (cons ca (nil Alloc))) (cons la (nil Alloc))))))))))
+              (PiecePlan (PlaneNv12 (yuv_plane n base r o a fine ya ca (alloc_unit la))) (cons ya (cons ca (nil Alloc))) (cons la (nil Alloc))))))))))

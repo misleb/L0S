@@ -1,6 +1,6 @@
-; buffers.l0 -- hvs-show's buffers: buffer and nv12 taken in, checked,
-; cleaned out of the caches and mapped in the aperture; damage; forget; and
-; when pages a client shared are unmapped here and given up.
+; buffers.l0 -- hvs-show's buffers: buffer, premult and nv12 taken in,
+; checked, cleaned out of the caches and mapped in the aperture; damage;
+; forget; and when pages a client shared are unmapped here and given up.
 ;
 ; The pages of a buffer the driver keeps, or that a list the channel may
 ; still read names, are never unmapped. A buffer dropped leaves its pages
@@ -12,16 +12,35 @@
 
 ; ----------------------------------------------------------- taken in
 
-; buffer ID W H VA [PAGES [STRIDE]] from the client from: bw by bh pixels
-; at va here, its rows sd pixels apart, its pages those its rows fill, or
-; pages if more. Rows too many or too far apart to count are refused first,
-; so that no product of them wraps.
-(def show_shared ((v Show) (from int) (id int) (bw int) (bh int) (va int) (pages int) (sd int)) (Served Show)
+; What a buffer's pixels are: 4 bytes each, the fourth not read; the fourth
+; their alpha, the others multiplied by it already, which a stack blends
+; and layers do not; or an NV12 photograph's.
+(data Kind (KindPlain) (KindPremult) (KindPhoto Nv12))
+
+; What the pixels of the driver's buffer id are.
+(def show_kind ((v Show) (id int)) Kind
+  (match (map_get (.yuv v) id)
+    ((Some n) (KindPhoto n))
+    ((None) (if (map_has (.premult v) id) (KindPremult) (KindPlain)))))
+
+; premult ID W H VA N S from the client from, ns its numbers: a buffer
+; whose pixels are premultiplied. On a layout that does not list alpha it
+; is an unknown request.
+(def show_premult_asked ((v Show) (from int) (ns (list int))) (Served Show)
+  (if (show_can v "alpha")
+      (show_shared v from (nth ns 0) (nth ns 1) (nth ns 2) (nth ns 3) (nth ns 4) (nth ns 5) (KindPremult))
+      (show_refused_pages v "no request premult" (nth ns 3) (nth ns 4))))
+
+; buffer ID W H VA [PAGES [STRIDE]] from the client from, or premult's: bw
+; by bh pixels of kind at va here, its rows sd pixels apart, its pages
+; those its rows fill, or pages if more. Rows too many or too far apart to
+; count are refused first, so that no product of them wraps.
+(def show_shared ((v Show) (from int) (id int) (bw int) (bh int) (va int) (pages int) (sd int) (kind Kind)) (Served Show)
   (let why (show_buffer_refusal id bw bh sd)
     (if (or (gt sd (aperture_pages)) (gt bh (aperture_pages)))
         (show_refused v "a buffer is larger than the display can reach")
         (is_empty why)
-        (show_taken_in v from id (Buffer bw bh sd va (buffer_shared_pages sd bh pages) 0 (square)) (buffer_shared_pages sd bh 0) ((None Nv12)))
+        (show_taken_in v from id (Buffer bw bh sd va (buffer_shared_pages sd bh pages) 0 (square)) (buffer_shared_pages sd bh 0) kind)
         (show_refused_pages v why va (buffer_shared_pages sd bh pages)))))
 
 ; Why buffer id, bw by bh pixels with rows sd apart, cannot be shared, or
@@ -41,46 +60,46 @@
       (show_refused_words v "no request nv12" ws)
       (match (nv12_of ws)
         ((NoNv12 why) (show_refused_words v why ws))
-        ((Nv12Of b) (show_taken_in v from (.id b) (yuv_stand_in b 0) (.n b) (Some b))))))
+        ((Nv12Of b) (show_taken_in v from (.id b) (yuv_stand_in b 0) (.n b) (KindPhoto b))))))
 
-; Buffer b from the client from, to be kept as id, a photograph if y is,
-; the first clean of its pages those the HVS reads: found, or refused.
-(def show_taken_in ((v Show) (from int) (id int) (b Buffer) (clean int) (y (Option Nv12))) (Served Show)
+; Buffer b of kind from the client from, to be kept as id, the first clean
+; of its pages those the HVS reads: found, or refused.
+(def show_taken_in ((v Show) (from int) (id int) (b Buffer) (clean int) (kind Kind)) (Served Show)
   (if (not (pages_counted (.n b)))
       (show_refused v "a buffer's pages are from 1 to the aperture's")
       (match (page_addresses (.va b) (.n b))
         ((None) (show_refused_pages v "the buffer is not shared with the display" (.va b) (.n b)))
-        ((Some addrs) (show_mapped v from id b addrs clean y)))))
+        ((Some addrs) (show_mapped v from id b addrs clean kind)))))
 
 ; show_taken_in once b's pages are found, at addrs: cleaned, and given a
 ; place in the aperture, where they already are if another buffer is in
 ; the same pages.
-(def show_mapped ((v Show) (from int) (id int) (b Buffer) (addrs (array int)) (clean int) (y (Option Nv12))) (Served Show)
+(def show_mapped ((v Show) (from int) (id int) (b Buffer) (addrs (array int)) (clean int) (kind Kind)) (Served Show)
   (if (not (show_cleaned v (.va b) clean))
       (show_refused_pages v "the buffer's pages could not be cleaned out of the caches for the HVS" (.va b) (.n b))
       (match (aperture_mapped (.ap v) (.va b))
         ((Some m)
           (if (lt (.pages m) (.n b))
               (show_refused_pages v "the buffer's pages are already mapped, fewer of them" (.va b) (.n b))
-              (show_watched_buffer v from id (.addr b (aperture_address (.first m))) y)))
+              (show_watched_buffer v from id (.addr b (aperture_address (.first m))) kind)))
         ((None)
           (match v
-            ((Show hw w h bufs layers bg due by ap lists fk owed saved yuv since clients bench)
+            ((Show hw w h bufs screen bg due by ap lists fk owed saved yuv premult since tickets clients bench)
               (match (aperture_take ap (.va b) (.n b))
                 ((NoRoom) (show_refused_pages v "no room left in the IOMMU's aperture" (.va b) (.n b)))
                 ((Taken ap2 first)
                   (let e (match bench ((None) (ptes_written hw first addrs 0)) ((Some k) 0))
-                    (show_watched_buffer (Show hw w h bufs layers bg due by ap2 lists fk owed saved yuv since clients bench) from id (.addr b (aperture_address first)) y))))))))))
+                    (show_watched_buffer (Show hw w h bufs screen bg due by ap2 lists fk owed saved yuv premult since tickets clients bench) from id (.addr b (aperture_address first)) kind))))))))))
 
 ; show_mapped once b has its place: the client from watched, if it is not
 ; yet, so that its exit gives its pages up (clients.l0). If it cannot be,
 ; b is refused, as its pages might then never be.
-(def show_watched_buffer ((v Show) (from int) (id int) (b Buffer) (y (Option Nv12))) (Served Show)
+(def show_watched_buffer ((v Show) (from int) (id int) (b Buffer) (kind Kind)) (Served Show)
   (let c (.clients v)
     (if (or (lt (.port c) 0) (map_has (.watched c) from))
-        (show_buffer_kept v from id b y)
+        (show_buffer_kept v from id b kind)
         (match (proc_watch from (.port c))
-          ((Watched) (show_buffer_kept (.clients v (client_watched (.clients v) from)) from id b y))
+          ((Watched) (show_buffer_kept (.clients v (client_watched (.clients v) from)) from id b kind))
           ((WatchFull) (show_refused_pages v "hvs-show cannot watch this client" (.va b) (.n b)))
           ((WatchNoProc) (show_refused_pages v "the client has exited" (.va b) (.n b)))))))
 
@@ -88,33 +107,38 @@
 ; since its planes fetch from the old one, whose pages, if others, are
 ; left as a forgotten buffer's (show_pages_left). If it cannot be shown so,
 ; b is refused and the old one kept.
-(def show_buffer_kept ((v Show) (from int) (id int) (b Buffer) (y (Option Nv12))) (Served Show)
+(def show_buffer_kept ((v Show) (from int) (id int) (b Buffer) (kind Kind)) (Served Show)
   (let (was (map_get (.bufs v) id)
-        wasy (map_get (.yuv v) id)
-        shown (in_layers (.layers v) id)
-        v2 (show_buffer_put v id b y))
-    (match (if shown (show_layers_tried v2 (.layers v2)) (Tried v2))
+        waskind (show_kind v id)
+        shown (in_layers (show_layers v) id)
+        v2 (show_buffer_put v id b kind))
+    (match (if shown (show_screen_again v2) (Tried v2))
       ((TriedNo v3 why)
-        (show_refused_pages (match was ((None) (show_buffer_out v3 id)) ((Some old) (show_buffer_put v3 id old wasy))) why (.va b) (.n b)))
+        (show_refused_pages (match was ((None) (show_buffer_out v3 id)) ((Some old) (show_buffer_put v3 id old waskind))) why (.va b) (.n b)))
       ((Tried v3)
         (let v4 (.clients v3 (client_owning (.clients v3) from id))
           (served_ok (match was
                        ((None) v4)
                        ((Some old) (if (eq (.va old) (.va b)) v4 (show_pages_left v4 (.va old)))))))))))
 
-; The driver with b as id in its buffers, a photograph if y is.
-(def show_buffer_put ((v Show) (id int) (b Buffer) (y (Option Nv12))) Show
-  (let v2 (.bufs v (map_put (.bufs v) id b))
-    (match y
-      ((None) (.yuv v2 (map_remove (.yuv v2) id)))
-      ((Some n) (.yuv v2 (map_put (.yuv v2) id n))))))
+; The driver with b, of kind, as id in its buffers.
+(def show_buffer_put ((v Show) (id int) (b Buffer) (kind Kind)) Show
+  (let v2 (show_kind_out (.bufs v (map_put (.bufs v) id b)) id)
+    (match kind
+      ((KindPlain) v2)
+      ((KindPremult) (.premult v2 (map_put (.premult v2) id true)))
+      ((KindPhoto n) (.yuv v2 (map_put (.yuv v2) id n))))))
 
-; The driver with nothing kept of buffer id: not it, nor that it was a
-; photograph, nor whose it was.
+; The driver with buffer id's pixels plain.
+(def show_kind_out ((v Show) (id int)) Show
+  (let v2 (.yuv v (map_remove (.yuv v) id))
+    (.premult v2 (map_remove (.premult v2) id))))
+
+; The driver with nothing kept of buffer id: not it, nor its kind, nor
+; whose it was.
 (def show_buffer_out ((v Show) (id int)) Show
-  (let (v2 (.bufs v (map_remove (.bufs v) id))
-        v3 (.yuv v2 (map_remove (.yuv v2) id)))
-    (.clients v3 (client_without (.clients v3) id))))
+  (let v2 (show_kind_out (.bufs v (map_remove (.bufs v) id)) id)
+    (.clients v2 (client_without (.clients v2) id))))
 
 ; ----------------------------------------------------------- cleaned
 
@@ -174,7 +198,7 @@
   (match (map_get (.bufs v) id)
     ((None) (served_ok v))
     ((Some b)
-      (if (in_layers (.layers v) id)
+      (if (in_layers (show_layers v) id)
           (show_refused v (append "buffer " (append (digits id) " is in use")))
           (served_ok (show_pages_left (show_buffer_out v id) (.va b)))))))
 

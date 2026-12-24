@@ -524,9 +524,12 @@ registers `display` too, so it runs instead of `hvs`, never beside it:
 
 | Request | In `hvs-show` |
 |---|---|
-| `info` | `display W H scale S hz 0 can yuv background` on D0: no pointer, and the mode's rate not known. On C0 no `can`, and neither is served |
+| `info` | `display W H scale S hz 0 can stack alpha fine stackdone yuv background` on D0: no pointer, the mode's rate not known, and `stackdone` only where the driver has ends of frame to tell a ticket at. On C0 no `can`, and none of them is served |
 | `buffer`, `forget`, `damage`, `layers`, `frames` | as in `hvs` |
 | `nv12` | a photograph's planes fetched as they are, on D0 |
+| `stack`, `stackfine` | on D0: a layer's part is as large as the layer, as `resize` is not listed, and only an `nv12` buffer's can start within a pixel; any other is refused at an FX and FY but -1 -1 |
+| `premult` | on D0; shown by `layers`, such a buffer is as any other, its alpha not read |
+| `stackdone`, `stackfinedone` | on D0, one client at a time: while one waits for a ticket, another's screen is refused, `another numbered stack is on its way`, and so is its own to be told on another port. Its own `layers` or `stack` finishes its tickets |
 | `background` | written at the next end of frame, the latest asked by then, and told as a frame |
 | `shape`, `cursor`, `move`, `capture` | refused, `not served by hvs-show` |
 
@@ -542,6 +545,17 @@ It differs from `hvs` in what a client can see, and in how it plans:
   (`units.l0`), which can be more than one while the channel is not seen
   to take a list. Two such lists may share an allocation only if it is the
   same one, the same units and handle, and in the LBM the same layer's.
+- **What a stack wholly hides is not fetched**: a layer at opacity 4,095
+  of a buffer that is not premultiplied hides what is beneath it, and a
+  layer partly hidden is fetched whole. A layer at
+  opacity 0 is not fetched either, and both are held as any on the screen
+  (`stack.l0`).
+- **A ticket is told at the end of the frame that shows its list**
+  (`tickets.l0`), after that frame's own notice. A list carries the last
+  ticket given as it is written, so a screen never written is finished
+  with the next that is shown; a screen planned again as it was, for a
+  buffer given again, has the ticket it had. If the client's port is full
+  the notice is tried again at the next end of frame.
 - **A release is told once nothing reads the pages** the buffer was shown
   over, under any ID (`owed.l0`): two IDs over the same pages are released
   together, and an ID shown again before its release was told is not
@@ -549,7 +563,7 @@ It differs from `hvs` in what a client can see, and in how it plans:
 - **A client's exit gives up what it shared.** Each client that gives a
   buffer is watched (`proc_watch`). When it exits its layers leave the
   screen, the rest staying as they were, or the background alone if what
-  is left cannot be shown; and its pages are given up once no list reads
+  is left cannot be shown; its tickets are done with, and told no one; and its pages are given up once no list reads
   them. A buffer of a client that cannot be watched is refused.
 - **A buffer refused gives its pages back** if no other buffer has any of
   them and no list may read them, and the error then ends `; the pages
@@ -559,13 +573,14 @@ It differs from `hvs` in what a client can see, and in how it plans:
 
 **Its planes.** A photograph of 4-byte pixels is a plane as `hvs` makes it.
 An NV12 one is `nv12.l0`'s: its luma and its chroma each fetched from
-where the part shown starts (`yuv.l0`), 20 words. The same files say how a
-plane is seen through or scaled, tested on the host word by word, and no
-driver asks for that: `look.l0` gives a packed plane an alpha of its own,
-0 to 4,095, and pixels whose alpha is none, theirs, or multiplied in
-already, on C0 and D0; `nv12.l0` a photograph that starts within a pixel
-or is scaled either way, 24 words, its luma going through the HVS's
-filter too. Each scaling word's phase is where the middle of the first
+where the part shown starts (`yuv.l0`), 20 words. A stack's opacity is the
+plane's own alpha, 0 to 4,095: `look.l0` gives it to a packed plane, with
+pixels whose alpha is none, theirs, or, as a `premult` buffer's,
+multiplied in already, on C0 and D0. One that starts within a pixel is 24
+words, its luma going through the HVS's filter too, and it takes the line
+buffer of a pixel more at every step, so that a pan keeps its place there.
+`nv12.l0` can also scale a photograph either way, tested on the host word
+by word, which no request asks for. Each scaling word's phase is where the middle of the first
 pixel shown falls between two samples, worked out from the sizes.
 `scaler.l0` has the filter's kernel, a triangle, 11 words of list memory,
 which `hvs-show` writes in its last 11, and the line buffer a plane takes.
@@ -590,19 +605,23 @@ writes the second, and gives up what was shown, either way.
 
 ## Limits
 
-- **No driver places, fades or scales.** `hvs-show` lists `yuv` and
-  `background`, on D0 alone, and `virtio-gpu` and `hvs` none of the
-  abilities. One program, `showoff`, asks for the rest where a driver
-  lists them, and without them cuts from slide to slide
-  ([slideshow.md](slideshow.md#limits)); that side is tested on the host.
+- **Only `hvs-show` places and fades**, on D0 alone, and no driver
+  scales: `virtio-gpu` and `hvs` list none of the abilities. One program,
+  `showoff`, asks for them, and without them cuts from slide to slide
+  ([slideshow.md](slideshow.md#limits)).
 - **`hvs-show` has run on one Pi 5**, a D0, at 1920×1080, where it showed
-  photographs, NV12 and packed. No board has been seen to take its
-  fallback, the firmware's lists written over, nor
-  an NV12 photograph cut at an odd pixel, a 4K screen, or C0.
+  photographs, NV12 and packed, in cuts, fades, pushes and pans, with
+  captions. No board has been seen to take its fallback, the firmware's
+  lists written over, nor an NV12 photograph cut at an odd pixel, a 4K screen, or C0.
 - **The first list `hvs-show` writes over the firmware's** is the latest
   screen as it was planned, clear of the list pointed at and not of the
   one fetched, which may still be read: until the channel is seen to take
   it, the two may share line memory.
+- **Over the firmware's lists `hvs-show`'s tickets are less exact.** The
+  channel may move to a list as it is being written, so the first frame
+  told may have shown part of the screen before; and a ticket whose frame
+  ends while the driver waits for the next list is told an end of frame
+  late.
 - **Pages of `hvs-show`'s that two buffers have in part** are not always
   given up: if the buffer that had more of them is forgotten first, what
   the other does not have stays mapped until the driver ends.

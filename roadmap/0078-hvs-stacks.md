@@ -87,7 +87,7 @@ a pure file of its own, `units.l0`.
   plans beside one; `pi5/show`, the boot profile that starts it and
   `showoff`, and the Makefile's `PI5_ETC` to make a card of it; the e2e
   case with no HVS. On a Pi 5 the sample show plays, in cuts.
-- [ ] **Stacks**: `stack`, `premult`, `stackfine` and the numbered two,
+- [x] **Stacks**: `stack`, `premult`, `stackfine` and the numbered two,
   so fades, pushes, captions, pans, the slideshows screen and the menu.
   `tools/mkshow`'s show, which has fades, gains a push, a caption, a pan
   and a grid, which QEMU goes on showing as cuts. `pi5/show`'s inittab
@@ -99,6 +99,9 @@ a pure file of its own, `units.l0`.
   photograph's own size is watched for a jump, as step 1's phases are its
   own. A layer both made smaller and started within a pixel is past what a
   phase holds: refused, or its whole pixels put in its address.
+- [ ] **The way back**: the menu offers Back to Raspberry Pi OS only where
+  the card has a `tryboot.txt`, or says that it has none, rather than
+  restart a board that then boots nothing until its power is cut.
 
 ## Spec changes
 
@@ -178,3 +181,24 @@ a pure file of its own, `units.l0`.
   from the card, so a slide timed for less comes late. The player killed as
   it played, another started over it, with nothing warned of. Every list
   was taken by an end of frame: the fallback has still not run.
+- 2026-12-23: step 4's driver, its tests, the sample show's push, caption,
+  pan and grid, and the mailbox for the menu are in; the run on a Pi 5 is
+  left. `hvs` builds to the same bytes, so a ticket is not kept in its
+  `shown.l0`, whose changes carry none, but in `tickets.l0`, dated by the
+  same frames. The stack replaces no code of the layers: both become
+  pieces with a look, planned by one function.
+- 2026-12-23: step 4 ran on the same Pi 5: a card of `pi5/show` with five
+  shows of six photographs, from 608×1080 to 1920×1080 and pans' sources
+  up to 1920×3414, chosen on the slideshows screen, clean to the eye, with
+  nothing warned of. All 17 fades, 918 frames, and 10 pushes, 480 frames,
+  missed no refresh. Of 9 pans by 64ths, 4,425 frames, 4 held one frame a
+  refresh or two too long. Of the 23 slides that came by the clock, 22
+  came at most 50 ms after their time and one 816 ms, as a pan's source of
+  1920×3414 takes 4 s to read from the card and the slide before it lasted
+  4 s. Every list was taken by an end of frame. The menu opened over the
+  slideshows screen, and its Back to Raspberry Pi OS set the firmware's
+  flag and restarted the board; but the card had no `tryboot.txt`, so the
+  firmware went round the card and USB, and booted nothing until its power
+  was cut. Started again, the menu's box went to each choice and Power off
+  turned the board off. Closing the menu, and opening it over a show, are
+  still only the host's tests.
