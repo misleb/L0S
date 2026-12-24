@@ -1,0 +1,114 @@
+; requests.l0 -- hvs-show's requests: each read and passed to what serves
+; it, showing.l0 the layers, buffers.l0 the buffers and their damage; and,
+; served here, info, frames and background, and what is refused.
+
+; A request's body, its op and then its numbers, from the process from,
+; answered; and said as debug if it took long enough to hold a frame back
+; (watch.l0's slow_request). nv12, whose last two words are no numbers, is
+; read on its own.
+(def show_handle ((v Show) (from int) (body (list int))) (Served Show)
+  (match (request_numbers body)
+    ((ReqBad why)
+      (if (starts_with body "nv12 ") (show_nv12_asked v from (tail (split_spaces body))) (show_refused v why)))
+    ((ReqNums op ns)
+      (let (t0 (clock_ns)
+            r (show_requested v from op ns (length ns)))
+        (match (slow_request op ns (sub (clock_ns) t0))
+          ((None) r)
+          ((Some line) (let s (debug_as "hvs-show" line) r)))))))
+
+; Request op with its n numbers ns: a buffer's or the screen's, or else
+; the rest.
+(def show_requested ((v Show) (from int) (op (list int)) (ns (list int)) (n int)) (Served Show)
+  (if (and (eq op "buffer") (and (ge n 4) (le n 6))) (show_shared v from (nth ns 0) (nth ns 1) (nth ns 2) (nth ns 3) (buffer_pages_arg ns) (buffer_stride_arg ns))
+      (and (eq op "forget") (eq n 1)) (show_forgot v (nth ns 0))
+      (and (eq op "layers") (eq (mod n 4) 0)) (show_layers_as v (layers_of ns (nil Layer)))
+      (and (eq op "damage") (and (gt n 0) (eq (mod n 5) 0))) (show_damaged v ns)
+      (show_requested_other v op ns n)))
+
+; Request op with its n numbers ns: what the screen is, whom to tell of
+; it, and its background, where that is served; the desktop's own
+; requests, refused; or none it knows.
+(def show_requested_other ((v Show) (op (list int)) (ns (list int)) (n int)) (Served Show)
+  (if (and (eq op "info") (eq n 0)) (Served v (show_info_reply (.gen (.hw v)) (.w v) (.h v) (scale_of (.w v) (.h v) (boot_args))))
+      (and (eq op "frames") (eq n 1)) (show_frames_asked v (nth ns 0))
+      (and (eq op "background") (show_can v "background")) (show_background v ns)
+      (any_eq op (split_spaces "shape cursor move capture")) (show_refused v "not served by hvs-show")
+      (show_refused v (append "no request " op))))
+
+; A request refused for why, said as a warning too, since its client may
+; not say it: the driver as it was.
+(def show_refused ((v Show) (why (list int))) (Served Show)
+  (let w (warn_as "hvs-show" (append "refused: " why)) (served_error v why)))
+
+; ----------------------------------------------------------------- info
+
+; What hvs-show can do beyond the first requests on layout g, as info
+; lists it, and only what has been seen to work on a board: on D0, yuv and
+; background. On C0 neither is known to work, and neither is served.
+(def show_abilities ((g HvsGen)) (list (list int))
+  (match g
+    ((HvsD0) (split_spaces "yuv background"))
+    ((HvsC0) (nil (list int)))))
+
+; Whether v's layout can do what, one of show_abilities's words.
+(def show_can ((v Show) (what (list int))) bool
+  (any_eq what (show_abilities (.gen (.hw v)))))
+
+; info's answer on layout g for a screen w by h at scale s: no pointer of
+; its own, and the mode's rate, which it does not know, 0.
+(def show_info_reply ((g HvsGen) (w int) (h int) (s int)) (list int)
+  (info_reply_with w h false s 0 (show_abilities g)))
+
+; --------------------------------------------------------------- frames
+
+; frames PORT: port told, from now on, each frame that showed a change, at
+; its end, and each buffer released (frames.l0's frames_listening).
+(def show_frames_asked ((v Show) (port int)) (Served Show)
+  (if (lt port 0)
+      (show_refused v "frames takes a port")
+      (served_ok (show_frames_kept v (frames_listening (show_frames v) port)))))
+
+; ----------------------------------------------------------- background
+
+; background R G B: the color under every layer.
+(def show_background ((v Show) (ns (list int))) (Served Show)
+  (match (screen_color_of ns)
+    ((NoScreenColor why) (show_refused v why))
+    ((ScreenColor r g b) (served_ok (show_bg_asked v (show_bg_word r g b))))))
+
+; The background register's word for a color, 10 bits a part, green from
+; bit 20, blue from 10 and red from 0, as hvs.l0's bgnd_word has it: each
+; part's top bits repeated below it, so 255 is 1,023.
+(def show_bg_word ((r int) (g int) (b int)) int
+  (bit_or (bit_shl (show_bg_part g) 20) (bit_or (bit_shl (show_bg_part b) 10) (show_bg_part r))))
+
+; A color's part of 8 bits as 10.
+(def show_bg_part ((c int)) int (bit_or (bit_shl c 2) (bit_shr c 6)))
+
+; The driver with the background's word wd to be written: at the next end
+; of frame (show_bg_written), the latest asked by then, or if none comes
+; within 50 ms of the first asked, at an alarm (show_bg_overdue); with no
+; ends of frame, now. Nothing makes the write fall between frames.
+(def show_bg_asked ((v Show) (wd int)) Show
+  (let port (frames_port (show_frames v))
+    (if (lt port 0) (show_bg_written (.bg v wd))
+        (.bg_due v) (.bg v wd)
+        (let (by (add (clock_ns) (lists_wait_ns))
+              a (alarm_at port by))
+          (.bg_by (.bg_due (.bg v wd) true) by)))))
+
+; The background asked written, and the change noted: told at the end of
+; the frame after (shown.l0's list_frames), or with no ends of frame at
+; once. The bench keeps no register.
+(def show_bg_written ((v Show)) Show
+  (let (w (match (.bench v)
+            ((None) (region_set32 (.hvs (.hw v)) (disp_bgnd (.gen (.hw v)) (hdmi0_channel)) (.bg v)))
+            ((Some b) 0))
+        f (frames_changed_at (show_frames v) (show_status v) (list_frames)))
+    (.bg_due (show_frames_kept v f) false)))
+
+; The background asked written if it is past its time, as ends of frame
+; may have stopped.
+(def show_bg_overdue ((v Show)) Show
+  (if (and (.bg_due v) (ge (clock_ns) (.bg_by v))) (show_bg_written v) v))

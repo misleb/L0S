@@ -1,0 +1,102 @@
+; asked.l0 -- what hvs-show reads and answers of the display protocol
+; beyond what display_server.l0 has for every driver, purely: a
+; background's color, an NV12 buffer's numbers, and info's answer with
+; what the driver can do. It is here, not in display_server.l0, so that
+; hvs builds to the same bytes until the two drivers are one (roadmap
+; 0079).
+
+; ----------------------------------------------------------------- info
+
+; info's answer from a driver that says what it can do: the screen's
+; size, cursor if it moves a pointer itself, the scale, the mode's rate
+; in millihertz as hz, 0 if it does not know it, then can and what it can
+; do beyond the first requests (display.l0's words for them), and only what
+; it is known to serve on the hardware it runs on; no can for none.
+(def info_reply_with ((w int) (h int) (cursor bool) (s int) (mhz int) (can (list (list int)))) (list int)
+  (unwords
+    (cons "display"
+      (cons (digits w)
+        (cons (digits h)
+          (append (if cursor (cons "cursor" (nil (list int))) (nil (list int)))
+            (cons "scale" (cons (digits s) (cons "hz" (cons (digits mhz) (if (is_empty can) can (cons "can" can))))))))))))
+
+; ------------------------------------------------------------ background
+
+; The color the screen shows under every layer: red, green and blue,
+; each 0 to 255.
+(data ScreenColor (ScreenColor int int int) (NoScreenColor (list int)))
+
+; background R G B's numbers read, or why not.
+(def screen_color_of ((ns (list int))) ScreenColor
+  (if (not (eq (length ns) 3)) (NoScreenColor "a background is three numbers, red, green and blue")
+      (not (color_parts_ok ns)) (NoScreenColor "a color's parts are 0 to 255")
+      (ScreenColor (nth ns 0) (nth ns 1) (nth ns 2))))
+
+; Whether every one of ns is 0 to 255.
+(def color_parts_ok ((ns (list int))) bool
+  (if (is_empty ns) true
+      (or (lt (head ns) 0) (gt (head ns) 255)) false
+      (color_parts_ok (tail ns))))
+
+; ------------------------------------------------------------------ nv12
+
+; nv12 ID W H VA N YS CS COFF MATRIX RANGE: a photograph in YUV 4:2:0,
+; for a driver that lists yuv in info. Its luma, a byte a pixel, from
+; the first of the N pages shared at VA, rows YS bytes apart; its chroma,
+; a Cb and Cr byte for each two by two pixels, from byte COFF of the
+; same pages, rows CS bytes apart; read as BT.709, matrix 709, with
+; every byte's whole range, range full.
+
+; An nv12 buffer: its id, its width and height in pixels, where the
+; driver has its pages and how many, its luma's and chroma's row
+; pitches in bytes, and where its chroma starts in its pages.
+(data Nv12 (Nv12 (id int) (w int) (h int) (va int) (n int) (ys int) (cs int) (coff int)))
+
+; An nv12 request read, or why not.
+(data Nv12Asked (Nv12Of Nv12) (NoNv12 (list int)))
+
+; nv12's words, those after its op, read and checked: eight numbers,
+; then 709 and full, the only matrix and range served.
+(def nv12_of ((ws (list (list int)))) Nv12Asked
+  (if (not (eq (length ws) 10)) (NoNv12 "nv12 is ID W H VA N YS CS COFF MATRIX RANGE")
+      (not (eq (nth ws 8) "709")) (NoNv12 "an nv12 buffer's matrix is 709, BT.709's")
+      (not (eq (nth ws 9) "full")) (NoNv12 "an nv12 buffer's range is full, every byte's")
+      (match (word_numbers (take ws 8))
+        ((None) (NoNv12 "nv12's first eight arguments must be numbers"))
+        ((Some ns) (nv12_checked (Nv12 (nth ns 0) (nth ns 1) (nth ns 2) (nth ns 3) (nth ns 4) (nth ns 5) (nth ns 6) (nth ns 7)))))))
+
+; b, if nv12_refusal finds nothing wrong with it.
+(def nv12_checked ((b Nv12)) Nv12Asked
+  (let why (nv12_refusal b) (if (is_empty why) (Nv12Of b) (NoNv12 why))))
+
+; Why buffer b can be no nv12 buffer, or empty if it can: an id no
+; client has; a width or height odd, as 4:2:0 halves both, or past
+; 8192, the HVS's 13 bits; more pages than one buffer is given
+; (dma_limit); luma rows closer than the width or more than 4096 bytes
+; past it; chroma rows the same, or odd, which would split a pair; or
+; chroma that starts within the luma or ends past the pages. Each is
+; checked before the sums after it, which so stay far under 2^63.
+(def nv12_refusal ((b Nv12)) (list int)
+  (if (not (buffer_id_ok (.id b))) "a buffer's id is from 0 to 1000000"
+      (or (not (nv12_side_ok (.w b))) (not (nv12_side_ok (.h b)))) "an nv12 buffer's width and height are even, 2 to 8192"
+      (or (lt (.n b) 1) (gt (.n b) (dma_limit))) "an nv12 buffer is 1 to 16384 pages"
+      (nv12_pitch_out (.ys b) (.w b)) "an nv12 buffer's luma rows are W to W + 4096 bytes apart"
+      (or (nv12_pitch_out (.cs b) (.w b)) (eq (mod (.cs b) 2) 1)) "an nv12 buffer's chroma rows are an even W to W + 4096 bytes apart"
+      (lt (.coff b) (mul (.ys b) (.h b))) "an nv12 buffer's chroma starts after its luma, at YS times H or later"
+      (span_outside (.coff b) (mul (.cs b) (div (.h b) 2)) (mul (.n b) (page_size))) "an nv12 buffer's chroma ends past its pages"
+      ""))
+
+; Whether n is a side of an nv12 buffer: even, 2 to 8192.
+(def nv12_side_ok ((n int)) bool (and (ge n 2) (and (le n 8192) (eq (mod n 2) 0))))
+
+; Whether a pitch of p bytes is outside w to w + 4096, for a buffer w
+; pixels wide: each plane's tight row is w bytes, the luma's w of a byte
+; and the chroma's w / 2 pairs.
+(def nv12_pitch_out ((p int) (w int)) bool (or (lt p w) (gt p (add w 4096))))
+
+; Whether n pixels from at go past 0 to size, a buffer's width or height:
+; at checked against size first, then n against what is left, size less
+; at, so that no sum is made that could wrap past 2^63 and pass.
+(def span_outside ((at int) (n int) (size int)) bool
+  (if (or (lt at 0) (gt at size)) true
+      (gt n (sub size at))))

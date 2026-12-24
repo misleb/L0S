@@ -1,0 +1,292 @@
+; buffers.l0 -- hvs-show's buffers: buffer and nv12 taken in, checked,
+; cleaned out of the caches and mapped in the aperture; damage; forget; and
+; when pages a client shared are unmapped here and given up.
+;
+; The pages of a buffer the driver keeps, or that a list the channel may
+; still read names, are never unmapped. A buffer dropped leaves its pages
+; until neither is so. A buffer refused gives its pages back at once if
+; neither is so, and the reply says so: its client is told no more of
+; them. A client may name any pages it shared, one inside another
+; buffer's among them, so these rules go by ranges of pages, not by where
+; a buffer starts.
+
+; ----------------------------------------------------------- taken in
+
+; buffer ID W H VA [PAGES [STRIDE]] from the client from: bw by bh pixels
+; at va here, its rows sd pixels apart, its pages those its rows fill, or
+; pages if more. Rows too many or too far apart to count are refused first,
+; so that no product of them wraps.
+(def show_shared ((v Show) (from int) (id int) (bw int) (bh int) (va int) (pages int) (sd int)) (Served Show)
+  (let why (show_buffer_refusal id bw bh sd)
+    (if (or (gt sd (aperture_pages)) (gt bh (aperture_pages)))
+        (show_refused v "a buffer is larger than the display can reach")
+        (is_empty why)
+        (show_taken_in v from id (Buffer bw bh sd va (buffer_shared_pages sd bh pages) 0 (square)) (buffer_shared_pages sd bh 0) ((None Nv12)))
+        (show_refused_pages v why va (buffer_shared_pages sd bh pages)))))
+
+; Why buffer id, bw by bh pixels with rows sd apart, cannot be shared, or
+; "" if it can.
+(def show_buffer_refusal ((id int) (bw int) (bh int) (sd int)) (list int)
+  (if (or (lt bw 1) (or (lt bh 1) (lt sd bw))) "a buffer has no pixels, or its stride is less than its width"
+      (not (buffer_id_ok id)) "a buffer's id is from 0 to 1000000"
+      ""))
+
+; nv12 ID W H VA N YS CS COFF MATRIX RANGE from the client from, ws its
+; words after its op: a photograph (asked.l0's nv12_of), kept
+; with its stand-in (yuv.l0's yuv_stand_in), all its pages, luma and
+; chroma, cleaned and mapped as a buffer's are. On a layout that does not
+; list yuv it is an unknown request.
+(def show_nv12_asked ((v Show) (from int) (ws (list (list int)))) (Served Show)
+  (if (not (show_can v "yuv"))
+      (show_refused_words v "no request nv12" ws)
+      (match (nv12_of ws)
+        ((NoNv12 why) (show_refused_words v why ws))
+        ((Nv12Of b) (show_taken_in v from (.id b) (yuv_stand_in b 0) (.n b) (Some b))))))
+
+; Buffer b from the client from, to be kept as id, a photograph if y is,
+; the first clean of its pages those the HVS reads: found, or refused.
+(def show_taken_in ((v Show) (from int) (id int) (b Buffer) (clean int) (y (Option Nv12))) (Served Show)
+  (if (not (pages_counted (.n b)))
+      (show_refused v "a buffer's pages are from 1 to the aperture's")
+      (match (page_addresses (.va b) (.n b))
+        ((None) (show_refused_pages v "the buffer is not shared with the display" (.va b) (.n b)))
+        ((Some addrs) (show_mapped v from id b addrs clean y)))))
+
+; show_taken_in once b's pages are found, at addrs: cleaned, and given a
+; place in the aperture, where they already are if another buffer is in
+; the same pages.
+(def show_mapped ((v Show) (from int) (id int) (b Buffer) (addrs (array int)) (clean int) (y (Option Nv12))) (Served Show)
+  (if (not (show_cleaned v (.va b) clean))
+      (show_refused_pages v "the buffer's pages could not be cleaned out of the caches for the HVS" (.va b) (.n b))
+      (match (aperture_mapped (.ap v) (.va b))
+        ((Some m)
+          (if (lt (.pages m) (.n b))
+              (show_refused_pages v "the buffer's pages are already mapped, fewer of them" (.va b) (.n b))
+              (show_watched_buffer v from id (.addr b (aperture_address (.first m))) y)))
+        ((None)
+          (match v
+            ((Show hw w h bufs layers bg due by ap lists fk owed saved yuv since clients bench)
+              (match (aperture_take ap (.va b) (.n b))
+                ((NoRoom) (show_refused_pages v "no room left in the IOMMU's aperture" (.va b) (.n b)))
+                ((Taken ap2 first)
+                  (let e (match bench ((None) (ptes_written hw first addrs 0)) ((Some k) 0))
+                    (show_watched_buffer (Show hw w h bufs layers bg due by ap2 lists fk owed saved yuv since clients bench) from id (.addr b (aperture_address first)) y))))))))))
+
+; show_mapped once b has its place: the client from watched, if it is not
+; yet, so that its exit gives its pages up (clients.l0). If it cannot be,
+; b is refused, as its pages might then never be.
+(def show_watched_buffer ((v Show) (from int) (id int) (b Buffer) (y (Option Nv12))) (Served Show)
+  (let c (.clients v)
+    (if (or (lt (.port c) 0) (map_has (.watched c) from))
+        (show_buffer_kept v from id b y)
+        (match (proc_watch from (.port c))
+          ((Watched) (show_buffer_kept (.clients v (client_watched (.clients v) from)) from id b y))
+          ((WatchFull) (show_refused_pages v "hvs-show cannot watch this client" (.va b) (.n b)))
+          ((WatchNoProc) (show_refused_pages v "the client has exited" (.va b) (.n b)))))))
+
+; Buffer b kept as id, from's. If the screen shows id, it is shown again,
+; since its planes fetch from the old one, whose pages, if others, are
+; left as a forgotten buffer's (show_pages_left). If it cannot be shown so,
+; b is refused and the old one kept.
+(def show_buffer_kept ((v Show) (from int) (id int) (b Buffer) (y (Option Nv12))) (Served Show)
+  (let (was (map_get (.bufs v) id)
+        wasy (map_get (.yuv v) id)
+        shown (in_layers (.layers v) id)
+        v2 (show_buffer_put v id b y))
+    (match (if shown (show_layers_tried v2 (.layers v2)) (Tried v2))
+      ((TriedNo v3 why)
+        (show_refused_pages (match was ((None) (show_buffer_out v3 id)) ((Some old) (show_buffer_put v3 id old wasy))) why (.va b) (.n b)))
+      ((Tried v3)
+        (let v4 (.clients v3 (client_owning (.clients v3) from id))
+          (served_ok (match was
+                       ((None) v4)
+                       ((Some old) (if (eq (.va old) (.va b)) v4 (show_pages_left v4 (.va old)))))))))))
+
+; The driver with b as id in its buffers, a photograph if y is.
+(def show_buffer_put ((v Show) (id int) (b Buffer) (y (Option Nv12))) Show
+  (let v2 (.bufs v (map_put (.bufs v) id b))
+    (match y
+      ((None) (.yuv v2 (map_remove (.yuv v2) id)))
+      ((Some n) (.yuv v2 (map_put (.yuv v2) id n))))))
+
+; The driver with nothing kept of buffer id: not it, nor that it was a
+; photograph, nor whose it was.
+(def show_buffer_out ((v Show) (id int)) Show
+  (let (v2 (.bufs v (map_remove (.bufs v) id))
+        v3 (.yuv v2 (map_remove (.yuv v2) id)))
+    (.clients v3 (client_without (.clients v3) id))))
+
+; ----------------------------------------------------------- cleaned
+
+; Whether n pages from va were cleaned out of the caches for the HVS to
+; read (dma_sync, whose answer bringup.l0's dma_synced leaves); none to
+; clean is cleaned. On the bench, as it says.
+(def show_cleaned ((v Show) (va int) (n int)) bool
+  (or (le n 0)
+      (match (.bench v)
+        ((Some b) (.cleaned b))
+        ((None) (match (dma_sync va n 1) ((DmaSynced k) true) ((DmaSyncDenied) false) ((DmaSyncBad) false))))))
+
+; damage ID X Y W H ...: the HVS reads the buffers every frame, so each
+; rectangle's rows need only be cleaned out of the caches for it to read
+; what the client wrote, a photograph's in its luma and its chroma both.
+; The change is noted, shown two frames on (shown.l0's damage_frames), from
+; STATUS read once all are cleaned. Refused, and the change not noted, at
+; the first buffer that is not the driver's or whose rows cannot be
+; cleaned; those before it are cleaned.
+(def show_damaged ((v Show) (ns (list int))) (Served Show)
+  (if (is_empty ns)
+      (served_ok (show_frames_kept v (frames_changed_at (show_frames v) (show_status v) (damage_frames))))
+      (match (map_get (.bufs v) (head ns))
+        ((None) (show_refused v (append "no buffer " (digits (head ns)))))
+        ((Some b)
+          (if (show_pages_cleaned v (.va b) (show_rows_pages v (head ns) b (nth ns 2) (nth ns 4)))
+              (show_damaged v (drop_n ns 5))
+              (show_refused v (append "buffer " (append (digits (head ns)) "'s rows could not be cleaned out of the caches for the HVS"))))))))
+
+; The pages that rows y up to y + n of buffer id, b, are in.
+(def show_rows_pages ((v Show) (id int) (b Buffer) (y int) (n int)) (list RowPages)
+  (match (map_get (.yuv v) id)
+    ((Some p) (yuv_rows_pages p y n))
+    ((None) (cons (packed_rows_pages b y n) (nil RowPages)))))
+
+; The pages of a packed buffer b that rows y up to y + n are in, those it
+; has; none if it has none of those rows.
+(def packed_rows_pages ((b Buffer) (y int) (n int)) RowPages
+  (let (y0 (max y 0)
+        y1 (min (add y n) (.bh b))
+        row (mul (.sd b) 4))
+    (if (le y1 y0) (RowPages 0 0) (bytes_pages 0 (mul y0 row) (mul y1 row) (.n b)))))
+
+; Whether each of rs, pages of a buffer at va, was cleaned out of the
+; caches.
+(def show_pages_cleaned ((v Show) (va int) (rs (list RowPages))) bool
+  (if (is_empty rs) true
+      (show_cleaned v (add va (mul (.first (head rs)) (page_size))) (.n (head rs))) (show_pages_cleaned v va (tail rs))
+      false))
+
+; --------------------------------------------------------- forgotten
+
+; forget ID: the buffer dropped, and its pages left (show_pages_left).
+; Refused while it is in the layers asked. The reply does not wait for the
+; screen asked to be shown.
+(def show_forgot ((v Show) (id int)) (Served Show)
+  (match (map_get (.bufs v) id)
+    ((None) (served_ok v))
+    ((Some b)
+      (if (in_layers (.layers v) id)
+          (show_refused v (append "buffer " (append (digits id) " is in use")))
+          (served_ok (show_pages_left (show_buffer_out v id) (.va b)))))))
+
+; The pages at va, which a buffer has left: given up at once if no buffer
+; is in them and no list that may still be read names them; else, with no
+; buffer in them, once none does (pending.l0's lists_forgot).
+(def show_pages_left ((v Show) (va int)) Show
+  (let held (show_bufs_vas v)
+    (show_stepped v (lists_forgot (.lists v) va held))))
+
+; Where each of the driver's buffers' pages are.
+(def show_bufs_vas ((v Show)) (list int) (show_vas_onto (map_values (.bufs v)) (nil int)))
+
+; Where each of bs's pages are, onto acc.
+(def show_vas_onto ((bs (list Buffer)) (acc (list int))) (list int)
+  (if (is_empty bs) acc (show_vas_onto (tail bs) (cons (.va (head bs)) acc))))
+
+; The pages layers ls's buffers over bufs are in, onto acc.
+(def show_layers_vas ((ls (list Layer)) (bufs (Map int Buffer)) (acc (list int))) (list int)
+  (if (is_empty ls)
+      acc
+      (show_layers_vas (tail ls) bufs (match (map_get bufs (.id (head ls))) ((None) acc) ((Some b) (cons (.va b) acc))))))
+
+; The pages at each of vas, which no list reads, given up, but for those
+; another buffer is in part of (show_pages_ended).
+(def show_given_up ((v Show) (vas (list int))) Show
+  (if (is_empty vas)
+      v
+      (match (show_pages_ended v (head vas) 0) ((Ended v2 back) (show_given_up v2 (tail vas))))))
+
+; -------------------------------------------------------- given back
+
+; A driver with some pages dealt with, and whether they were given up.
+(data Ended (Ended (v Show) (back bool)))
+
+; The n pages at va, or as many as the aperture has mapped there if more,
+; which nothing that starts at va needs any longer: unmapped from the
+; aperture and here, if no buffer has any of them and no list that may
+; still be read names a mapping that does. If one does, only the
+; aperture's place at va is given up, and only if no list names it and no
+; buffer starts there; the pages stay mapped here.
+(def show_pages_ended ((v Show) (va int) (n int)) Ended
+  (let (pages (match (aperture_mapped (.ap v) va) ((None) n) ((Some m) (max n (.pages m))))
+        bufs (map_values (.bufs v))
+        reading (lists_reading (.lists v)))
+    (if (pages_free bufs (.ap v) reading va pages)
+        (let (v2 (show_aperture_given v va)
+              back (match (show_unmapped v2 va pages) ((ShmUnmapped) true) ((ShmUnmapNotYours) false) ((ShmUnmapTooMany) false)))
+          (Ended v2 back))
+        (or (any_eq va reading) (any_eq va (show_vas_onto bufs (nil int)))) (Ended v false)
+        (Ended (show_aperture_given v va) false))))
+
+; Whether no page of the n at va is one of bs's or in a mapping of ap whose
+; first page reading names. No pages are free.
+(def pages_free ((bs (list Buffer)) (ap Aperture) (reading (list int)) (va int) (n int)) bool
+  (and (not (buffers_meet bs va n)) (not (mappings_meet ap reading va n))))
+
+; Whether any of bs has a page of the n at va.
+(def buffers_meet ((bs (list Buffer)) (va int) (n int)) bool
+  (if (is_empty bs) false
+      (pages_meet va n (.va (head bs)) (.n (head bs))) true
+      (buffers_meet (tail bs) va n)))
+
+; Whether a mapping of ap that reading names, by its first page, has a page
+; of the n at va, whether or not a buffer is still kept there.
+(def mappings_meet ((ap Aperture) (reading (list int)) (va int) (n int)) bool
+  (if (is_empty reading) false
+      (match (aperture_mapped ap (head reading)) ((None) false) ((Some m) (pages_meet va n (head reading) (.pages m)))) true
+      (mappings_meet ap (tail reading) va n)))
+
+; Whether the n pages at va and the n2 at va2 share one.
+(def pages_meet ((va int) (n int) (va2 int) (n2 int)) bool
+  (and (and (gt n 0) (gt n2 0))
+       (and (lt va (add va2 (mul n2 (page_size)))) (lt va2 (add va (mul n (page_size)))))))
+
+; The driver with the aperture's place for the pages at va given up, if
+; they have one, its entries in the IOMMU's tables cleared but on the
+; bench.
+(def show_aperture_given ((v Show) (va int)) Show
+  (match (aperture_mapped (.ap v) va)
+    ((None) v)
+    ((Some m)
+      (let c (match (.bench v) ((None) (ptes_cleared (.hw v) (.first m) (.pages m) 0)) ((Some k) 0))
+        (.ap v (aperture_give (.ap v) va))))))
+
+; n pages at va unmapped here; on the bench, given up if it says they are
+; this process's to give.
+(def show_unmapped ((v Show) (va int) (n int)) ShmUnmap
+  (if (match (.bench v) ((None) false) ((Some b) (.unmap b))) (ShmUnmapped) (shm_unmap va n)))
+
+; A buffer refused for why, of the n pages at va: given back if they may
+; be (show_pages_ended), and the reply then says so. Pages a list may
+; still read are given up once none does (show_pages_left). A count that
+; is none, or past the aperture's, gives back nothing.
+(def show_refused_pages ((v Show) (why (list int)) (va int) (n int)) (Served Show)
+  (if (not (pages_counted n))
+      (show_refused v why)
+      (match (show_pages_ended v va n)
+        ((Ended v2 back)
+          (if back
+              (show_refused v2 (append why "; the pages were given back"))
+              (any_eq va (lists_reading (.lists v2))) (show_refused (show_pages_left v2 va) why)
+              (show_refused v2 why))))))
+
+; show_refused_pages for a request whose words after its op are ws, which
+; names its pages by its fourth and fifth, if those are numbers; else
+; refused for why.
+(def show_refused_words ((v Show) (why (list int)) (ws (list (list int)))) (Served Show)
+  (match (word_numbers (take ws 5))
+    ((None) (show_refused v why))
+    ((Some ns) (if (lt (length ns) 5) (show_refused v why) (show_refused_pages v why (nth ns 3) (nth ns 4))))))
+
+; Whether n is a count of pages a request may give: 1 to the aperture's,
+; so that no sum of pages wraps.
+(def pages_counted ((n int)) bool (and (ge n 1) (le n (aperture_pages))))

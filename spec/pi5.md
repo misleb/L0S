@@ -98,6 +98,27 @@ which `gem` does ([network.md](network.md)); and 2026-10-30's
 bootloader narrows RP1's DMA window on either boot, which `rp1_up`
 widens again (below).
 
+### A card that plays a slideshow
+
+```
+make pi5-card PI5_ETC=pi5/show
+```
+
+makes the same card with [pi5/show](../pi5/show/inittab) as its `/etc` in
+place of `pi5/etc`: the first stage is the same, and the second is `sh` on
+the console, `rtc clock`, [`hvs-show`](display.md#photographs-hvs-show) in
+place of `hvs`, and `showoff` ([slideshow.md](slideshow.md)), which plays
+the show bundle in the folder `showoff` on a volume named `SHOW`, waited
+for up to 20 s. That can be the card's own FAT32 partition, named `SHOW`,
+with the folder beside the boot files; `tools/mkshow DIR` makes a sample
+one, whose first slide waits for a key. There is no desktop, sound or
+network. The serial line is the shell's, so the player takes keys from a
+USB keyboard or a remote alone, and once it ends `run showoff DIR` plays
+another. `PI5_ETC` goes with the other `pi5-` targets too, but
+`make release`, whose system volume is the desktop's.
+
+### Other ways to boot
+
 **From the proxy.** Netbooted, with a card of a FAT32 `bootfs` and L0FS
 `System` and `data` volumes made in Disks, the Installer, or
 `install --net fresh --boot bootfs --boot-order sd,net System`, does

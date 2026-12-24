@@ -41,7 +41,8 @@ one: `stack.l0`, a stack planned as planes, `yuv.l0`, NV12 photographs,
 and `owed.l0`, the releases owed, all three pure; `buffers.l0` and
 `clients.l0`; and the front end, `hvs-show.l0`. That last is 1,158 lines
 in three sections, serving, requests and showing, and comes in as a file
-for each.
+for each. The line memory's planning, for photographs of either kind, is
+a pure file of its own, `units.l0`.
 
 ## Done when
 
@@ -79,7 +80,7 @@ for each.
   seen on the first. No board has yet been seen to take that path, so its
   tests are the host's. `hvs` has the same two faults, and keeps them
   until 0079.
-- [ ] **Photographs**: `hvs-show`, in its modules, serving `info`,
+- [x] **Photographs**: `hvs-show`, in its modules, serving `info`,
   `buffer`, `forget`, `damage`, `frames`, `layers`, `background` and
   `nv12`, its releases, and what a client's exit gives up; its own UPM,
   planned clear of every list the channel may still read, where `hvs`
@@ -89,7 +90,9 @@ for each.
 - [ ] **Stacks**: `stack`, `premult`, `stackfine` and the numbered two,
   so fades, pushes, captions, pans, the slideshows screen and the menu.
   `tools/mkshow`'s show, which has fades, gains a push, a caption, a pan
-  and a grid, which QEMU goes on showing as cuts. Run on a Pi 5.
+  and a grid, which QEMU goes on showing as cuts. `pi5/show`'s inittab
+  gains `dev /bin/showoff`, for the mailbox the menu asks for Raspberry
+  Pi OS through. Run on a Pi 5.
 - [ ] **Scaling**: `resize`, an NV12 layer from 2/3 to twice its size,
   listed without `hvs-show.resize=try`, the boot argument it has now; the
   sample show gains a zoom. Run on a Pi 5, where a zoom through a
@@ -157,3 +160,21 @@ for each.
   not go through `pending.l0`'s steps, which would take the old list as
   taken; that needs a test of the whole driver. The dating has run on a Pi 5 as first written, not yet as
   it is here; step 3 runs it.
+- 2026-12-23: step 3's driver, its tests, `pi5/show` and the boot case are
+  in. `hvs`
+  builds to the same bytes. Three things are otherwise than in the driver
+  that ran before. A screen is shown whole or refused: that one left out a
+  packed photograph that did not fit and showed the rest, but a stack or
+  an NV12 photograph only whole. An exited client's buffers are dropped at
+  once, and only their pages wait for the lists: they were kept by number
+  until then, so a new client's buffer of the same number would have been
+  dropped in their place. And a background waiting for an end of frame is
+  written too if the wait for a list outlasts its alarm.
+- 2026-12-23: step 3 ran on a Pi 5, a D0, at 1920×1080: a card of
+  `pi5/show` played the sample show, NV12 and packed, clean to the eye, 44
+  slides, with nothing warned of. Of the 32 not asked by a key, 31 came at
+  most 33 ms after their time, and one 566 ms, while two damaged files were
+  read for the first time. A photograph of 1920×1080 takes 1.2 s to read
+  from the card, so a slide timed for less comes late. The player killed as
+  it played, another started over it, with nothing warned of. Every list
+  was taken by an end of frame: the fallback has still not run.

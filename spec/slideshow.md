@@ -9,8 +9,11 @@ as raw pixels, so nothing is decoded or scaled here.
 
 It is a command, not an app of the desktop. It has no window, and is the
 display driver's one client, so it runs in place of `wm`, never beside
-it. No inittab of the demo or of the Pi 5 starts it. `make showoff` boots
-it on QEMU with a sample show ([below](#the-sample-show)).
+it. `make showoff` boots it on QEMU with a sample show
+([below](#the-sample-show)), and a card made with `PI5_ETC=pi5/show` plays
+one on a Raspberry Pi 5, over `hvs-show`
+([pi5.md](pi5.md#a-card-that-plays-a-slideshow)). The desktop's inittabs
+do not start it.
 
 ## The bundle
 
@@ -192,8 +195,14 @@ many. The five others go round until Q. `tests/showoff.sh`
 
 - **On QEMU slides are cut**, with no captions, pans, slideshows screen or
   menu, and on black whatever `background` says: `virtio-gpu` lists none
-  of the abilities they need, and no other driver here lists them yet.
-  What is asked of a driver that does is tested on the host.
+  of the abilities they need.
+- **On a Pi 5 slides are cut too**, with no captions, pans, slideshows
+  screen or menu: `hvs-show` lists `yuv` and `background` alone, so an
+  NV12 photograph goes to the screen as it is, on the show's color. What
+  is asked of a driver that lists the rest is tested on the host.
+- **A photograph of 1920×1080 takes some 1.2 s to read from a Pi 5's
+  card**, so a slide there timed for less comes late. The others came at
+  most 33 ms after their time, but for one after damaged files.
 - **A photograph of 1920×1080, 3 MB, takes some 7 s to read on QEMU**, so
   slides there come later than their times. The player says how much.
 - **No start on a screen 4096 wide by 2160** where the driver has no

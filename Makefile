@@ -42,7 +42,8 @@
 #                    Pi 5, every program with pi5/etc, its device trees,
 #                    and what l0 card writes for its SD card's boot
 #                    partition. PI5_RAM_GB=N for a board of more than
-#                    2 GB, here and for pi5-netboot
+#                    2 GB, here and for pi5-netboot; PI5_ETC=pi5/show
+#                    for one that plays a slideshow (spec/pi5.md)
 #   make pi5-release-card  build/pi5-release-card: the same, but its
 #                    initramfs only the first stage, what mounts the
 #                    system volume (make pi5-stage1), as the release has
@@ -398,6 +399,10 @@ PNGREAD    := $(INFLATE) user/lib/format/png_read.l0
 
 LIBS_virtio-gpu := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER)
 LIBS_hvs        := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER) $(MAILBOX)
+# hvs-show's front end over hvs's files: every one but the desktop's front
+# end, hvs.l0 and capture.l0, and main.l0.
+HVS_HW          := $(filter-out %_test.l0 %/hvs.l0 %/capture.l0 %/main.l0,$(sort $(wildcard user/sbin/hvs/*.l0)))
+LIBS_hvs-show   := $(LIBS_hvs) $(HVS_HW)
 LIBS_virtio-input := $(VIRTIO) $(KEYMAP)
 LIBS_pcie       := $(PCILIB)
 LIBS_xhci       := $(USBLIB) $(PCILIB) $(RP1)
@@ -1312,8 +1317,8 @@ demo-system: sysdisk
 	  tools/qemu-boot.sh $(BUILD)/initramfs.cpio; echo "L0S stopped, status $$?"
 
 # The Raspberry Pi 5, which nothing here can boot: the kernel built for
-# it, its initramfs, every program with pi5/etc, and the files its SD
-# card's boot partition needs, in build/pi5-card: the board's device
+# it, its initramfs, every program with pi5/etc (or PI5_ETC), and the
+# files its SD card's boot partition needs, in build/pi5-card: the board's device
 # trees (below), and what l0 card writes, the image, config.txt,
 # cmdline.txt (the boot arguments PI5_ARGS, as debug or root=UUID) and the
 # initramfs. The firmware itself is in the Pi 5's EEPROM, so copied onto
@@ -1335,7 +1340,9 @@ PI5_ARGS            ?=
 # Lines added to config.txt after l0 card's, as PI5_CONFIG=uart_2ndstage=1,
 # the firmware's own log on the debug UART.
 PI5_CONFIG          ?=
-# Programs of pi5/etc/inittab's start lines left out of this build, as
+# The /etc of this build: pi5/etc, the desktop, or pi5/show, a slideshow.
+PI5_ETC             ?= pi5/etc
+# Programs of its inittab's and system's start lines left out, as
 # PI5_NO="/sbin/hvs /sbin/gem".
 PI5_NO              ?=
 PI5_RAM_GB          ?= 2
@@ -1392,7 +1399,7 @@ endif
 # it names none. The device trees go in first, so that l0 card finds
 # them there and does not say the card lacks them.
 pi5-initramfs: images root $(ETC_DEPS) $(CHIME) $(BUILD)/kernel-pi5.img $(PI5_DTBS)
-	rm -rf $(BUILD)/pi5-etc && cp -R pi5/etc $(BUILD)/pi5-etc && cp $(CHIME) $(BUILD)/pi5-etc/chime.wav
+	rm -rf $(BUILD)/pi5-etc && cp -R $(PI5_ETC) $(BUILD)/pi5-etc && cp $(CHIME) $(BUILD)/pi5-etc/chime.wav
 	@for p in $(PI5_NO); do for f in inittab system; do grep -v "^start $$p\( \|$$\)" $(BUILD)/pi5-etc/$$f > $(BUILD)/pi5-etc/$$f.new; mv $(BUILD)/pi5-etc/$$f.new $(BUILD)/pi5-etc/$$f; done; echo "pi5-initramfs: not starting $$p"; done
 	$(call stage_etc,$(BUILD)/pi5-etc)
 	@$(call stage_agent,$(BUILD)/pi5-etc)
