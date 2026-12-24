@@ -11,7 +11,7 @@ initramfs, so that the Makefile finds it there:
 | `user/apps/NAME` | an app, with its bundle's source `APP.app/` beside it: `vt`, `procmon`, `widgets`, `disks`, `files`, `todo` (see [Apps](boot.md#apps)) | `/Applications/APP.app/NAME` |
 
 A program may have more files of its own, each with its tests beside it,
-as `sh` has `files.l0`, `wm` `launcher.l0` and `launching.l0`, `audio` `mixer.l0` and `settings.l0`, `files` `fsview.l0`, `inet` `packet.l0`, `segment.l0`, `tcp.l0`, `tcpstack.l0`, `dhcp.l0` and `lease.l0`, `pcie` `cfg.l0`, `virtio-gpu` `flight.l0`, `sdhci` `sd.l0`, `usb-hid` `hid.l0`, `rtc` `firmware.l0` and `zone.l0`, `hvs` `bringup.l0`, `regs.l0`, `plane.l0`, `pieces.l0`, `corners.l0`, `iommu.l0`, `fw.l0`, `frames.l0`, `shown.l0`, `pending.l0` and `watch.l0`, `hdmi-audio` `mai.l0`, `iec958.l0` and `dma40.l0`, `gem` `regs.l0` and `phy.l0`, and `xhci` `trb.l0`, `ring.l0`, `ctx.l0`, `port.l0`, `regs.l0`, `core.l0`, `bus.l0` and `dwc3.l0`:
+as `sh` has `files.l0`, `wm` `launcher.l0` and `launching.l0`, `audio` `mixer.l0` and `settings.l0`, `files` `fsview.l0`, `inet` `packet.l0`, `segment.l0`, `tcp.l0`, `tcpstack.l0`, `dhcp.l0` and `lease.l0`, `pcie` `cfg.l0`, `virtio-gpu` `flight.l0`, `sdhci` `sd.l0`, `usb-hid` `hid.l0`, `rtc` `firmware.l0` and `zone.l0`, `hvs` `bringup.l0`, `regs.l0`, `plane.l0`, `pieces.l0`, `corners.l0`, `iommu.l0`, `fw.l0`, `frames.l0`, `shown.l0`, `pending.l0`, `watch.l0`, `look.l0`, `nv12.l0`, `scaler.l0` and `matrix.l0`, `hdmi-audio` `mai.l0`, `iec958.l0` and `dma40.l0`, `gem` `regs.l0` and `phy.l0`, and `xhci` `trb.l0`, `ring.l0`, `ctx.l0`, `port.l0`, `regs.l0`, `core.l0`, `bus.l0` and `dwc3.l0`:
 every `.l0` in its directory is part of it.
 
 | Program | What it does |
