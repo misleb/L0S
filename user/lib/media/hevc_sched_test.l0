@@ -1,0 +1,539 @@
+; hevc_sched_test.l0 -- tests of the HEVC decoder's two phases,
+; scheduled.
+
+; An IDR; an I picture that is not one, as x265 puts at a scene cut;
+; and a P frame referring to the frames refs.
+(def i_frame ((id int)) HevcFrame (HevcFrame id true (nil int)))
+(def cut_frame ((id int)) HevcFrame (HevcFrame id false (nil int)))
+(def p_frame ((id int) (refs (list int))) HevcFrame (HevcFrame id false refs))
+
+; One number as a list.
+(def one ((n int)) (list int) (cons n (nil int)))
+
+; The driver woken at time now with phase 1's latch set, ended as e.
+(def p1_done ((s HevcSched) (e HevcP1End) (now int)) HevcStep (hevc_reconciled s (HevcSeen (Some e) false) now))
+
+; The same with phase 2's latch set.
+(def p2_done ((s HevcSched) (now int)) HevcStep (hevc_reconciled s (HevcSeen ((None HevcP1End)) true) now))
+
+; The same with neither set.
+(def woken ((s HevcSched) (now int)) HevcStep (hevc_reconciled s (HevcSeen ((None HevcP1End)) false) now))
+
+; An action as text: p1 SET FRAME, p2 SET FRAME, decoded FRAME, failed
+; FRAME: WHY, full FRAME, dropped FRAME, stuck, drained, stray PHASE.
+(def act_text ((a HevcAct)) (list int)
+  (match a
+    ((HevcStartP1 k f) (append "p1 " (append (digits k) (append " " (digits f)))))
+    ((HevcStartP2 k f) (append "p2 " (append (digits k) (append " " (digits f)))))
+    ((HevcDecoded f) (append "decoded " (digits f)))
+    ((HevcFailed f why) (append "failed " (append (digits f) (append ": " why))))
+    ((HevcFull f) (append "full " (digits f)))
+    ((HevcDropped f) (append "dropped " (digits f)))
+    ((HevcStuck) "stuck")
+    ((HevcDrained) "drained")
+    ((HevcStray p) (append "stray " (digits p)))))
+
+; Actions as text, "; " between.
+(def acts_text ((as (list HevcAct))) (list int)
+  (if (is_empty as)
+      ""
+      (if (is_empty (tail as)) (act_text (head as)) (append (act_text (head as)) (append "; " (acts_text (tail as)))))))
+
+; A step's actions as text.
+(def step_text ((st HevcStep)) (list int)
+  (match st ((HevcStep s as) (acts_text as))))
+
+; A step's scheduler.
+(def after ((st HevcStep)) HevcSched
+  (match st ((HevcStep s as) s)))
+
+; A new scheduler, with nothing to do.
+(def test_new () int
+  (add (check_int "credits" (.credits (hevc_sched_new)) 3)
+       (check_int "free set" (hevc_free_set (.sets (hevc_sched_new)) 0) 0)))
+
+; An IDR queued starts phase 1 at once, on set 0.
+(def test_first_frame () int
+  (check_str "acts" (step_text (hevc_queued (hevc_sched_new) (i_frame 0) 0)) "p1 0 0"))
+
+; I0 in phase 1; P1, queued behind it, waits, as phase 1 takes one frame.
+(def one_in_p1 () HevcSched
+  (after (hevc_queued (after (hevc_queued (hevc_sched_new) (i_frame 0) 0)) (p_frame 1 (one 0)) 10)))
+
+; P1 waits behind I0's phase 1.
+(def test_one_phase_1 () int
+  (check_int "queued" (length (.waiting (one_in_p1))) 1))
+
+; I0's phase 1 ends at 50: I0 goes to phase 2 on set 0, and P1 starts
+; phase 1 on set 1, while I0's phase 2 reads I0's set: phase 1 of a frame
+; needs no reference decoded.
+(def test_pipelined () int
+  (check_str "acts" (step_text (p1_done (one_in_p1) (HevcP1Ok) 50)) "p2 0 0; p1 1 1"))
+
+; Phase 2 ends: I0 decoded, its set free, its credit back.
+(def test_decoded () int
+  (let s (after (p1_done (one_in_p1) (HevcP1Ok) 50))
+    (add (check_str "acts" (step_text (p2_done s 60)) "decoded 0")
+         (check_int "credits" (.credits (after (p2_done s 60))) 2))))
+
+; Frames 0 to n - 1 queued at 0 and each one's phase 1 ended, phase 2
+; never: the sets fill.
+(def p1s ((s HevcSched) (id int) (n int)) HevcSched
+  (if (ge id n)
+      s
+      (p1s (after (p1_done (after (hevc_queued s (if (eq id 0) (i_frame 0) (p_frame id (one (sub id 1)))) 0)) (HevcP1Ok) 0))
+           (add id 1) n)))
+
+; With phase 2 held on frame 0, three frames have started phase 1 and
+; no credit is left: a fourth waits, though phase 1 is free.
+(def test_three_credits () int
+  (let s (after (hevc_queued (p1s (hevc_sched_new) 0 3) (p_frame 3 (one 2)) 0))
+    (add (check_int "credits" (.credits s) 0)
+      (add (check_int "phase 1" (.p1 s) -1)
+           (check_int "queued" (length (.waiting s)) 1)))))
+
+; Three queued behind the full sets, a fourth is not queued.
+(def test_queue_full () int
+  (let s (after (hevc_queued (after (hevc_queued (after (hevc_queued (p1s (hevc_sched_new) 0 3) (p_frame 3 (one 2)) 0)) (p_frame 4 (one 3)) 0)) (p_frame 5 (one 4)) 0))
+    (check_str "acts" (step_text (hevc_queued s (p_frame 6 (one 5)) 0)) "full 6")))
+
+; When frame 0's phase 2 ends, frame 3 takes the credit back into phase
+; 1, on set 0, now free. Frame 1's phase 2 waits, as frame 0's took the
+; output buffer that was free, until another is, at 80: then it has 100
+; ms from there, not from when it was ready.
+(def test_credit_back () int
+  (let (s (after (hevc_queued (p1s (hevc_sched_new) 0 3) (p_frame 3 (one 2)) 0))
+        st (p2_done s 70)
+        st2 (hevc_room (after st) true 80))
+    (add (check_str "ended" (step_text st) "decoded 0; p1 0 3")
+      (add (check_str "a buffer" (step_text st2) "p2 1 1")
+           (check_int "phase 2's time" (.p2_until (after st2)) 100000080)))))
+
+; With no output buffer free, frame 0 waits for phase 2, and phase 1 goes
+; on to frame 1, at 50. Phase 1 has its time as ever.
+(def no_room () HevcStep (p1_done (after (hevc_room (one_in_p1) false 40)) (HevcP1Ok) 50))
+
+; Frame 1's phase 1 starts though frame 0 waits, and sets the alarm.
+(def test_no_room () int
+  (add (check_str "acts" (step_text (no_room)) "p1 1 1")
+       (check_int "due" (hevc_due (after (no_room))) 100000050)))
+
+; Phase 1 past its time while frame 0 waits gives the decoder up.
+(def test_no_room_p1_late () int
+  (add (check_str "before" (step_text (woken (after (no_room)) 100000049)) "")
+       (check_str "at it" (step_text (woken (after (no_room)) 100000050)) "stuck; failed 0: the decoder is stuck; failed 1: the decoder is stuck")))
+
+; Frame 1's phase 1 ended too, both wait with no time to end by, so an
+; alarm however late does nothing, and a buffer come free starts frame 0.
+(def test_waiting_has_no_time () int
+  (let s (after (p1_done (after (no_room)) (HevcP1Ok) 60))
+    (add (check_int "due" (hevc_due s) -1)
+      (add (check_str "alarm" (step_text (woken s 999999999999)) "")
+           (check_str "a buffer" (step_text (hevc_room s true 999999999999)) "p2 0 0")))))
+
+; The clip closed with frame 0 in phase 2, 1 waiting for it, 2 in phase
+; 1 and 3 queued: 1 and 3 are dropped and the running phases left; 2 is
+; dropped when its phase 1 ends, and 0 when its phase 2 does, as it may
+; no longer be shown. The clip is drained once both have ended, with
+; three credits.
+(def closed_at_work () HevcStep
+  (hevc_closed (after (hevc_queued (after (hevc_queued (p1s (hevc_sched_new) 0 2) (p_frame 2 (one 1)) 0)) (p_frame 3 (one 2)) 0))))
+
+; That clip, let finish, phase 1 first.
+(def test_closed_at_work () int
+  (let (p1 (p1_done (after (closed_at_work)) (HevcP1Ok) 6)
+        p2 (p2_done (after p1) 7))
+    (add (check_str "closed" (step_text (closed_at_work)) "dropped 1; dropped 3")
+      (add (check_str "phase 1" (step_text p1) "dropped 2")
+        (add (check_str "phase 2" (step_text p2) "dropped 0; drained")
+             (check_int "credits" (.credits (after p2)) 3))))))
+
+; The same with phase 2 ending first; and phase 1 then out of a buffer,
+; which drops its frame as any end does.
+(def test_closed_p2_first () int
+  (let p2 (p2_done (after (closed_at_work)) 6)
+    (add (check_str "phase 2" (step_text p2) "dropped 0")
+         (check_str "phase 1" (step_text (p1_done (after p2) (HevcP1Exhausted) 7)) "dropped 2; drained"))))
+
+; The same with both seen to end by one wake; and a wake after that with
+; nothing to say does not say again that the clip is drained.
+(def test_closed_both () int
+  (let st (hevc_reconciled (after (closed_at_work)) (HevcSeen (Some (HevcP1Ok)) true) 6)
+    (add (check_str "both" (step_text st) "dropped 0; dropped 2; drained")
+         (check_str "stale" (step_text (woken (after st) 7)) ""))))
+
+; Closed with nothing running, a clip is drained at once. Closed again
+; it says nothing, nor does a wake, a buffer come free starts nothing,
+; and a frame queued fails.
+(def test_closed_idle () int
+  (let st (hevc_closed (hevc_sched_new))
+    (add (check_str "closed" (step_text st) "drained")
+      (add (check_str "again" (step_text (hevc_closed (after st))) "")
+        (add (check_str "woken" (step_text (woken (after st) 6)) "")
+          (add (check_str "a buffer" (step_text (hevc_room (after st) true 6)) "")
+               (check_str "queued" (step_text (hevc_queued (after st) (i_frame 0) 6)) "failed 0: the clip is closed")))))))
+
+; A phase 2 that times out after the close gives the decoder up, and the
+; clip is never drained, even when a late end comes: it is a stray.
+(def test_closed_stuck () int
+  (let st (woken (after (closed_at_work)) 100000000)
+    (add (check_str "acts" (step_text st) "stuck; failed 0: the decoder is stuck; failed 2: the decoder is stuck")
+         (check_str "late" (step_text (p2_done (after st) 100000001)) "stray 2"))))
+
+; So does a phase 1, phase 2 having ended in time.
+(def test_closed_p1_stuck () int
+  (let s (after (p2_done (after (closed_at_work)) 6))
+    (add (check_str "before" (step_text (woken s 99999999)) "")
+         (check_str "at it" (step_text (woken s 100000000)) "stuck; failed 2: the decoder is stuck"))))
+
+; A phase 1 that ran out of a buffer fails its frame; its set and
+; credit come back.
+(def test_exhausted () int
+  (let st (p1_done (after (hevc_queued (hevc_sched_new) (i_frame 0) 0)) (HevcP1Exhausted) 5)
+    (add (check_str "acts" (step_text st) "failed 0: an intermediate buffer is too small")
+         (check_int "credits" (.credits (after st)) 3))))
+
+; A phase 1 that stopped says at which command.
+(def test_stopped () int
+  (check_str "acts" (step_text (p1_done (after (hevc_queued (hevc_sched_new) (i_frame 0) 0)) (HevcP1Stopped 17) 5))
+             "failed 0: phase 1 stopped at command 17"))
+
+; I0 fails in phase 1, so P1, which refers to it, fails when its turn
+; comes, and P2, which refers to P1, after it; I3 starts.
+(def test_failure_spreads () int
+  (let (s (after (hevc_queued (after (hevc_queued (after (hevc_queued (after (hevc_queued (hevc_sched_new) (i_frame 0) 0)) (p_frame 1 (one 0)) 0)) (p_frame 2 (one 1)) 0)) (i_frame 3) 0)))
+    (check_str "acts" (step_text (p1_done s (HevcP1Exhausted) 5))
+               "failed 0: an intermediate buffer is too small; failed 1: a frame it refers to failed; failed 2: a frame it refers to failed; p1 0 3")))
+
+; An IDR clears the failures: a P frame after it, referring to the IDR,
+; starts.
+(def test_i_frame_clears () int
+  (let s (after (p1_done (after (hevc_queued (hevc_sched_new) (i_frame 0) 0)) (HevcP1Exhausted) 5))
+    (let s2 (after (hevc_queued s (i_frame 1) 6))
+      (add (check_int "failed" (length (.failed s2)) 0)
+           (check_str "P2" (step_text (hevc_queued (after (p1_done s2 (HevcP1Ok) 7)) (p_frame 2 (one 1)) 8)) "p1 1 2")))))
+
+; An I picture that is not an IDR keeps the failures. I0 fails; the cut
+; picture 1 starts, having no references; P2, which refers to 1 and,
+; past it, to 0, fails, as real streams' frames after a scene cut do.
+(def test_cut_keeps_failures () int
+  (let (s (after (p1_done (after (hevc_queued (hevc_sched_new) (i_frame 0) 0)) (HevcP1Exhausted) 5))
+        s2 (after (p1_done (after (hevc_queued s (cut_frame 1) 6)) (HevcP1Ok) 7)))
+    (add (check_int "failed" (length (.failed s2)) 1)
+         (check_str "P2" (step_text (hevc_queued s2 (p_frame 2 (cons 1 (one 0))) 8)) "failed 2: a frame it refers to failed"))))
+
+; Both phases at work: I0 in phase 2 since 50, so to end by 50 + 100 ms;
+; P1 in phase 1 since 70, so by 70 + 100 ms; and P2 queued.
+(def both_work () HevcSched
+  (let s (after (p1_done (after (hevc_queued (hevc_sched_new) (i_frame 0) 0)) (HevcP1Ok) 50))
+    (after (hevc_queued (after (hevc_queued s (p_frame 1 (one 0)) 70)) (p_frame 2 (one 1)) 80))))
+
+; The alarm is for the earlier of the two times, then for the one left,
+; then for none. With one phase running, it is that one's, whichever.
+(def test_due () int
+  (let (s (both_work)
+        no_p1 (after (p1_done s (HevcP1Exhausted) 90)))
+    (add (check_int "both" (hevc_due s) 100000050)
+      (add (check_int "phase 1 left" (hevc_due (after (p2_done s 90))) 100000070)
+        (add (check_int "phase 1 failed, and 2 after it" (hevc_due no_p1) 100000050)
+             (check_int "none" (hevc_due (after (p2_done no_p1 95))) -1))))))
+
+; Phase 2's end and its alarm, in either order: the latch decides. The
+; interrupt's wake first, in time, then the alarm's, with the latch
+; cleared: decoded, then nothing. The alarm's first, at its time, with
+; the latch set: decoded too, but seen late, then nothing.
+(def test_either_wake_first () int
+  (let (in_time (p2_done (both_work) 100000049)
+        alarm_first (p2_done (both_work) 100000050))
+    (add (check_str "interrupt, then alarm" (append (step_text in_time) (step_text (woken (after in_time) 100000051))) "decoded 0")
+      (add (check_str "alarm, then interrupt" (append (step_text alarm_first) (step_text (woken (after alarm_first) 100000051))) "decoded 0")
+        (add (check_int "late" (.late (after in_time)) 0)
+             (check_int "late, the alarm first" (.late (after alarm_first)) 1))))))
+
+; The same of phase 1, in phase 2's place once that has ended: its frame
+; waits for a buffer, and P2 starts phase 1.
+(def test_p1_either_wake_first () int
+  (let (s (after (p2_done (both_work) 90))
+        in_time (p1_done s (HevcP1Ok) 100000069)
+        alarm_first (p1_done s (HevcP1Ok) 100000070))
+    (add (check_str "interrupt, then alarm" (append (step_text in_time) (step_text (woken (after in_time) 100000071))) "p1 0 2")
+      (add (check_str "alarm, then interrupt" (append (step_text alarm_first) (step_text (woken (after alarm_first) 100000071))) "p1 0 2")
+        (add (check_int "late" (.late (after in_time)) 0)
+             (check_int "late, the alarm first" (.late (after alarm_first)) 1))))))
+
+; The driver awake past both times. With both latches set both phases
+; ended, late, phase 2 first, and work goes on. With one, that phase
+; ended and the other timed out, so nothing starts: P1, its phase 1 over,
+; fails with the rest.
+(def test_awake_late () int
+  (let both (hevc_reconciled (both_work) (HevcSeen (Some (HevcP1Ok)) true) 200000000)
+    (add (check_str "both" (step_text both) "decoded 0; p1 0 2")
+      (add (check_int "late" (.late (after both)) 2)
+        (add (check_str "phase 2's" (step_text (p2_done (both_work) 200000000)) "decoded 0; stuck; failed 1: the decoder is stuck; failed 2: the decoder is stuck")
+             (check_str "phase 1's" (step_text (p1_done (both_work) (HevcP1Ok) 200000000)) "stuck; failed 0: the decoder is stuck; failed 1: the decoder is stuck; failed 2: the decoder is stuck"))))))
+
+; Phase 2 times out at its time and not one tick before, phase 1 still
+; having 20. The decoder is given up, every frame in it and queued
+; failed, set order first; then a frame queued fails at once.
+(def test_p2_times_out () int
+  (let st (woken (both_work) 100000050)
+    (add (check_str "before" (step_text (woken (both_work) 100000049)) "")
+      (add (check_str "at it" (step_text st) "stuck; failed 0: the decoder is stuck; failed 1: the decoder is stuck; failed 2: the decoder is stuck")
+           (check_str "after" (step_text (hevc_queued (after st) (i_frame 3) 100000060)) "failed 3: the decoder is stuck")))))
+
+; Phase 1 does, alone, from 0.
+(def test_p1_times_out () int
+  (add (check_str "before" (step_text (woken (one_in_p1) 99999999)) "")
+       (check_str "at it" (step_text (woken (one_in_p1) 100000000)) "stuck; failed 0: the decoder is stuck; failed 1: the decoder is stuck")))
+
+; A latch set for a phase that is not running is a stray: told, and
+; nothing else. So are both once the decoder is given up, and then no
+; time is set.
+(def test_strays () int
+  (let (st (hevc_reconciled (hevc_sched_new) (HevcSeen (Some (HevcP1Ok)) true) 0)
+        stuck (after (woken (both_work) 100000050))
+        st2 (hevc_reconciled stuck (HevcSeen (Some (HevcP1Ok)) true) 100000060))
+    (add (check_str "none running" (step_text st) "stray 2; stray 1")
+      (add (check_int "credits" (.credits (after st)) 3)
+        (add (check_str "given up" (step_text st2) "stray 2; stray 1")
+          (add (check_int "due" (hevc_due (after st2)) -1)
+               (check_int "credits, given up" (.credits (after st2)) (.credits stuck))))))))
+
+; One wake's stray does not hide the other phase's end.
+(def test_stray_and_end () int
+  (check_str "acts" (step_text (hevc_reconciled (one_in_p1) (HevcSeen (Some (HevcP1Ok)) true) 50)) "stray 2; p2 0 0; p1 1 1"))
+
+; Frame id of a random run, in groups of 12: an IDR first; an I picture
+; that is not an IDR, a scene cut, at 6; otherwise a P frame referring
+; to the frame before, and from the third of a group on to the one
+; before that too, so the frame after a cut refers past it.
+(def run_frame ((id int)) HevcFrame
+  (let g (mod id 12)
+    (if (eq g 0) (i_frame id)
+        (eq g 6) (cut_frame id)
+        (lt g 2) (p_frame id (one (sub id 1)))
+        (p_frame id (cons (sub id 1) (one (sub id 2)))))))
+
+; A random run: the scheduler; the next frame to queue; the time; the
+; actions so far, last first; what broke, or ""; and, kept from the
+; actions and not from the scheduler, when the phase 1 that runs started,
+; and the phase 2, each -1 for none, and how many ends were seen late.
+(data Run (Run (s HevcSched) (next int) (now int) (log (list HevcAct)) (broken (list int)) (began1 int) (began2 int) (late int)))
+
+; A run from nothing.
+(def run_new () Run (Run (hevc_sched_new) 0 0 (nil HevcAct) "" -1 -1 0))
+
+; Run r after step st: its actions logged, the phases they start begun,
+; and the scheduler checked; and no frame decoded in a clip that was
+; closed before.
+(def run_took ((r Run) (st HevcStep) (next int)) Run
+  (match st
+    ((HevcStep s as)
+      (let r1 (run_begun (.log (.next (.s r s) next) (rev_onto as (.log r))) as)
+        (run_broke r1 (if (not (eq (hevc_due s) (run_due r1))) "the alarm is not for the first phase to run out"
+                          (not (eq (.late s) (.late r1))) "the phases seen late miscounted"
+                          (and (.closing (.s r)) (not (is_empty (decoded_ids as (nil int))))) "a frame decoded in a clip closed"
+                          (sched_broken s)))))))
+
+; r with why broken, unless it is "" or something was already.
+(def run_broke ((r Run) (why (list int))) Run (if (is_empty (.broken r)) (.broken r why) r))
+
+; r with the phases that as start begun now.
+(def run_begun ((r Run) (as (list HevcAct))) Run
+  (if (is_empty as)
+      r
+      (run_begun (match (head as)
+                   ((HevcStartP1 k f) (.began1 r (.now r)))
+                   ((HevcStartP2 k f) (.began2 r (.now r)))
+                   ((HevcDecoded f) r) ((HevcFailed f w) r) ((HevcFull f) r) ((HevcDropped f) r) ((HevcStuck) r) ((HevcDrained) r) ((HevcStray p) r))
+                 (tail as))))
+
+; When the first phase of r to run out of its 100 ms does, or -1.
+(def run_due ((r Run)) int
+  (let (a (.began1 r)
+        b (.began2 r))
+    (if (and (lt a 0) (lt b 0)) -1 (add 100000000 (if (lt a 0) b (lt b 0) a (min a b))))))
+
+; Whether a phase begun at began, -1 for none, has had its 100 ms at now.
+(def run_over ((began int) (now int)) bool (and (ge began 0) (ge (sub now began) 100000000)))
+
+; Run r woken, seeing seen. The decoder must be given up if and only if
+; a phase not seen to end has had its 100 ms, and then nothing starts.
+(def run_woken ((r Run) (seen HevcSeen)) Run
+  (let (p1 (match (.p1 seen) ((None) false) ((Some e) true))
+        p2 (.p2 seen)
+        late (add (if (and p1 (run_over (.began1 r) (.now r))) 1 0) (if (and p2 (run_over (.began2 r) (.now r))) 1 0))
+        r1 (.late (.began1 (.began2 r (if p2 -1 (.began2 r))) (if p1 -1 (.began1 r))) (add (.late r) late))
+        out (or (run_over (.began1 r1) (.now r)) (run_over (.began2 r1) (.now r)))
+        st (hevc_reconciled (.s r) seen (.now r)))
+    (if out
+        (let r2 (run_took (.began1 (.began2 r1 -1) -1) st (.next r))
+          (if (.stuck (.s r2)) r2 (run_broke r2 "a phase ran out and the decoder was not given up")))
+        (run_broke (run_took r1 st (.next r)) (if (eq (.stuck (after st)) (.stuck (.s r))) "" "the decoder given up with no phase run out")))))
+
+; What of the scheduler's invariants s breaks, or "": its credits are
+; its free sets, 0 to 3; the set in phase 1 holds a frame in phase 1
+; and the set in phase 2 one in phase 2; the sets waiting for phase 2
+; hold frames that wait; at most one set is in each phase; at most three
+; frames are queued; with an output buffer free, none waits for an idle
+; phase 2; and in a clip closed, none waits at all.
+(def sched_broken ((s HevcSched)) (list int)
+  (if (.stuck s) ""
+      (not (eq (.credits s) (count_sets (.sets s) 0))) "credits are not the free sets"
+      (and (ge (.p1 s) 0) (not (eq (set_kind (nth (.sets s) (.p1 s))) 1))) "phase 1's set is not in phase 1"
+      (and (ge (.p2 s) 0) (not (eq (set_kind (nth (.sets s) (.p2 s))) 3))) "phase 2's set is not in phase 2"
+      (not (all_kind (.sets s) (.ready s) 2)) "a set waiting for phase 2 does not hold a frame that waits"
+      (gt (count_kind (.sets s) 1) 1) "two sets in phase 1"
+      (gt (count_kind (.sets s) 3) 1) "two sets in phase 2"
+      (gt (length (.waiting s)) 3) "more than three queued"
+      (and (.room s) (and (lt (.p2 s) 0) (not (is_empty (.ready s))))) "phase 2 idle with a frame and a buffer"
+      (and (.closing s) (not (and (is_empty (.ready s)) (is_empty (.waiting s))))) "a frame waits in a clip closed"
+      ""))
+
+; 0 free, 1 in phase 1, 2 waiting for phase 2, 3 in phase 2.
+(def set_kind ((t HevcSet)) int
+  (match t ((HevcFree) 0) ((HevcInP1 f) 1) ((HevcReady f) 2) ((HevcInP2 f) 3)))
+
+; How many of sets are of kind k.
+(def count_kind ((sets (list HevcSet)) (k int)) int
+  (if (is_empty sets) 0 (add (if (eq (set_kind (head sets)) k) 1 0) (count_kind (tail sets) k))))
+
+; How many of sets are free, plus n.
+(def count_sets ((sets (list HevcSet)) (n int)) int (add n (count_kind sets 0)))
+
+; Whether every set of sets named in ks is of kind k.
+(def all_kind ((sets (list HevcSet)) (ks (list int)) (k int)) bool
+  (if (is_empty ks) true (if (eq (set_kind (nth sets (head ks))) k) (all_kind sets (tail ks) k) false)))
+
+; One random step of run r from seed z: a frame queued; the driver woken,
+; with phase 1's latch set, phase 2's, both, or, as by a stale wake or an
+; alarm, neither; an output buffer free, or none, told; or, one time in
+; 250, the clip closed. Phase 1 mostly ends well, and sometimes out of a
+; buffer or stopped. Time goes on 0 to 8 ms a step, and one time in 50,
+; as when the loop is blocked, 110 ms more.
+(def run_step ((r Run) (z int)) Run
+  (let (k (rand_below z 25)
+        z2 (rand_next z)
+        z3 (rand_next z2)
+        slept (if (eq (rand_below (rand_next z3) 50) 0) 110000000 0)
+        r1 (.now r (add (.now r) (add slept (rand_below z2 8000000))))
+        s (.s r1)
+        o (rand_below z3 20)
+        p1 (Some (if (eq o 0) (HevcP1Exhausted) (eq o 1) (HevcP1Stopped 9) (HevcP1Ok))))
+    (if (lt k 7)
+        (let st (hevc_queued s (run_frame (.next r1)) (.now r1))
+          (run_took r1 st (if (was_full st) (.next r1) (add (.next r1) 1))))
+        (lt k 11) (run_woken r1 (HevcSeen p1 false))
+        (lt k 15) (run_woken r1 (HevcSeen ((None HevcP1End)) true))
+        (lt k 17) (run_woken r1 (HevcSeen p1 true))
+        (lt k 22) (run_took r1 (hevc_room s (gt (rand_below z3 5) 0) (.now r1)) (.next r1))
+        (and (eq k 24) (eq (rand_below z3 10) 0)) (run_took r1 (hevc_closed s) (.next r1))
+        (run_woken r1 (HevcSeen ((None HevcP1End)) false)))))
+
+; Whether a step said the queue was full.
+(def was_full ((st HevcStep)) bool
+  (match st ((HevcStep s as) (and (not (is_empty as)) (match (head as) ((HevcFull f) true) ((HevcStartP1 a b) false) ((HevcStartP2 a b) false) ((HevcDecoded f) false) ((HevcFailed f w) false) ((HevcDropped f) false) ((HevcStuck) false) ((HevcDrained) false) ((HevcStray p) false))))))
+
+; Run r after n random steps from seed z.
+(def run_from ((r Run) (z int) (n int)) Run
+  (if (le n 0) r (run_from (run_step r z) (rand_next (rand_next (rand_next z))) (sub n 1))))
+
+; Run r with the hardware let finish: an output buffer free, and phase 2
+; and phase 1 ended well, until nothing is left, at most n times each.
+(def run_drained ((r Run) (n int)) Run
+  (if (or (le n 0) (idle (.s r)))
+      r
+      (run_drained (run_woken (run_took r (hevc_room (.s r) true (.now r)) (.next r)) (HevcSeen (Some (HevcP1Ok)) true)) (sub n 1))))
+
+; Whether s has nothing in either phase, waiting or queued.
+(def idle ((s HevcSched)) bool
+  (or (.stuck s) (and (lt (.p1 s) 0) (and (lt (.p2 s) 0) (and (is_empty (.ready s)) (is_empty (.waiting s)))))))
+
+; What the actions of a drained run that ended as s, first first, break,
+; or "": frames 0 to next - 1 each end once, decoded, failed or dropped;
+; a clip closed, its decoder not stuck, is drained once, and no other;
+; frames are decoded in order, and phase 2 starts in order; no frame is
+; decoded before a frame it refers to.
+(def log_broken ((as (list HevcAct)) (next int) (s HevcSched)) (list int)
+  (let (ended (ended_ids as (nil int))
+        decoded (decoded_ids as (nil int))
+        p2s (p2_ids as (nil int)))
+    (if (not (eq (sort ended) (count_up 0 next))) "a frame did not end once"
+        (not (eq (count_drained as) (if (and (.closing s) (not (.stuck s))) 1 0))) "a clip closed was not drained once"
+        (not (increasing decoded)) "frames decoded out of order"
+        (not (increasing p2s)) "phase 2 out of order"
+        (not (refs_first decoded (nil int))) "a frame decoded before one it refers to"
+        "")))
+
+; How many of as say the clip is drained.
+(def count_drained ((as (list HevcAct))) int
+  (if (is_empty as) 0 (add (if (eq (act_text (head as)) "drained") 1 0) (count_drained (tail as)))))
+
+; The frames as ends, decoded, failed or dropped, in order, after acc
+; reversed.
+(def ended_ids ((as (list HevcAct)) (acc (list int))) (list int)
+  (if (is_empty as)
+      (rev acc)
+      (ended_ids (tail as) (match (head as)
+                             ((HevcDecoded f) (cons f acc))
+                             ((HevcFailed f w) (cons f acc))
+                             ((HevcDropped f) (cons f acc))
+                             ((HevcStartP1 a b) acc) ((HevcStartP2 a b) acc) ((HevcFull f) acc) ((HevcStuck) acc) ((HevcDrained) acc) ((HevcStray p) acc)))))
+
+; The frames decoded, in order.
+(def decoded_ids ((as (list HevcAct)) (acc (list int))) (list int)
+  (if (is_empty as)
+      (rev acc)
+      (decoded_ids (tail as) (match (head as)
+                               ((HevcDecoded f) (cons f acc))
+                               ((HevcFailed f w) acc) ((HevcDropped f) acc)
+                               ((HevcStartP1 a b) acc) ((HevcStartP2 a b) acc) ((HevcFull f) acc) ((HevcStuck) acc) ((HevcDrained) acc) ((HevcStray p) acc)))))
+
+; The frames phase 2 started on, in order.
+(def p2_ids ((as (list HevcAct)) (acc (list int))) (list int)
+  (if (is_empty as)
+      (rev acc)
+      (p2_ids (tail as) (match (head as)
+                          ((HevcStartP2 a f) (cons f acc))
+                          ((HevcDecoded f) acc) ((HevcFailed f w) acc) ((HevcDropped f) acc)
+                          ((HevcStartP1 a b) acc) ((HevcFull f) acc) ((HevcStuck) acc) ((HevcDrained) acc) ((HevcStray p) acc)))))
+
+; The numbers from a up to b.
+(def count_up ((a int) (b int)) (list int)
+  (if (ge a b) (nil int) (cons a (count_up (add a 1) b))))
+
+; Whether ns rise.
+(def increasing ((ns (list int))) bool
+  (if (or (is_empty ns) (is_empty (tail ns))) true (if (lt (head ns) (head (tail ns))) (increasing (tail ns)) false)))
+
+; Whether each frame of ds, decoded in this order after those of seen,
+; was decoded after every frame it refers to.
+(def refs_first ((ds (list int)) (seen (list int))) bool
+  (if (is_empty ds)
+      true
+      (if (all_in (.refs (run_frame (head ds))) seen) (refs_first (tail ds) (cons (head ds) seen)) false)))
+
+; Whether every one of xs is in ys.
+(def all_in ((xs (list int)) (ys (list int))) bool
+  (if (is_empty xs) true (if (any_eq (head xs) ys) (all_in (tail xs) ys) false)))
+
+; Of n runs from seed z on, each 20 to 79 steps then drained: the first
+; that broke, as its seed and what broke; "" if none did.
+(def sched_runs ((z int) (n int)) (list int)
+  (if (le n 0)
+      ""
+      (let (r (run_drained (run_from (run_new) z (add 20 (rand_below z 60))) 200)
+            b (if (is_empty (.broken r)) (log_broken (rev (.log r)) (.next r) (.s r)) (.broken r)))
+        (if (is_empty b)
+            (sched_runs (rand_next (rand_next (rand_next (rand_next z)))) (sub n 1))
+            (append "seed " (append (digits z) (append ": " b)))))))
+
+; Over 400 random runs of frames queued, phases ending well or not, in
+; time, late or never, output buffers free or not, and closes, the
+; scheduler keeps its invariants after every step, has its alarm set for
+; the first phase to run out, and gives the decoder up when one has and
+; only then. Once the hardware is let finish, every frame queued ends
+; once, in order, none is decoded before a frame it refers to, and a clip
+; closed is drained once.
+(def test_sched_property () int
+  (check_str "the first run that broke" (sched_runs 1 400) ""))

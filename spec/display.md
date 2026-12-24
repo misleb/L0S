@@ -70,6 +70,8 @@ the hardware it runs on:
 | `stackdone` | `stackdone`, and with `fine`, `stackfinedone`, and with `zoom`, `stackzoomdone` |
 | `background` | `background` |
 | `yuv` | `nv12` |
+| `columns` | `nv12col` |
+| `clip` | `clipopen`, `clipframe` and `clipclose` |
 
 `display 1920 1080 scale 1 hz 59940 can stack alpha` is such a reply.
 Every word after `can` is an ability, so a new one needs no new reading
@@ -88,6 +90,10 @@ numbers`. A client asks only for what is listed.
 | `premult ID W H VA N S` | a buffer, as `buffer`'s, whose pixels' fourth bytes are their alpha, 0 to 255, and whose colors are already multiplied by it, as a caption is. A stack shows what is beneath through it, by its own alpha and by the layer's opacity both |
 | `background R G B` | the color under every layer, each part 0 to 255 |
 | `nv12 ID W H VA N YS CS COFF 709 full` | a buffer of a picture in YUV 4:2:0, by BT.709 with every byte's range, the only kind there is: W by H pixels, both even, in the N pages at VA. Its luma is a byte a pixel, rows YS bytes apart from the pages' start; its chroma a Cb and a Cr byte for each 2 by 2 pixels, rows CS bytes apart, CS even, from byte COFF. Refused for a side that is odd, a pitch under W, a COFF before YS × H, or chroma past the pages; the driver then gives up its mapping of them, unless another buffer is in them |
+| `nv12col ID W H VA N YR CR COFF 709 full` | such a picture in columns 128 bytes wide, as the Pi 5's H.265 decoder writes a frame. A column holds the first 128 bytes of each row, one row after another, then the next column the next 128, W / 128 of them rounded up. A column of the luma has YR rows, H to 8,192, and its first starts the pages; one of the chroma has CR, H / 2 to 8,192, and its first starts at byte COFF, a multiple of 128. Refused for any other of these, or a side as in `nv12`, a COFF before the end of the luma's last column, or a last column of chroma past the pages; the pages then as `nv12`'s |
+| `clipopen CLIP PORT RVA RLEN IVA IPAGES` | an H.265 clip opened: CLIP a number from 1 to 4294967295, which the client makes higher each time (the driver refuses one not above the client's last, as far as it still knows it: not once another client has opened a clip since); PORT for its notices; its record (`GL0WHVR1`), RLEN bytes, 192 to 4 MiB, at RVA, which the driver has copied by its reply; and its input area, IPAGES pages, 1 to 2048, at IVA, for its frames' bytes. Both places start at a page and are shared with the driver. Refused while a clip is not yet drained, while two closed ones are not done with or two of their pictures are live, for a record the decoder can't take, for a picture whose coefficients would need more than one buffer's 64 MiB, some 11 million pixels, for a shown window whose place or size is odd, and once the decoder was given up |
+| `clipframe CLIP FRAME ID OFF` | frame FRAME of the clip's record, from 0, queued, its access unit at byte OFF of the input area, its picture to be buffer ID. The reply is `ok SERIAL`, which counts the clip's frames from 1, or `full`, to be asked again after a notice. FRAME is the one after the last queued, or a later one that starts afresh (an IDR). Refused for any other, for a frame the record has wrong, for bytes past the input area or over those of a frame not ended, and for an ID that is a buffer's or in use by a frame |
+| `clipclose CLIP` | no more frames of the clip: those in neither of the decoder's phases are dropped, the others as they end, and so is a picture that waits to be shown. One on the screen stays, and may be shown again until a screen leaves it out |
 
 A stack takes the place of the screen before it, whether `layers` or
 another stack made that, as a `layers` after it takes its place. Its
@@ -102,10 +108,27 @@ has been shown. The PORT its request named, and no other, is then told
 every one before it finished too (`display_stack_done_of`). It says nothing of the buffers, which are still
 the `release` notice's.
 
+A clip's PORT is told `clp` and six u32s, the client's pid, CLIP, DONE,
+FAILED, LIVE and STATE, whenever one of the last four has changed
+(`display_clip_of`). Serials 1 to DONE have ended, decoded or not. Bit i
+of FAILED says that serial DONE − i has no picture, and bit i of LIVE that
+its picture may still be shown or read. STATE is 0 while the clip may have
+frames in the decoder, 1 once it is closed and has none, and 2 if the
+decoder stopped and was given up. Each notice says it all again, so only
+the newest matters; one that finds the port full is sent again, as it then
+is, at the next end of frame, and until it goes `clipframe` answers `full`
+rather than push a frame untold of past the 32 bits. A frame's bytes are the client's again once
+DONE has reached its serial, and its ID once it is not LIVE either. A
+picture is shown as a layer of a stack, by its ID, at most one of the open
+clip's and one of a closed clip's on a screen; showing one lets go of
+those of its clip queued before it that are not on the screen, and a
+screen that shows none of the open clip's, after one that did, of all.
+
 On the client's side these are `display_stack`, of `Stacked` layers,
 `display_stack_fine`, of `StackedFine` ones, which asks `stackzoom` only if
 a part is larger by 64ths, `display_stack_numbered`,
-`display_premult_at`, `display_background` and `display_nv12`. A stack's
+`display_premult_at`, `display_background`, `display_nv12`,
+`display_clipopen`, `display_clipframe` and `display_clipclose`. A stack's
 places and sizes are made the screen's at the scale, as `layers`'s are;
 the part of a buffer is in the buffer's own pixels and is left as it is.
 
@@ -527,13 +550,15 @@ registers `display` too, so it runs instead of `hvs`, never beside it:
 
 | Request | In `hvs-show` |
 |---|---|
-| `info` | `display W H scale S hz 0 can stack alpha fine resize zoom stackdone yuv background` on D0: no pointer, the mode's rate not known, and `stackdone` only where the driver has ends of frame to tell a ticket at. On C0 no `can`, and none of them is served |
+| `info` | `display W H scale S hz 0 can stack alpha fine resize zoom stackdone yuv columns background clip` on D0: no pointer, the mode's rate not known, `stackdone` only where the driver has ends of frame to tell a ticket at, and `clip` only there too, where the board's H.265 decoder came up ([pi5.md](pi5.md#the-hevc-decoder)). On C0 no `can`, and none of them is served |
 | `buffer`, `forget`, `damage`, `layers`, `frames` | as in `hvs` |
 | `nv12` | a photograph's planes fetched as they are, on D0 |
+| `nv12col` | the same, on D0, in `layers` and `stack`. A stack's layer of one that is another size than its part, or starts at an FX and FY but -1 -1, is refused: `this display does not scale an nv12col buffer`, or `does not filter` one |
 | `stack`, `stackfine`, `stackzoom` | on D0. Only an `nv12` buffer's layer can be another size than its part, from 2/3 to twice it each way, or start or end within a pixel: any other scale is refused, as is any other buffer's at an FX and FY but -1 -1 |
 | `premult` | on D0; shown by `layers`, such a buffer is as any other, its alpha not read |
 | `stackdone`, `stackfinedone`, `stackzoomdone` | on D0, one client at a time: while one waits for a ticket, another's screen is refused, `another numbered stack is on its way`, and so is its own to be told on another port. Its own `layers` or `stack` finishes its tickets |
 | `background` | written at the next end of frame, the latest asked by then, and told as a frame |
+| `clipopen`, `clipframe`, `clipclose` | where `clip` is listed, one clip open at a time, below. The record's pages are given back with the reply, as are the input area's if the clip is refused, else before the notice that the clip has STATE 1 or 2 |
 | `shape`, `cursor`, `move`, `capture` | refused, `not served by hvs-show` |
 
 It differs from `hvs` in what a client can see, and in how it plans:
@@ -570,13 +595,50 @@ It differs from `hvs` in what a client can see, and in how it plans:
   them. A buffer of a client that cannot be watched is refused.
 - **A buffer refused gives its pages back** if no other buffer has any of
   them and no list may read them, and the error then ends `; the pages
-  were given back`: they are no longer mapped in the driver. A buffer is
+  were given back`: they are no longer mapped in the driver. The tables of
+  its IOMMUs and its clips' pages are never given back, though a client
+  names them, and are refused as a buffer's. A buffer is
   refused too if its pages cannot be cleaned out of the caches, which
   `hvs` does not look at.
 
+**Its clips.** `hvs-show` holds the decoder itself, so one program knows
+both who writes a picture and who reads it, and the HVS fetches each where
+the decoder wrote it. Which frame may be queued, what is decoded next and
+who holds each picture is `hevc_clip.l0`'s and the libraries' under it;
+`clips.l0` does what they ask.
+
+- **What the decoder reads is the driver's own copy.** The record is
+  copied before any of it is checked, and a frame's slice as its first
+  phase starts, so nothing a client writes later reaches the decoder.
+- **There is one pool of memory** (`clip_pool.l0`), taken as the first
+  clip opens, 85 MB: ten pictures, and three sets of a slice, its commands
+  and the two work buffers. Each has room for 1920 by 1080, either way up,
+  so clips of any size to that share it. A larger clip has a larger pool
+  taken in its place, once no picture of the clips before it is held;
+  until then it is refused. If the decoder's IOMMU does not take its
+  tables again, the pages are kept for good, and every later clip is
+  refused.
+- **A picture is a layer of a stack** (`clip_shown.l0`), as an `nv12col`
+  buffer is, at its own size and by whole pixels. Its pixels are those of
+  the clip's shown window: a part is counted from the window's corner and
+  refused past its edges. `layers` does not show one.
+- **A picture is the HVS's** from when a screen that names it is accepted
+  until no list that may still be read does, two ends of frame after a
+  screen without it as a rule. No `release` is told of it: LIVE says so.
+- **A client's exit** takes its pictures off the screen and closes its
+  clip.
+- **A phase that has not ended in 100 ms**, though the driver looked for
+  its end again, ends the decoder's use until the board restarts: the clip
+  has STATE 2, and every later one is refused.
+
 **Its planes.** A photograph of 4-byte pixels is a plane as `hvs` makes it.
 An NV12 one is `nv12.l0`'s: its luma and its chroma each fetched from where
-the part shown starts (`yuv.l0`), 20 words. A stack's opacity is the
+the part shown starts (`yuv.l0`), 20 words. One in columns is the same 20
+words but for CTL0's `ADDR_MODE`, 1, and the last pointer word of each
+plane, which has the rows in a column, bits 15 to 0, and how many fetches
+of 32 bytes a row of the part shown takes, less one, bits 26 to 16. Its
+line memory is sized for its width rounded up to 128, and damage to its
+rows cleans them in each column. A stack's opacity is the
 plane's own alpha, 0 to 4,095: `look.l0` gives it to a packed plane, with
 pixels whose alpha is none, theirs, or, as a `premult` buffer's, multiplied
 in already, on C0 and D0. One that starts within a pixel is 24 words, its
@@ -624,6 +686,17 @@ writes the second, and gives up what was shown, either way.
   photographs, NV12 and packed, in cuts, fades, pushes, pans and zooms, with
   captions. No board has been seen to take its fallback, the firmware's
   lists written over, nor a 4K screen, or C0.
+- **An `nv12col` buffer has not been shown on a board by `hvs-show`**: its
+  planes' words are checked on the host alone. Nothing here asks for one.
+- **`hvs-show`'s clips have been shown on one Pi 5**, a D0, at 1920×1080:
+  eight of them, 130 by 90 to 1920 by 1080, 14 played in three runs, one
+  size after another. Every frame was shown, none late, and they looked
+  right. None was larger than the pool first taken, so no board has seen
+  a pool replaced. Only `playclip` asks for one
+  ([programs.md](programs.md)).
+- **Opening the first clip takes as long as taking its memory does**, and
+  the driver answers nothing else meanwhile: 96 ms on that board, when it
+  took no end of frame for 107 ms. Those after it opened in 0.4 to 17 ms.
 - **The first list `hvs-show` writes over the firmware's** is the latest
   screen as it was planned, clear of the list pointed at and not of the
   one fetched, which may still be read: until the channel is seen to take

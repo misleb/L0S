@@ -1,0 +1,177 @@
+; hevc_setup.l0 -- a clip's fixed settings, its SPS's and PPS's, as the
+; Raspberry Pi 5's HEVC decoder takes them: checked once a clip against
+; the stream it decodes (8-bit 4:2:0, CTBs of 64, one slice a frame, no
+; tiles, WPP, scaling lists, PCM, AMP, temporal MVP, weighted
+; prediction, range extensions or long-term references), and each number
+; against the range H.265 gives it, so that none can reach past its bits
+; of a register; each refusal said; and the registers' words that hold
+; for the whole clip. The words are only packed, not checked. Pure.
+
+; A clip's sequence settings, as numbers the decoder's registers take:
+; sizes and depths as they are, not as H.265 codes them (log2 sizes,
+; bit depths of 8, the coded width and height in pixels), the flags of
+; the tools it uses, and how many pictures it keeps at most
+; (sps_max_dec_pic_buffering).
+(data HevcSps
+  (HevcSps (chroma_format int) (luma_depth int) (chroma_depth int)
+           (log2_min_cb int) (log2_ctb int) (log2_min_tb int) (log2_max_tb int)
+           (depth_intra int) (depth_inter int) (width int) (height int)
+           (scaling_lists bool) (pcm bool) (amp bool) (temporal_mvp bool)
+           (strong_intra bool) (range_ext bool) (long_term_refs bool) (max_dec_pics int)))
+
+; A clip's picture settings: the tools it uses, cu_qp_delta's depth, the
+; log2 parallel merge level, and the Cb and Cr QP offsets.
+(data HevcPps
+  (HevcPps (tiles bool) (wpp bool) (weighted_pred bool) (weighted_bipred bool)
+           (dependent_slices bool) (cu_qp_delta bool) (cu_qp_delta_depth int)
+           (transquant_bypass bool) (transform_skip bool) (sign_hiding bool)
+           (constrained_intra bool) (log2_merge_level int) (cb_qp_offset int) (cr_qp_offset int)))
+
+; A clip's fixed settings: its SPS's and its PPS's.
+(data HevcStream (HevcStream (sps HevcSps) (pps HevcPps)))
+
+; The words of a clip's registers that hold for all its frames: SPS0,
+; SPS1 and the PPS word's own bits (phase 1); CONFIG2, FRAMESIZE and
+; NUMROWS (phase 2).
+(data HevcWords
+  (HevcWords (sps0 int) (sps1 int) (pps int) (config2 int) (framesize int) (numrows int)))
+
+; A clip's setup: its words, or why the decoder does not take it.
+(data HevcSetup (HevcTaken (words HevcWords)) (HevcRefused (why (list int))))
+
+; Why the decoder does not take a clip of settings s, or "" if it does:
+; the first rule s breaks, the SPS's (hevc_sps_why), then the PPS's.
+(def hevc_stream_why ((s HevcStream)) (list int)
+  (let why (hevc_sps_why (.sps s))
+    (if (is_empty why) (hevc_pps_why (.pps s) (.sps s)) why)))
+
+; Whether n is lo to hi.
+(def hevc_between ((lo int) (n int) (hi int)) bool (and (ge n lo) (le n hi)))
+
+; Why the decoder does not take a clip of sequence settings q, or "",
+; the first rule q breaks, in the order below. The ranges of the coding
+; and transform blocks, the hierarchy depths and the whole coding blocks
+; are H.265 7.4.3.2.1's, for CTBs of 64.
+(def hevc_sps_why ((q HevcSps)) (list int)
+  (if (not (eq (.chroma_format q) 1)) "the clip is not 4:2:0"
+      (or (not (eq (.luma_depth q) 8)) (not (eq (.chroma_depth q) 8))) "the clip is not 8-bit"
+      (not (eq (.log2_ctb q) 6)) "the clip's CTBs are not 64 pixels"
+      (not (hevc_between 3 (.log2_min_cb q) (.log2_ctb q))) "the clip's least coding block is not 8 to 64 pixels"
+      (not (hevc_between 2 (.log2_min_tb q) (sub (.log2_min_cb q) 1)))
+      "the clip's least transform block is not 4 pixels to half its least coding block"
+      (not (hevc_between (.log2_min_tb q) (.log2_max_tb q) 5)) "the clip's greatest transform block is not its least to 32 pixels"
+      (not (hevc_depths_ok q)) "the clip's transform hierarchy depths are past its blocks"
+      (not (hevc_size_ok (.width q))) "the clip's width is not 16 to 4096 pixels"
+      (not (hevc_size_ok (.height q))) "the clip's height is not 16 to 4096 pixels"
+      (not (hevc_whole_cbs q)) "the clip's size is not a whole number of its least coding blocks"
+      (.scaling_lists q) "the clip uses scaling lists"
+      (.pcm q) "the clip uses PCM"
+      (.amp q) "the clip uses asymmetric partitions"
+      (.temporal_mvp q) "the clip uses temporal motion vector prediction"
+      (.range_ext q) "the clip uses range extensions"
+      (.long_term_refs q) "the clip uses long-term references"
+      (lt (.max_dec_pics q) 1) "the clip keeps no pictures"
+      (gt (.max_dec_pics q) 5) "the clip keeps more than 4 references"
+      ""))
+
+; Whether q's two transform hierarchy depths are 0 to as many halvings as
+; take its CTB to its least transform block.
+(def hevc_depths_ok ((q HevcSps)) bool
+  (let most (sub (.log2_ctb q) (.log2_min_tb q))
+    (and (hevc_between 0 (.depth_intra q) most) (hevc_between 0 (.depth_inter q) most))))
+
+; Whether q's width and height are each a whole number of its least
+; coding blocks.
+(def hevc_whole_cbs ((q HevcSps)) bool
+  (let over (sub (bit_shl 1 (.log2_min_cb q)) 1)
+    (and (eq (bit_and (.width q) over) 0) (eq (bit_and (.height q) over) 0))))
+
+; Why the decoder does not take a clip of picture settings p, its
+; sequence settings q, which it takes, or "", the first rule p breaks, in
+; the order below. The ranges are H.265 7.4.3.3.1's: cu_qp_delta's depth
+; reaches from the CTB to the least coding block, and is 0 with no CU QP
+; deltas.
+(def hevc_pps_why ((p HevcPps) (q HevcSps)) (list int)
+  (if (.tiles p) "the clip uses tiles"
+      (.wpp p) "the clip uses wavefront parallel processing"
+      (or (.weighted_pred p) (.weighted_bipred p)) "the clip uses weighted prediction"
+      (.dependent_slices p) "the clip uses dependent slices"
+      (not (hevc_between 0 (.cu_qp_delta_depth p) (if (.cu_qp_delta p) (sub (.log2_ctb q) (.log2_min_cb q)) 0)))
+      "the clip's CU QP delta depth is past its coding blocks"
+      (lt (.log2_merge_level p) 2) "the clip's merge level is under 4 pixels"
+      (gt (.log2_merge_level p) (.log2_ctb q)) "the clip's merge level is past its CTB size"
+      (not (and (hevc_qp_offset_ok (.cb_qp_offset p)) (hevc_qp_offset_ok (.cr_qp_offset p)))) "the clip's Cb or Cr QP offset is not -12 to 12"
+      ""))
+
+; Whether n is a Cb or Cr QP offset H.265 allows, -12 to 12: the PPS's, a
+; slice's, or the two added.
+(def hevc_qp_offset_ok ((n int)) bool (hevc_between -12 n 12))
+
+; Whether n pixels is a size the decoder takes, 16 to 4096.
+(def hevc_size_ok ((n int)) bool (and (ge n 16) (le n 4096)))
+
+; The setup of a clip of settings s: refused as hevc_stream_why says,
+; else its words.
+(def hevc_setup ((s HevcStream)) HevcSetup
+  (let why (hevc_stream_why s)
+    (if (is_empty why) (HevcTaken (hevc_words s)) (HevcRefused why))))
+
+; 1 for true, 0 for false.
+(def hevc_bit ((b bool)) int (if b 1 0))
+
+; The words of a clip of settings s, which the decoder takes.
+(def hevc_words ((s HevcStream)) HevcWords
+  (let q (.sps s)
+    (HevcWords (hevc_sps0 q) (hevc_sps1 q) (hevc_pps s) (hevc_config2 s)
+               (bit_or (bit_shl (.height q) 16) (.width q))
+               (div (add (.height q) 63) 64))))
+
+; SPS0: bits 0-3 the log2 minimum coding block, 4-7 the log2 CTB size,
+; 8-11 and 12-15 the log2 minimum and maximum transform blocks, 16-19
+; and 20-23 the luma and chroma depths, 24-27 and 28-31 the maximum
+; transform hierarchy depths, intra and inter.
+(def hevc_sps0 ((q HevcSps)) int
+  (bit_or (bit_or (bit_or (.log2_min_cb q) (bit_shl (.log2_ctb q) 4))
+                  (bit_or (bit_shl (.log2_min_tb q) 8) (bit_shl (.log2_max_tb q) 12)))
+          (bit_or (bit_or (bit_shl (.luma_depth q) 16) (bit_shl (.chroma_depth q) 20))
+                  (bit_or (bit_shl (.depth_intra q) 24) (bit_shl (.depth_inter q) 28)))))
+
+; SPS1: bits 0-15 PCM's depths and sizes, all 0 with no PCM; 16-17 the
+; chroma format; 18 AMP, 19 PCM and 20 scaling lists, all 0 in a clip
+; the decoder takes; 21 strong intra smoothing.
+(def hevc_sps1 ((q HevcSps)) int
+  (bit_or (bit_shl (.chroma_format q) 16) (bit_shl (hevc_bit (.strong_intra q)) 21)))
+
+; The PPS word's own bits: 0-3 the log2 CTB size less cu_qp_delta's
+; depth, 4 CU QP deltas, 5 transquant bypass, 6 transform skip, 7 sign
+; data hiding, 24 constrained intra prediction. Bits 8-23, the Cb and Cr
+; QP offsets, are each slice's (hevc_pps_slice).
+(def hevc_pps ((s HevcStream)) int
+  (let (p (.pps s)
+        ctb (.log2_ctb (.sps s)))
+    (bit_or (bit_or (bit_or (sub ctb (.cu_qp_delta_depth p)) (bit_shl (hevc_bit (.cu_qp_delta p)) 4))
+                    (bit_or (bit_shl (hevc_bit (.transquant_bypass p)) 5) (bit_shl (hevc_bit (.transform_skip p)) 6)))
+            (bit_or (bit_shl (hevc_bit (.sign_hiding p)) 7) (bit_shl (hevc_bit (.constrained_intra p)) 24)))))
+
+; The PPS word for a slice of a clip of settings s whose own QP offsets
+; are cb and cr: bits 8-15 the PPS's Cb offset and the slice's added,
+; and 16-23 the Cr's, each as 8 bits of two's complement.
+(def hevc_pps_slice ((s HevcStream) (cb int) (cr int)) int
+  (let p (.pps s)
+    (bit_or (hevc_pps s)
+            (bit_or (bit_shl (bit_and (add (.cb_qp_offset p) cb) 255) 8)
+                    (bit_shl (bit_and (add (.cr_qp_offset p) cr) 255) 16)))))
+
+; CONFIG2: bits 0-3 and 4-7 the luma and chroma depths; 8 and 9 each
+; deeper than 8, 0 here; 10-12 the log2 CTB size; 13 constrained intra;
+; 14 strong intra smoothing; 15 this frame's motion vectors written and
+; 19 temporal MVP, 0 with no temporal MVP; 16-18 the log2 parallel merge
+; level; 20 PCM's loop filter off, 0 with no PCM; 21-25 and 26-30 the
+; PPS's Cb and Cr QP offsets, 5 bits of two's complement each.
+(def hevc_config2 ((s HevcStream)) int
+  (let (q (.sps s)
+        p (.pps s))
+    (bit_or (bit_or (bit_or (.luma_depth q) (bit_shl (.chroma_depth q) 4))
+                    (bit_or (bit_shl (.log2_ctb q) 10) (bit_shl (hevc_bit (.constrained_intra p)) 13)))
+            (bit_or (bit_or (bit_shl (hevc_bit (.strong_intra q)) 14) (bit_shl (.log2_merge_level p) 16))
+                    (bit_or (bit_shl (bit_and (.cb_qp_offset p) 31) 21) (bit_shl (bit_and (.cr_qp_offset p) 31) 26))))))

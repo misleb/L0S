@@ -1,0 +1,268 @@
+; hevc_list_test.l0 -- tests of a frame's command list: each entry
+; pinned for frames made here, and every entry of testdata's clips and
+; hand-made cases against an oracle's. The oracle,
+; tools/hevc-testdata/oracle.py, was written apart, by another author,
+; from the hardware's description and H.265, and shares nothing with
+; hevc_list.l0.
+
+; The numbers of s, a space between.
+(def lt_nums ((s (list int))) (list int)
+  (match (word_numbers (split_spaces s)) ((Some ns) ns) ((None) (nil int))))
+
+; n in k hex digits, lower case.
+(def lt_hex ((n int) (k int)) (list int)
+  (if (le k 0) "" (append (lt_hex (bit_shr n 4) (sub k 1)) (cons (nth "0123456789abcdef" (bit_and n 15)) (nil int)))))
+
+; Entries a line each, the offset in 4 hex digits and the value in 8, as
+; the oracle writes them; those of the CABAC table left out if not cabac.
+(def lt_text ((es (list HevcEntry)) (cabac bool)) (list int)
+  (if (is_empty es)
+      ""
+      (let e (head es)
+        (if (and (not cabac) (and (ge (.reg e) 4096) (lt (.reg e) 4252)))
+            (lt_text (tail es) cabac)
+            (append (lt_hex (.reg e) 4) (append " " (append (lt_hex (.value e) 8) (append "\n" (lt_text (tail es) cabac)))))))))
+
+; ----------------------------------------------------- made here
+
+; A clip of 816 by 1080: CBs of 8, CTBs of 64, transform blocks 4 to 32,
+; strong intra smoothing, CU QP deltas at depth 1, sign data hiding, and
+; Cb and Cr QP offsets of 1 and -2.
+(def lt_clip () HevcStream
+  (HevcStream (HevcSps 1 8 8 3 6 2 5 0 0 816 1080 false false false false true false false 5)
+              (HevcPps false false false false false true 1 false false true false 2 1 -2)))
+
+; A P frame at order count 6 that refers to 5 in slot 1 and 4 in slot 0:
+; 1,000 bytes of slice data, QP 30, 3 merge candidates, SAO of both,
+; filtering across slices, beta and tc offsets -1 and 2, Cb and Cr QP
+; offsets -3 and 4; and an I frame with the same but the references.
+(def lt_p () HevcRecFrame
+  (HevcRecFrame 0 1103 103 1000 6 1 1 2 30 3 54 -1 2 -3 4 2 (cons (HevcRef 1 5) (cons (HevcRef 0 4) (nil HevcRef)))))
+(def lt_i () HevcRecFrame
+  (HevcRecFrame 0 1103 103 1000 0 20 2 2 30 0 86 -1 2 -3 4 0 (nil HevcRef)))
+
+; The address of byte 103 of a buffer at 0xA00000000: 0x28000001 units
+; of 64 and 39 over.
+(def lt_at () int (add 42949672960 103))
+
+; The P frame's list but its CABAC words. BFCONTROL 39 + 128, then 39 +
+; 64. 7 messages: 2 + 2 × 4 + 2^10 + 3 × 2^11 + 2^14 = 0x5C0A; slots and
+; order counts; 15 + 2 × 16 + 2^9 + 2^10 = 0x62F; 29 + 4 × 32 = 0x9D.
+; SPS0 3, 6, 2, 5, 8, 8, 0, 0 from bit 0; SPS1 2^16 + 2^21; PPS 5 + 2^4
+; + 2^7 = 0x95, Cb 1 - 3 = -2 = 0xFE, Cr -2 + 4 = 2. 13 by 17 CTBs, the
+; last 12 and 16. SLICE 3 + 2 × 16 + 2^12 + 2^14 + 2^15 = 0xD023, 816 -
+; 12 × 64 = 48 from bit 17 and 1080 - 16 × 64 = 56 from bit 24. MODE
+; 0xFFFF and bits 17 and 18. STATUS 1 + 12 × 32 + 16 × 2^18.
+(def test_p_list () int
+  (check_str "list" (lt_text (hevc_list (lt_clip) (lt_p) (lt_at)) false)
+             "0040 28000001\n0044 000003e8\n0048 000000a7\n0048 00000067\n0068 00014500\n0060 00000007\n4000 00005c0a\n4004 00000001\n4008 00000005\n400c 00000000\n4010 00000004\n4014 0000062f\n4018 0000009d\n0000 00885263\n0004 00210000\n0008 0002fe95\n0018 00000000\n0010 00000000\n0014 0010000c\n0064 0010000c\n000c 3860d023\n0030 0000001e\n001c 0006ffff\n0034 00000000\n0038 00400181\n"))
+
+; The I frame's slice messages: 1 + 2^14, no references, the same two
+; after; and its SLICE: no merge candidates or references, 2^13 + 2^14 +
+; 2^15 = 0xE000.
+(def test_i_list () int
+  (let es (hevc_list (lt_clip) (lt_i) (lt_at))
+    (add (check_str "messages" (lt_text (hevc_list_messages (lt_i)) true) "0060 00000003\n4000 00004001\n4004 0000062f\n4008 0000009d\n")
+      (add (check_int "slice" (hevc_slice_word (lt_clip) (lt_i)) 945872896)
+           (check_int "entries" (length es) 60)))))
+
+; Offsets of the other signs, 6 and -5, which no oracle case has for tc:
+; 6 + 11 × 16 + 2^9 + 2^10 = 0x6B6.
+(def test_deblock_signs () int
+  (check_int "message" (hevc_deblock_message (.tc (.beta (lt_p) 6) -5)) 1718))
+
+; SAO of one and not the other, which no oracle case has: the I frame's
+; SLICE, 0x3860E000, less bit 15 for luma alone and bit 14 for chroma.
+(def test_sao_apart () int
+  (add (check_int "luma" (hevc_slice_word (lt_clip) (.flags (lt_i) 2)) 945840128)
+       (check_int "chroma" (hevc_slice_word (lt_clip) (.flags (lt_i) 4)) 945856512)))
+
+; The CABAC table is after the four bitstream entries, 39 words from
+; 0x1000 to 0x1098, those of the slice's type, cabac_init_flag and QP.
+(def test_cabac_words () int
+  (let es (hevc_list_cabac (.flags (lt_p) 55))
+    (add (check_int "entries" (length es) 40)
+      (add (check_int "first" (.reg (head es)) 4096)
+        (add (check_int "last" (.reg (nth_entry es 38)) 4248)
+             (check_bool "init type 2" (eq (hevc_list_cabac (.flags (lt_p) 55))
+                                           (append (hevc_entries 4096 (hevc_cabac_words (HevcP) true 30))
+                                                   (cons (HevcEntry 104 83200) (nil HevcEntry))))
+                         true))))))
+
+; Entry k of es.
+(def nth_entry ((es (list HevcEntry)) (k int)) HevcEntry
+  (if (eq k 0) (head es) (nth_entry (tail es) (sub k 1))))
+
+; A reference past the picture clears bit 10, and one at its own order
+; count does not.
+(def test_none_after () int
+  (add (check_bool "past" (hevc_none_after (cons (HevcRef 0 7) (nil HevcRef)) 6) false)
+       (check_bool "equal" (hevc_none_after (cons (HevcRef 0 6) (nil HevcRef)) 6) true)))
+
+; CTBs at the edges: 64 pixels are one whole, 65 two with 1 in the last.
+(def test_ctbs () int
+  (add (check_int "64" (hevc_ctbs 64) 1)
+    (add (check_int "whole" (hevc_last_ctb 64) 64)
+      (add (check_int "65" (hevc_ctbs 65) 2) (check_int "one" (hevc_last_ctb 65) 1)))))
+
+; An entry in memory: 0x44 and 1,000 = 0x3E8, then 0x4018 and 0x9D, 8
+; bytes each, the value 4 bytes in.
+(def test_list_bytes () int
+  (let b (hevc_list_bytes (cons (HevcEntry 68 1000) (cons (HevcEntry 16408 157) (nil HevcEntry))))
+    (check_bool "bytes" (eq b (bytes_from_list (lt_nums "68 0 0 0 232 3 0 0 24 64 0 0 157 0 0 0"))) true)))
+
+; Slice data that starts on 64 bytes: stop alone, then bit 6 alone.
+(def test_aligned_start () int
+  (check_str "stream" (lt_text (hevc_list_stream (lt_p) 42949673024) true)
+             "0040 28000001\n0044 000003e8\n0048 00000080\n0048 00000040\n"))
+
+; ----------------------------------------------------- the oracle's
+
+; The bytes of testdata's file name, or none; and its lines but the
+; comments and empty ones.
+(def lt_file ((name (list int))) bytes
+  (match (read_whole (append "user/lib/media/testdata/" name))
+    ((Err why) (bytes_from_list ""))
+    ((Ok b) b)))
+(def lt_lines ((name (list int))) (list (list int)) (lt_kept (lines (bytes_to_list (lt_file name)))))
+(def lt_kept ((ls (list (list int)))) (list (list int))
+  (if (is_empty ls) ls
+      (or (is_empty (head ls)) (eq (head (head ls)) 35)) (lt_kept (tail ls))
+      (cons (head ls) (lt_kept (tail ls)))))
+
+; Lines joined, each ended.
+(def lt_joined ((ls (list (list int)))) (list int)
+  (if (is_empty ls) "" (append (head ls) (append "\n" (lt_joined (tail ls))))))
+
+; es with the start within 64 bytes left out of the BFCONTROL that has
+; bit 7, stop. The hardware's description does not say if that write has
+; it; hevc_list.l0 puts it there and the oracle does not. It is the one
+; thing they do not agree on, and nothing else is let past.
+(def lt_stop_alone ((es (list HevcEntry))) (list HevcEntry)
+  (if (is_empty es) es
+      (and (eq (.reg (head es)) 72) (ge (.value (head es)) 128)) (cons (HevcEntry 72 (bit_and (.value (head es)) (bit_xor 63 -1))) (tail es))
+      (cons (head es) (lt_stop_alone (tail es)))))
+
+; Frame n's list as the oracle writes it, the entries counted first. Its
+; slice data is where its stream has it, from 0xA00000000.
+(def lt_frame ((n int) (s HevcStream) (f HevcRecFrame)) (list int)
+  (let es (lt_stop_alone (hevc_list s f (add 42949672960 (.slice_at f))))
+    (append "frame " (append (digits n) (append " entries " (append (digits (length es)) (append "\n" (lt_text es true))))))))
+
+; The lists of the record in b, its frames from n.
+(def lt_record ((b bytes)) (list int)
+  (match (hevc_record_read b)
+    ((Err why) why)
+    ((Ok r) (lt_record_from b r 0))))
+(def lt_record_from ((b bytes) (r HevcRecord) (n int)) (list int)
+  (if (ge n (.count r)) "" (append (lt_frame n (.stream r) (hevc_record_frame b n)) (lt_record_from b r (add n 1)))))
+
+; Every entry of both clips' 12 frames, from their records, is the
+; oracle's, from the streams' facts, but as lt_stop_alone says.
+(def test_oracle_pattern () int
+  (check_str "lists" (lt_record (lt_file "hevc-pattern.record")) (lt_joined (lt_lines "hevc-pattern.list"))))
+(def test_oracle_extended () int
+  (check_str "lists" (lt_record (lt_file "hevc-extended.record")) (lt_joined (lt_lines "hevc-extended.list"))))
+
+; The numbers of a facts line, every word that is none left out, each
+; SLOT:ORDER as two.
+(def lt_line_nums ((l (list int))) (list int) (lt_words_nums (split_spaces l)))
+(def lt_words_nums ((ws (list (list int)))) (list int)
+  (if (is_empty ws)
+      (nil int)
+      (append (lt_word_nums (split_on 58 (head ws))) (lt_words_nums (tail ws)))))
+(def lt_word_nums ((ws (list (list int)))) (list int)
+  (if (is_empty ws)
+      (nil int)
+      (append (lt_signed (head ws)) (lt_word_nums (tail ws)))))
+(def lt_signed ((w (list int))) (list int)
+  (if (is_empty w) (nil int)
+      (eq (head w) 45) (match (word_number (tail w)) ((Some n) (cons (sub 0 n) (nil int))) ((None) (nil int)))
+      (match (word_number w) ((Some n) (cons n (nil int))) ((None) (nil int)))))
+
+; A clip's settings from its clip and fixed lines' numbers c and x.
+(def lt_stream_of ((c (list int)) (x (list int))) HevcStream
+  (HevcStream (HevcSps (nth x 8) (nth x 6) (nth x 7) (nth x 0) (nth x 1) (nth x 2) (nth x 3) (nth x 4) (nth x 5) (nth c 0) (nth c 1)
+                       false false (eq (nth x 9) 1) false (eq (nth x 11) 1) false false (nth x 22))
+              (HevcPps false false false false false (eq (nth x 12) 1) (sub (nth x 1) (nth x 13)) (eq (nth x 14) 1)
+                       (eq (nth x 15) 1) (eq (nth x 16) 1) (eq (nth x 17) 1) (nth x 20) (nth x 18) (nth x 19))))
+
+; A frame from its line's numbers v: its number; access unit; slice
+; data; CRC; NAL type, type, order count, slot, QP, merge candidates and
+; flags; deblocking and chroma offsets; and the references.
+(def lt_frame_of ((v (list int))) HevcRecFrame
+  (let refs (lt_refs (drop v 17))
+    (HevcRecFrame (nth v 1) (nth v 2) (nth v 3) (nth v 4) (nth v 8) (nth v 6) (nth v 7) (nth v 9) (nth v 10) (nth v 11) (nth v 12)
+                  (nth v 13) (nth v 14) (nth v 15) (nth v 16) (length refs) refs)))
+(def lt_refs ((ns (list int))) (list HevcRef)
+  (if (is_empty ns) (nil HevcRef) (cons (HevcRef (head ns) (head (tail ns))) (lt_refs (drop ns 2)))))
+
+; The lists of the cases in a facts file's lines, three each.
+(def lt_cases ((ls (list (list int)))) (list int)
+  (if (is_empty ls)
+      ""
+      (let (v (lt_line_nums (nth_line ls 2))
+            s (lt_stream_of (lt_line_nums (head ls)) (lt_line_nums (nth_line ls 1))))
+        (append (lt_frame (head v) s (lt_frame_of v)) (lt_cases (lt_after ls 3))))))
+
+; Line k of ls, and those after the first k.
+(def nth_line ((ls (list (list int))) (k int)) (list int) (if (eq k 0) (head ls) (nth_line (tail ls) (sub k 1))))
+(def lt_after ((ls (list (list int))) (k int)) (list (list int))
+  (if (or (le k 0) (is_empty ls)) ls (lt_after (tail ls) (sub k 1))))
+
+; Nine cases made by hand, for what no clip has: cabac_init_flag at QPs
+; 0 and 51, signed deblocking and chroma offsets, the deblocking filter
+; and SAO off, the PPS's other tools, two larger sizes, 1 and 5 merge
+; candidates, slot 15, and order counts past 16 bits.
+(def test_oracle_variants () int
+  (check_str "lists" (lt_cases (lt_lines "hevc-variants.facts")) (lt_joined (lt_lines "hevc-variants.list"))))
+
+; Two slices past 64 KiB, made by hand, as the clips' are 3 KB at most: one
+; of 131,008 bytes that starts on 64 bytes, and one whose length uses all
+; four bytes, 4 GB into the stream, so that its address does too.
+(def test_oracle_large () int
+  (check_str "lists" (lt_cases (lt_lines "hevc-large.facts")) (lt_joined (lt_lines "hevc-large.list"))))
+
+; The number that hex digits i up to j of l write.
+(def lt_unhex ((l (list int)) (i int) (j int)) int
+  (if (ge i j) 0 (add (mul 16 (lt_unhex l i (sub j 1))) (hex_val (nth l (sub j 1))))))
+
+; The oracle's lines of entries, "OOOO VVVVVVVV", as the decoder reads
+; them from memory: 8 bytes each, the offset's two, two of 0 and the
+; value's four, least significant first. Frames' own lines are left out.
+(def lt_lines_memory ((ls (list (list int)))) (list int)
+  (if (is_empty ls) (nil int)
+      (eq (head (head ls)) 102) (lt_lines_memory (tail ls))
+      (let l (head ls)
+        (append (cons (lt_unhex l 2 4) (cons (lt_unhex l 0 2) (cons 0 (cons 0 (nil int)))))
+                (append (cons (lt_unhex l 11 13) (cons (lt_unhex l 9 11) (cons (lt_unhex l 7 9) (cons (lt_unhex l 5 7) (nil int)))))
+                        (lt_lines_memory (tail ls)))))))
+
+; The lists in memory of the cases in a facts file's lines, one after
+; another, but as lt_stop_alone says.
+(def lt_cases_memory ((ls (list (list int)))) (list int)
+  (if (is_empty ls)
+      (nil int)
+      (let (f (lt_frame_of (lt_line_nums (nth_line ls 2)))
+            s (lt_stream_of (lt_line_nums (head ls)) (lt_line_nums (nth_line ls 1))))
+        (append (bytes_to_list (hevc_list_bytes (lt_stop_alone (hevc_list s f (add 42949672960 (.slice_at f))))))
+                (lt_cases_memory (lt_after ls 3))))))
+
+; Those two lists as they lie in memory are the oracle's too, all 60 + 62
+; entries of 8 bytes, 976. The second entry is BFNUM's, 0x44 and 131,008
+; = 0x1FFC0.
+(def test_large_memory () int
+  (let mine (lt_cases_memory (lt_lines "hevc-large.facts"))
+    (add (check_int "length" (length mine) 976)
+      (add (check_bool "BFNUM" (eq (take (drop mine 8) 8) (lt_nums "68 0 0 0 192 255 1 0")) true)
+           (check_bool "the oracle's" (eq mine (lt_lines_memory (lt_lines "hevc-large.list"))) true)))))
+
+; The oracle's files are there: 12, 12, 9 and 2 lists.
+(def lt_count ((ls (list (list int)))) int
+  (if (is_empty ls) 0 (add (if (eq (head (head ls)) 102) (if (eq (length (head ls)) 13) 0 1) 0) (lt_count (tail ls)))))
+(def test_oracle_read () int
+  (check_str "lists" (append (digits (lt_count (lt_lines "hevc-pattern.list")))
+                             (append " " (append (digits (lt_count (lt_lines "hevc-extended.list")))
+                                                 (append " " (append (digits (lt_count (lt_lines "hevc-variants.list")))
+                                                                     (append " " (digits (lt_count (lt_lines "hevc-large.list")))))))))
+             "12 12 9 2"))

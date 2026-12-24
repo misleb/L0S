@@ -282,6 +282,68 @@ boot should check these, on the debug UART (`dmesg` repeats them):
   network of that lease ([Reaching a model's API](network.md)); `run
   agent` then talks to the model, its home on the card's `data` volume
 
+## The HEVC decoder
+
+The BCM2712 has a decoder for H.265, apart from the VideoCore. `hvs-show`
+starts it as it comes up, on a D0 with ends of frame, and holds it for as
+long as it runs ([display.md](display.md#photographs-hvs-show)): it says
+the decoder's clock's rate, or why it did not start, and on a board
+without one nothing. `/sbin/hevc-check` tries it by itself. What it needs of
+the board (`user/lib/media/hevc_hw.l0`):
+
+- **Regions**: its registers at 0x1000800000 (64 KB), its interrupt
+  control at 0x1000840000, and the IOMMU in front of it, `iommu2`, at
+  0x1000005100. With an L0 that does not give them, or on another board,
+  there is no decoder.
+- **Its clock**, the firmware's clock 11, set to the highest rate the
+  firmware names and turned on through the mailbox before any of its
+  registers is read. Its version register must then read 0x202.
+- **Its IOMMU**, of the same kind as the display's and with the same
+  tables. It lets the decoder reach pages only from 40 GB up, each one
+  mapped there by the driver.
+- **Its interrupt**, 130, one for both of its phases. The interrupt
+  control's latches say which has ended. One program can have it, and
+  takes it before it changes anything of the decoder's, so a second one
+  stops there with the first undisturbed.
+
+A frame is decoded in two phases. The first reads the stream by a list of
+register writes and leaves its results in two work buffers; the second
+makes the picture from those, as NV12 in columns 128 bytes wide. Each row
+of coding tree blocks has an equal share of each work buffer, and a row
+that needs more than its share fails the frame, however empty the others
+are.
+
+To try it, put a clip on the slideshow's card and run the check at the
+serial line's shell:
+
+```
+make pi5-card PI5_ETC=pi5/show HEVC_CLIP=user/lib/media/testdata/hevc-pattern
+```
+
+```
+ps                                      # which pid hvs-show has
+kill PID                                # ends it, as it holds the decoder
+run hevc-check                          # starts it, and says its clock's rate
+run hevc-check /etc/hevc/hevc-pattern   # decodes the clip, and compares each frame
+```
+
+`HEVC_CLIP` is the path of the clip's `.hevc`, `.record` and `.crcs`
+without the extension. They go in `/etc/hevc`. Each frame's line says
+whether it is right, how long each phase took, and how many bytes of its
+share the fullest row wrote in each work buffer; the last lines say the
+most over all the frames, and how many were right.
+
+To see clips on the screen, build the card with no player and play them
+at the shell, `hvs-show` running:
+
+```
+make pi5-card PI5_ETC=pi5/show PI5_NO=/bin/showoff HEVC_CLIP=user/lib/media/testdata/hevc-pattern
+```
+
+```
+run playclip /etc/hevc/hevc-pattern /Volumes/SHOW/clips/one /Volumes/SHOW/clips/two
+```
+
 ## The bootloader's configuration
 
 The Pi 5's bootloader keeps its configuration, `BOOT_ORDER`,
@@ -354,6 +416,24 @@ same library on the host; `tools/pi5-boot --no-build` serves it, and
 the board flashes it as it boots.
 
 ## Limits
+
+- **The HEVC decoder has been tried with eight clips alone**, on one Pi 5
+  with its clock at 910 MHz: the pattern clip, 136 by 96, and seven of a
+  camera's, 608, 816, 1440 and 1920 by 1080, of 59 to 150 frames and up
+  to 38 Mb/s. Every frame came out as `ffmpeg` decodes it, decoded a
+  frame at a time and compared. `hvs-show` has shown the same eight,
+  their samples then not compared.
+- **How large the decoder's work buffers must be is not known.** They are
+  some 8 bytes for each pixel of the picture, which every clip tried so
+  far fits. `hevc-check` says how much of them a clip uses: of those
+  eight, the fullest row wrote 22% of its share of the coefficients and
+  15% of its share of the prediction units.
+- **A clip's picture may have at most some 11 million pixels**, which
+  3840 by 2160 is within: past that a work buffer is more than the 64 MB
+  a driver is given at once, and `hevc-check` refuses the clip.
+- **Each run of `hevc-check` keeps its memory** until the board restarts,
+  as the kernel frees no driver's DMA pages: under 1 MB for the pattern
+  clip, and some 30 MB for one of 1920 by 1080 that keeps five pictures.
 
 
 - **A board with no battery on its RTC connector is in 1970** after a

@@ -1,6 +1,7 @@
-; buffers.l0 -- hvs-show's buffers: buffer, premult and nv12 taken in,
-; checked, cleaned out of the caches and mapped in the aperture; damage;
-; forget; and when pages a client shared are unmapped here and given up.
+; buffers.l0 -- hvs-show's buffers: buffer, premult, nv12 and nv12col
+; taken in, checked, cleaned out of the caches and mapped in the aperture;
+; damage; forget; and when pages a client shared are unmapped here and
+; given up.
 ;
 ; The pages of a buffer the driver keeps, or that a list the channel may
 ; still read names, are never unmapped. A buffer dropped leaves its pages
@@ -60,16 +61,34 @@
       (show_refused_words v "no request nv12" ws)
       (match (nv12_of ws)
         ((NoNv12 why) (show_refused_words v why ws))
-        ((Nv12Of b) (show_taken_in v from (.id b) (yuv_stand_in b 0) (yuv_pages b) (KindPhoto b))))))
+        ((Nv12Of b) (show_photo_taken v from b)))))
+
+; nv12col ID W H VA N YR CR COFF MATRIX RANGE from the client from, ws its
+; words after its op: a photograph in columns (asked.l0's nv12col_of),
+; taken in as nv12's. On a layout that does not list columns it is an
+; unknown request.
+(def show_nv12col_asked ((v Show) (from int) (ws (list (list int)))) (Served Show)
+  (if (not (show_can v "columns"))
+      (show_refused_words v "no request nv12col" ws)
+      (match (nv12col_of ws)
+        ((NoNv12 why) (show_refused_words v why ws))
+        ((Nv12Of b) (show_photo_taken v from b)))))
+
+; Photograph b taken in from the client from.
+(def show_photo_taken ((v Show) (from int) (b Nv12)) (Served Show)
+  (show_taken_in v from (.id b) (yuv_stand_in b 0) (yuv_pages b) (KindPhoto b)))
 
 ; Buffer b of kind from the client from, to be kept as id, the first clean
-; of its pages those the HVS reads: found, or refused. Pages mapped in the
+; of its pages those the HVS reads: found, or refused, as one is whose id
+; is a clip's frame's or whose pages are a clip's. Pages mapped in the
 ; aperture already, as when a client puts another photograph in a buffer it
 ; gave before, are not looked up again: thousands take the kernel longer
 ; than a frame lasts.
 (def show_taken_in ((v Show) (from int) (id int) (b Buffer) (clean int) (kind Kind)) (Served Show)
   (if (not (pages_counted (.n b)))
       (show_refused v "a buffer's pages are from 1 to the aperture's")
+      (hevc_clips_uses (.known (.clips v)) id) (show_refused_pages v (append "a clip's frame has the ID " (digits id)) (.va b) (.n b))
+      (show_own_meet v (.va b) (.n b)) (show_refused v "a buffer's pages are a clip's or the display's own")
       (match (aperture_mapped (.ap v) (.va b))
         ((Some m)
           (if (lt (.pages m) (.n b))
@@ -91,25 +110,33 @@
 (def show_mapped ((v Show) (from int) (id int) (b Buffer) (addrs (array int)) (clean int) (kind Kind)) (Served Show)
   (if (not (show_cleaned v (.va b) clean))
       (show_uncleaned v b)
-      (match v
-        ((Show hw w h bufs screen bg due by ap lists fk owed saved yuv premult since tickets clients bench)
-          (match (aperture_take ap (.va b) (.n b))
-            ((NoRoom) (show_refused_pages v "no room left in the IOMMU's aperture" (.va b) (.n b)))
-            ((Taken ap2 first)
-              (let e (match bench ((None) (ptes_written hw first addrs 0)) ((Some k) 0))
-                (show_watched_buffer (Show hw w h bufs screen bg due by ap2 lists fk owed saved yuv premult since tickets clients bench) from id (.addr b (aperture_address first)) kind))))))))
+      (match (show_placed v (.va b) (.n b) addrs)
+        ((NoPlace v2) (show_refused_pages v2 "no room left in the IOMMU's aperture" (.va b) (.n b)))
+        ((Placed v2 first) (show_watched_buffer v2 from id (.addr b (aperture_address first)) kind)))))
+
+; A driver with pages given a place in the aperture, from page first of
+; it, or as it was if there is no room.
+(data Placed (Placed (v Show) (first int)) (NoPlace Show))
+
+; The n pages at va, whose addresses are addrs, given a place in the
+; aperture, and their entries in the IOMMU's tables written but on the
+; bench.
+(def show_placed ((v Show) (va int) (n int) (addrs (array int))) Placed
+  (match v
+    ((Show hw w h bufs screen bg due by ap lists fk owed saved yuv premult since tickets clients clips bench)
+      (match (aperture_take ap va n)
+        ((NoRoom) (NoPlace v))
+        ((Taken ap2 first)
+          (let e (match bench ((None) (ptes_written hw first addrs 0)) ((Some k) 0))
+            (Placed (Show hw w h bufs screen bg due by ap2 lists fk owed saved yuv premult since tickets clients clips bench) first)))))))
 
 ; show_mapped once b has its place: the client from watched, if it is not
 ; yet, so that its exit gives its pages up (clients.l0). If it cannot be,
 ; b is refused, as its pages might then never be.
 (def show_watched_buffer ((v Show) (from int) (id int) (b Buffer) (kind Kind)) (Served Show)
-  (let c (.clients v)
-    (if (or (lt (.port c) 0) (map_has (.watched c) from))
-        (show_buffer_kept v from id b kind)
-        (match (proc_watch from (.port c))
-          ((Watched) (show_buffer_kept (.clients v (client_watched (.clients v) from)) from id b kind))
-          ((WatchFull) (show_refused_pages v "hvs-show cannot watch this client" (.va b) (.n b)))
-          ((WatchNoProc) (show_refused_pages v "the client has exited" (.va b) (.n b)))))))
+  (match (show_watching v from)
+    ((NotWatching v2 why) (show_refused_pages v2 why (.va b) (.n b)))
+    ((Watching v2) (show_buffer_kept v2 from id b kind))))
 
 ; Buffer b kept as id, from's. If the screen shows id, it is shown again,
 ; since its planes fetch from the old one, whose pages, if others, are
@@ -245,19 +272,26 @@
 ; The n pages at va, or as many as the aperture has mapped there if more,
 ; which nothing that starts at va needs any longer: unmapped from the
 ; aperture and here, if no buffer has any of them and no list that may
-; still be read names a mapping that does. If one does, only the
+; still be read names a mapping that does. The driver's own
+; (show_own_meet) are never given up here, whatever a client names. If one does, only the
 ; aperture's place at va is given up, and only if no list names it and no
 ; buffer starts there; the pages stay mapped here.
 (def show_pages_ended ((v Show) (va int) (n int)) Ended
   (let (pages (match (aperture_mapped (.ap v) va) ((None) n) ((Some m) (max n (.pages m))))
         bufs (map_values (.bufs v))
         reading (lists_reading (.lists v)))
-    (if (pages_free bufs (.ap v) reading va pages)
+    (if (show_own_meet v va pages) (Ended v false)
+        (pages_free bufs (.ap v) reading va pages)
         (let (v2 (show_aperture_given v va)
               back (match (show_unmapped v2 va pages) ((ShmUnmapped) true) ((ShmUnmapNotYours) false) ((ShmUnmapTooMany) false)))
           (Ended v2 back))
         (or (any_eq va reading) (any_eq va (show_vas_onto bufs (nil int)))) (Ended v false)
         (Ended (show_aperture_given v va) false))))
+
+; Whether the n pages at va and any that are not a client's to give share
+; one: the tables of the HVS's IOMMU, or the clips' (clips_meet).
+(def show_own_meet ((v Show) (va int) (n int)) bool
+  (or (pages_meet va n (.tva (.hw v)) (table_pages)) (clips_meet (.clips v) va n)))
 
 ; Whether no page of the n at va is one of bs's or in a mapping of ap whose
 ; first page reading names. No pages are free.

@@ -20,6 +20,10 @@
 ;   yuv.l0       NV12 photographs, purely
 ;   owed.l0      the releases owed, purely
 ;   tickets.l0   numbered stacks, and when each is finished, purely
+;   clips.l0     H.265 clips: their requests, and what the decoder is told
+;   clip_shown.l0    a clip's pictures on the screen, and held for it
+;   clip_pool.l0     the memory clips are decoded in
+;   clip_decoder.l0  the decoder, and what stands in for it in the tests
 ;
 ; The hardware is reached through a few functions that, given a Bench,
 ; stand in for it, so the tests drive requests and ends of frame through
@@ -38,8 +42,9 @@
 ; in bufs too as its stand-in (yuv.l0's yuv_stand_in), and those of
 ; premultiplied pixels; the frame STATUS counted just before the channel
 ; was last pointed at a list, which so cannot have taken it; the numbered
-; stacks (tickets.l0); its clients; and, under its tests only, the bench.
-(data Show (Show (hw Hw) (w int) (h int) (bufs (Map int Buffer)) (screen Screen) (bg int) (bg_due bool) (bg_by int) (ap Aperture) (lists Lists) (fw_kept (list Alloc)) (owed (list Owed)) (saved (list Owed)) (yuv (Map int Nv12)) (premult (Map int bool)) (since int) (tickets Tickets) (clients Clients) (bench (Option Bench))))
+; stacks (tickets.l0); its clients; its clips (clip_pool.l0); and, under
+; its tests only, the bench.
+(data Show (Show (hw Hw) (w int) (h int) (bufs (Map int Buffer)) (screen Screen) (bg int) (bg_due bool) (bg_by int) (ap Aperture) (lists Lists) (fw_kept (list Alloc)) (owed (list Owed)) (saved (list Owed)) (yuv (Map int Nv12)) (premult (Map int bool)) (since int) (tickets Tickets) (clients Clients) (clips Clips) (bench (Option Bench))))
 
 ; Who gave the driver pages: each buffer's client; the clients watched, so
 ; that an exit notice comes; and the port it comes to, -1 until the driver
@@ -51,7 +56,7 @@
 ; lists in half k of the list memory.
 (def show_new ((hw Hw) (w int) (h int) (k int)) Show
   (Show hw w h ((MapEmpty int Buffer)) (ScreenLayers (nil Layer)) 0 false 0 (aperture_new) (lists_new k) (nil Alloc) (nil Owed) (nil Owed)
-        ((MapEmpty int Nv12)) ((MapEmpty int bool)) 0 (tickets_new) (Clients ((MapEmpty int int)) ((MapEmpty int bool)) -1) ((None Bench))))
+        ((MapEmpty int Nv12)) ((MapEmpty int bool)) 0 (tickets_new) (Clients ((MapEmpty int int)) ((MapEmpty int bool)) -1) (clips_new (NoDecoder)) ((None Bench))))
 
 ; The layers of the screen last asked.
 (def show_layers ((v Show)) (list Layer) (screen_layers (.screen v)))
@@ -125,27 +130,30 @@
   (show_start (show_new hw w h k)))
 
 ; Registers as display, takes the ends of frame, readies the HVS for
-; photographs (show_yuv_readied), says what it serves, and serves.
+; photographs (show_yuv_readied), starts the HEVC decoder for clips, says
+; what it serves, and serves.
 (def show_start ((v Show)) int
   (let (port (port_new)
         r (name_register_or_why port "display"))
     (if (is_empty r)
-        (let (v2 (show_frames_kept v (frames_started))
-              g (.gen (.hw v2))
-              y (show_yuv_readied (.hvs (.hw v2)) g)
-              n (info_as "hvs-show" (show_screen_line g (.w v2) (.h v2) (scale_of (.w v2) (.h v2) (boot_args)) (show_has_ends v2)))
+        (let (v1 (show_frames_kept v (frames_started))
+              g (.gen (.hw v1))
+              y (show_yuv_readied (.hvs (.hw v1)) g)
+              v2 (.clips v1 (clips_new (decoder_started g (show_has_ends v1) (.cache (.hw v1)))))
+              n (info_as "hvs-show" (show_screen_line g (.w v2) (.h v2) (scale_of (.w v2) (.h v2) (boot_args)) (show_has_ends v2) (decoder_there (.decoder (.clips v2)))))
               z (sizes_said (.hvs (.hw v2)) (hvs_sizes) ""))
           (show_serving v2 port))
         (show_complain r))))
 
 ; What hvs-show says as it starts serving: the screen, where, and what it
-; can do beyond the first requests, with ends of frame if ends.
-(def show_screen_line ((g HvsGen) (w int) (h int) (s int) (ends bool)) (list int)
+; can do beyond the first requests, with ends of frame if ends, and clips
+; if clip.
+(def show_screen_line ((g HvsGen) (w int) (h int) (s int) (ends bool) (clip bool)) (list int)
   (append "a screen of " (append (digits w) (append "x" (append (digits h)
     (append " on HDMI0, HVS " (append (hvs_gen_name g)
       (append ", scale " (append (digits s)
         (append ", serving display for photographs, can: "
-          (if (is_empty (show_abilities g ends)) "nothing more" (unwords (show_abilities g ends)))))))))))))
+          (if (is_empty (show_abilities g ends clip)) "nothing more" (unwords (show_abilities g ends clip)))))))))))))
 
 ; What an NV12 plane needs of the HVS beside its own words, written once,
 ; on a layout that serves nv12: the color matrix its CTL2 chooses
@@ -153,7 +161,7 @@
 ; chroma filter's kernel (scaler.l0's ppf_kernel_words) in list memory at
 ; yuv.l0's yuv_kernel_at. 0.
 (def show_yuv_readied ((d IoRegion) (g HvsGen)) int
-  (if (not (any_eq "yuv" (show_abilities g false)))
+  (if (not (any_eq "yuv" (show_abilities g false false)))
       0
       (let (was (cfc_said d "was")
             z (cfc_written d (cfc_offsets) (cfc_709_words))
@@ -181,17 +189,18 @@
 ; --------------------------------------------------------------- the loop
 
 ; Serving on port, where clients' exits come too, and on the ends of
-; frame's port beside it as one set if there are ends of frame; with none,
-; on port alone.
+; frame's port and the decoder's beside it as one set, if there are ends of
+; frame; with none, and so with no decoder, on port alone.
 (def show_serving ((v Show) (port int)) int
   (let (fp (frames_port (show_frames v))
+        dp (decoder_port (.decoder (.clips v)))
         v2 (.clients v (.port (.clients v) port)))
     (if (lt fp 0)
         (show_serve v2 port)
-        (match (port_set (cons port (cons fp (nil int))))
+        (match (port_set (cons port (cons fp (if (lt dp 0) (nil int) (cons dp (nil int))))))
           ((PortSetMade) (show_serve_set v2 port))
           ((PortSetNotYours) (show_complain "its ports are not its own"))
-          ((PortSetSize) (show_complain "cannot wait on two ports"))))))
+          ((PortSetSize) (show_complain "cannot wait on its ports"))))))
 
 ; Each message on port taken, for as long as the port lasts.
 (def show_serve ((v Show) (port int)) int
@@ -199,14 +208,16 @@
     ((RecvFailed) (show_complain "lost its port"))
     ((Message from mb) (show_serve (show_message v from mb) port))))
 
-; show_serve on the set of port and the ends of frame's port: an end of
-; frame taken (showing.l0's show_eof), each message on port as there.
+; show_serve on the set of port, the ends of frame's port and the
+; decoder's: an end of frame taken (showing.l0's show_eof), what the
+; decoder ended (clips.l0's show_decoder_told), and each message on port as
+; there.
 (def show_serve_set ((v Show) (port int)) int
   (match (port_receive_set)
     ((SetRecvFailed) (show_complain "lost its ports"))
     ((SetMessage p m)
-      (if (not (eq p port))
-          (show_serve_set (show_eof v m) port)
+      (if (eq p (decoder_port (.decoder (.clips v)))) (show_serve_set (show_decoder_told v m) port)
+          (not (eq p port)) (show_serve_set (show_eof v m) port)
           (match m
             ((RecvFailed) (show_serve_set v port))
             ((Message from mb) (show_serve_set (show_message v from mb) port)))))))

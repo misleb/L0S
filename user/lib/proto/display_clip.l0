@@ -1,0 +1,95 @@
+; display_clip.l0 -- the display protocol's clips, as a driver that lists
+; clip serves them: clipopen, clipframe and clipclose read, each refused
+; for what its words alone show to be wrong, and the notice clp written.
+; What only the clips a client has can say is hevc_clip.l0's. display.l0
+; is the client's side and says what each means. It is here, not in
+; display_server.l0, so that hvs builds to the same bytes until the two
+; drivers are one (roadmap 0079). Linked with display_server.l0, whose
+; rule for a buffer's id it asks. Pure.
+
+; The largest CLIP and the largest SERIAL, a u32's last: neither wraps.
+(def clip_last () int 4294967295)
+
+; A request's words read as numbers, or usage if there are not n of
+; them. A word of more than 18 characters is refused as no number: every
+; bound here is far below that, and 19 digits can pass an int's last and
+; be read as another number.
+(def clip_numbers ((ws (list (list int))) (n int) (usage (list int))) (Result (list int) (list int))
+  (match (if (clip_words_short ws) (word_numbers ws) ((None (list int))))
+    ((None) ((Err (list int) (list int)) "a clip request's arguments must be numbers"))
+    ((Some ns) (if (eq (length ns) n) ((Ok (list int) (list int)) ns) ((Err (list int) (list int)) usage)))))
+
+; Whether each of ws has at most 18 characters.
+(def clip_words_short ((ws (list (list int)))) bool
+  (if (is_empty ws) true
+      (gt (length (head ws)) 18) false
+      (clip_words_short (tail ws))))
+
+; Whether n can be a CLIP: 1 to clip_last; and why one that can't is
+; refused.
+(def clip_number_ok ((n int)) bool (and (ge n 1) (le n (clip_last))))
+(def clip_number_why () (list int) "a clip's number is from 1 to 4294967295")
+
+; Whether va can be where shared pages start.
+(def clip_page_ok ((va int)) bool (and (ge va 0) (eq (mod va (page_size)) 0)))
+
+; -------------------------------------------------------------- requests
+
+; clipopen CLIP PORT RVA RLEN IVA IPAGES: a clip opened, its record RLEN
+; bytes at RVA, its input area IPAGES pages at IVA, its notices to PORT.
+(data ClipOpen (ClipOpen (clip int) (port int) (rva int) (rlen int) (iva int) (ipages int)))
+
+; clipopen's words, those after its op, read, or why not.
+(def clipopen_of ((ws (list (list int)))) (Result ClipOpen (list int))
+  (match (clip_numbers ws 6 "clipopen is CLIP PORT RVA RLEN IVA IPAGES")
+    ((Err why) ((Err ClipOpen (list int)) why))
+    ((Ok ns)
+      (let (o (ClipOpen (nth ns 0) (nth ns 1) (nth ns 2) (nth ns 3) (nth ns 4) (nth ns 5))
+            why (clipopen_refusal o))
+        (if (is_empty why) ((Ok ClipOpen (list int)) o) ((Err ClipOpen (list int)) why))))))
+
+; Why o can be no clipopen, or empty if it can. A record is a header and
+; at least one frame, 192 bytes.
+(def clipopen_refusal ((o ClipOpen)) (list int)
+  (if (not (clip_number_ok (.clip o))) (clip_number_why)
+      (lt (.port o) 0) "a clip's notice port is not below 0"
+      (not (clip_page_ok (.rva o))) "a clip's record starts at a page"
+      (or (lt (.rlen o) 192) (gt (.rlen o) 4194304)) "a clip's record is 192 bytes to 4 MiB"
+      (not (clip_page_ok (.iva o))) "a clip's input area starts at a page"
+      (or (lt (.ipages o) 1) (gt (.ipages o) 2048)) "a clip's input area is 1 to 2048 pages"
+      ""))
+
+; clipframe CLIP FRAME ID OFF: frame FRAME of clip CLIP queued, its
+; picture to be buffer ID, its access unit at byte OFF of the input area.
+(data ClipFrame (ClipFrame (clip int) (frame int) (id int) (off int)))
+
+; clipframe's words, those after its op, read, or why not.
+(def clipframe_of ((ws (list (list int)))) (Result ClipFrame (list int))
+  (match (clip_numbers ws 4 "clipframe is CLIP FRAME ID OFF")
+    ((Err why) ((Err ClipFrame (list int)) why))
+    ((Ok ns)
+      (let (f (ClipFrame (nth ns 0) (nth ns 1) (nth ns 2) (nth ns 3))
+            why (clipframe_refusal f))
+        (if (is_empty why) ((Ok ClipFrame (list int)) f) ((Err ClipFrame (list int)) why))))))
+
+; Why f can be no clipframe, or empty if it can.
+(def clipframe_refusal ((f ClipFrame)) (list int)
+  (if (not (clip_number_ok (.clip f))) (clip_number_why)
+      (lt (.frame f) 0) "a clip's frame is not below 0"
+      (not (buffer_id_ok (.id f))) "a buffer's id is from 0 to 1000000"
+      (lt (.off f) 0) "a clip frame's offset is not below 0"
+      ""))
+
+; clipclose CLIP's words, those after its op, read as the clip's number,
+; or why not.
+(def clipclose_of ((ws (list (list int)))) (Result int (list int))
+  (match (clip_numbers ws 1 "clipclose is CLIP")
+    ((Err why) ((Err int (list int)) why))
+    ((Ok ns) (if (clip_number_ok (head ns)) ((Ok int (list int)) (head ns)) ((Err int (list int)) (clip_number_why))))))
+
+; ---------------------------------------------------------------- notice
+
+; The notice of clip of the client pid: clp, then PID, CLIP, DONE, FAILED,
+; LIVE and STATE, each a u32. display.l0's display_clip_of reads it.
+(def clip_notice ((pid int) (clip int) (done int) (failed int) (live int) (state int)) (list int)
+  (append "clp" (append (u32_le pid) (append (u32_le clip) (append (u32_le done) (append (u32_le failed) (append (u32_le live) (u32_le state))))))))

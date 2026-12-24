@@ -1,0 +1,165 @@
+; hevc_fixtures_test.l0 -- tests of a clip's record against what its
+; stream holds, by another reading of it. The clips are testdata's
+; hevc-pattern and hevc-extended, a pattern a program draws. Each
+; NAME.facts was made from ffmpeg's trace of NAME.hevc and the stream's
+; own bytes. NAME.record is ShowOff's, by a parser of its own, and
+; tools/hevc-testdata makes the same bytes from the facts.
+
+; The bytes of testdata's file name, or none.
+(def ft_file ((name (list int))) bytes
+  (match (read_whole (append "user/lib/media/testdata/" name))
+    ((Err why) (bytes_from_list ""))
+    ((Ok b) b)))
+
+; The lines of a facts file but its comments, joined again.
+(def ft_facts ((name (list int))) (list int)
+  (ft_lines (lines (bytes_to_list (ft_file name)))))
+(def ft_lines ((ls (list (list int)))) (list int)
+  (if (is_empty ls) ""
+      (or (is_empty (head ls)) (eq (head (head ls)) 35)) (ft_lines (tail ls))
+      (append (head ls) (append "\n" (ft_lines (tail ls))))))
+
+; Numbers with a space before each.
+(def ft_nums ((ns (list int))) (list int)
+  (if (is_empty ns) "" (append " " (append (digits (head ns)) (ft_nums (tail ns))))))
+
+; 1 for true.
+(def ft_bit ((b bool)) int (if b 1 0))
+
+; The record in b, of the stream s, as its facts file says it: the clip,
+; its fixed values and its frames; or why it cannot be read.
+(def ft_text ((b bytes) (s bytes)) (list int)
+  (match (hevc_record_read b)
+    ((Err why) why)
+    ((Ok r)
+      (append (ft_clip r (bytes_len s))
+              (append (ft_fixed r (.sps (.stream r)) (.pps (.stream r)) (bytes_get b 73)) (ft_frames b s 0 (.count r)))))))
+
+; The clip's line.
+(def ft_clip ((r HevcRecord) (len int)) (list int)
+  (append "clip" (append (ft_nums (cons (.coded_w r) (cons (.coded_h r) (nil int))))
+    (append " shown" (append (ft_nums (cons (.shown_x r) (cons (.shown_y r) (cons (.shown_w r) (cons (.shown_h r) (nil int))))))
+      (append " frames" (append (ft_nums (cons (.count r) (nil int)))
+        (append " bytes" (append (ft_nums (cons len (nil int))) "\n")))))))))
+
+; The fixed values' line, in the record's order, from the settings read;
+; but across, the PPS's loop filter across slices, which no setting keeps,
+; is the record's own byte.
+(def ft_fixed ((r HevcRecord) (q HevcSps) (p HevcPps) (across int)) (list int)
+  (append "fixed"
+    (append (ft_nums (cons (.log2_min_cb q) (cons (.log2_ctb q) (cons (.log2_min_tb q) (cons (.log2_max_tb q)
+                     (cons (.depth_intra q) (cons (.depth_inter q) (cons (.luma_depth q) (cons (.chroma_depth q)
+                     (cons (.chroma_format q) (cons (ft_bit (.amp q)) (cons (ft_bit (.sao r)) (cons (ft_bit (.strong_intra q))
+                     (nil int))))))))))))))
+      (append (ft_nums (cons (ft_bit (.cu_qp_delta p)) (cons (sub (.log2_ctb q) (.cu_qp_delta_depth p))
+                       (cons (ft_bit (.transquant_bypass p)) (cons (ft_bit (.transform_skip p)) (cons (ft_bit (.sign_hiding p))
+                       (cons (ft_bit (.constrained_intra p)) (cons (.cb_qp_offset p) (cons (.cr_qp_offset p)
+                       (cons (.log2_merge_level p) (nil int)))))))))))
+              (append (ft_nums (cons across (cons (.max_dec_pics q) (nil int)))) "\n")))))
+
+; The lines of frames n up to count.
+(def ft_frames ((b bytes) (s bytes) (n int) (count int)) (list int)
+  (if (ge n count) "" (append (ft_frame n (hevc_record_frame b n) s) (ft_frames b s (add n 1) count))))
+
+; Frame n's line, the CRC-32 that of the stream's bytes where the record
+; says its slice data is.
+(def ft_frame ((n int) (f HevcRecFrame) (s bytes)) (list int)
+  (append "frame" (append (ft_nums (cons n (nil int)))
+    (append " au" (append (ft_nums (cons (.au f) (cons (.au_len f) (nil int))))
+      (append " slice" (append (ft_nums (cons (.slice_at f) (cons (.slice_len f) (nil int))))
+        (append " crc" (append (ft_nums (cons (ft_crc s (.slice_at f) (.slice_len f)) (nil int)))
+          (append (ft_named f)
+                  (append " refs" (append (ft_refs (.refs f)) "\n"))))))))))))
+
+; A frame's values, each after its name.
+(def ft_named ((f HevcRecFrame)) (list int)
+  (append (ft_one " nal" (.nal f)) (append (ft_one " type" (.slice f)) (append (ft_one " poc" (.poc f))
+    (append (ft_one " slot" (.slot f)) (append (ft_one " qp" (.qp f)) (append (ft_one " merge" (.merge f))
+      (append (ft_one " flags" (.flags f))
+        (append " deblock" (append (ft_nums (cons (.beta f) (cons (.tc f) (nil int))))
+          (append " chroma" (ft_nums (cons (.cb f) (cons (.cr f) (nil int)))))))))))))))
+(def ft_one ((name (list int)) (v int)) (list int) (append name (ft_nums (cons v (nil int)))))
+
+; The CRC-32 of len bytes of s from at; -1 if s does not have them.
+(def ft_crc ((s bytes) (at int) (len int)) int
+  (if (gt (add at len) (bytes_len s)) -1 (crc32 s at (add at len))))
+
+; References, each SLOT:ORDER with a space before.
+(def ft_refs ((rs (list HevcRef))) (list int)
+  (if (is_empty rs)
+      ""
+      (append " " (append (digits (.slot (head rs))) (append ":" (append (digits (.poc (head rs))) (ft_refs (tail rs))))))))
+
+; b with byte i changed to v.
+(def ft_poke ((b bytes) (i int) (v int)) bytes
+  (bytes_concat (cons (bytes_slice b 0 i) (cons (bytes_from_list (cons v (nil int))) (cons (bytes_slice b (add i 1) (bytes_len b)) (nil bytes))))))
+
+; The frames the scheduler is given, N:REFS, N! for an IDR; or why not.
+(def ft_sched ((b bytes) (s bytes)) (list int)
+  (match (hevc_record_read b)
+    ((Err why) why)
+    ((Ok r) (match (hevc_record_check b r (bytes_len s)) ((Err why) why) ((Ok fs) (ft_sched_text fs))))))
+(def ft_sched_text ((fs (list HevcFrame))) (list int)
+  (if (is_empty fs)
+      ""
+      (append (digits (.id (head fs)))
+              (append (if (.idr (head fs)) "!" "")
+                      (append (ft_nums (.refs (head fs))) (append ";" (ft_sched_text (tail fs))))))))
+
+; The record of the pattern, read here, says what its stream holds.
+(def test_pattern () int
+  (check_str "facts" (ft_text (ft_file "hevc-pattern.record") (ft_file "hevc-pattern.hevc")) (ft_facts "hevc-pattern.facts")))
+
+; The same with emulation-prevention bytes in every slice header, which
+; move the slice data from where the header's own bits would put it.
+(def test_extended () int
+  (check_str "facts" (ft_text (ft_file "hevc-extended.record") (ft_file "hevc-extended.hevc")) (ft_facts "hevc-extended.facts")))
+
+; The facts are there: the clip's line, 136 by 96 coded and 130 by 90
+; shown, so the tests above compare something.
+(def test_facts_read () int
+  (check_str "clip" (head (lines (ft_facts "hevc-pattern.facts"))) "clip 136 96 shown 0 0 130 90 frames 12 bytes 12266"))
+
+; What the scheduler is given: IDRs at 0 and 8; at 4 an I picture that
+; is none, which 5, 6 and 7 refer past, to 3, 2 and 1.
+(def test_scheduled () int
+  (check_str "frames" (ft_sched (ft_file "hevc-pattern.record") (ft_file "hevc-pattern.hevc"))
+             "0!;1 0;2 1 0;3 2 1 0;4;5 4 3 2 1;6 5 4 3 2;7 6 5 4 3;8!;9 8;10 9 8;11 10 9 8;"))
+
+; Wrong records the reader refuses by itself. The width shown, at 36,
+; 137 of 136 coded. Frame 1 is at 192. Its access unit's length, 831, is
+; at 196, its low byte 63: at 62 its slice data runs past it, and at 64
+; frame 2 does not follow it. Its slice data's offset, 2648, is at 200,
+; its low byte 88: at 89, with the length as it was, it runs past too.
+(def test_refused () int
+  (let (b (ft_file "hevc-pattern.record")
+        s (ft_file "hevc-pattern.hevc"))
+    (add (check_str "shown" (ft_sched (ft_poke b 36 137) s) "the picture shown is outside the coded one")
+      (add (check_str "shorter" (ft_sched (ft_poke b 196 62) s) "frame 1: its slice data is outside its access unit")
+        (add (check_str "longer" (ft_sched (ft_poke b 196 64) s) "frame 2: its access unit does not follow the one before")
+             (check_str "offset" (ft_sched (ft_poke b 200 89) s) "frame 1: its slice data is outside its access unit"))))))
+
+; Whether the record b of clip name, which the reader takes, differs
+; from the clip's facts.
+(def ft_differs ((name (list int)) (b bytes)) int
+  (let s (ft_file (append name ".hevc"))
+    (add (check_str "taken" (head (split_on 59 (ft_sched b s))) "0!")
+         (check_int "differs" (ft_bit (eq (ft_text b s) (ft_facts (append name ".facts")))) 0))))
+
+; Wrong records the reader takes, which only the stream shows. Frame 1's
+; slice data one byte on and, at 204, one shorter: 813 for 814, its low
+; byte 45 for 46.
+(def test_shifted_start () int
+  (ft_differs "hevc-pattern" (ft_poke (ft_poke (ft_file "hevc-pattern.record") 200 89) 204 45)))
+
+; In the extended clip, frame 1's slice data at 2658, its low byte 98,
+; where its header's bits end if the emulation-prevention byte is not
+; counted, for 2659.
+(def test_uncounted_offset () int
+  (ft_differs "hevc-extended" (ft_poke (ft_file "hevc-extended.record") 200 98)))
+
+; Frame 2's references swapped: it is at 256, they at 288 and 296, slot
+; 1 with order count 1 and slot 0 with 0.
+(def test_swapped_refs () int
+  (ft_differs "hevc-pattern"
+              (ft_poke (ft_poke (ft_poke (ft_poke (ft_file "hevc-pattern.record") 288 0) 292 0) 296 1) 300 1)))

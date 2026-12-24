@@ -1,0 +1,712 @@
+; hevc_hold_test.l0 -- tests of who holds each output buffer of the HEVC
+; decoder, and of the holds and the scheduler together.
+
+; ---------------------------------------------------------------- scripts
+
+; A clip's events are written as words, its frames numbered 0 to 9:
+;   i00        the IDR 0 queued, kept in slot 0
+;   p2110      frame 2 queued, kept in slot 1, naming frames 1 and 0
+;   1, x, 2    phase 1 ended; ran out of a buffer; phase 2 ended
+;   12         both ended, seen by one wake
+;   s, s01     a screen accepted without the clip; one showing 0 and 1
+;   r0         the release of frame 0's buffer told
+;   c, t       the clip closed; an alarm once 100 ms are up
+; All but the alarm are at time 0.
+
+; The digits of s as numbers.
+(def ho_digits ((s (list int))) (list int)
+  (if (is_empty s) (nil int) (cons (sub (head s) 48) (ho_digits (tail s)))))
+
+; Clip c after the event that word w writes.
+(def ho_event ((c HevcFlow) (w (list int))) HevcFlowed
+  (let ns (ho_digits (tail w))
+    (if (eq w "1") (hevc_flow_woken c (HevcSeen (Some (HevcP1Ok)) false) 0)
+        (eq w "x") (hevc_flow_woken c (HevcSeen (Some (HevcP1Exhausted)) false) 0)
+        (eq w "2") (hevc_flow_woken c (HevcSeen ((None HevcP1End)) true) 0)
+        (eq w "12") (hevc_flow_woken c (HevcSeen (Some (HevcP1Ok)) true) 0)
+        (eq w "c") (hevc_flow_closed c 0)
+        (eq w "t") (hevc_flow_woken c (HevcSeen ((None HevcP1End)) false) 100000000)
+        (starts_with w "s") (hevc_flow_accepted c ns 0)
+        (starts_with w "r") (hevc_flow_released c (.pages (nth (.outs (.hold c)) (hevc_hold_out (.hold c) (head ns)))) 0)
+        (hevc_flow_queued c (HevcFrame (head ns) (starts_with w "i") (tail (tail ns))) (head (tail ns)) 0))))
+
+; st after the events of words ws.
+(def ho_play ((st HevcFlowed) (ws (list (list int)))) HevcFlowed
+  (if (is_empty ws) st (ho_play (ho_event (ho_flow st) (head ws)) (tail ws))))
+
+; A step's clip.
+(def ho_flow ((st HevcFlowed)) HevcFlow (match st ((HevcFlowed c acts) c)))
+
+; n buffers' pages: 4096, 8192 and so on.
+(def ho_pages ((n int)) (list int) (if (le n 0) (nil int) (append (ho_pages (sub n 1)) (cons (mul n 4096) (nil int)))))
+
+; A clip that keeps m pictures on n buffers, n more than m, after the
+; events of script.
+(def ho_clip ((m int) (n int) (script (list int))) HevcFlowed
+  (match (hevc_flow_new m (ho_pages n))
+    ((Err why) (ho_clip 2 3 ""))
+    ((Ok c) (ho_play (HevcFlowed c (nil HevcAct)) (split_spaces script)))))
+
+; A clip that keeps two pictures, on three buffers, the fewest it may
+; have, after script. The tests are of this one unless they say.
+(def ho ((script (list int))) HevcFlowed (ho_clip 2 3 script))
+
+; What a step asked of the driver: p1 FRAME, p2 FRAME, decoded FRAME,
+; failed FRAME, full FRAME, dropped FRAME, stuck, drained, stray PHASE;
+; "; " between.
+(def ho_said ((st HevcFlowed)) (list int) (match st ((HevcFlowed c acts) (ho_acts acts))))
+
+; Actions as that text.
+(def ho_acts ((as (list HevcAct))) (list int)
+  (if (is_empty as) ""
+      (is_empty (tail as)) (ho_act (head as))
+      (append (ho_act (head as)) (append "; " (ho_acts (tail as))))))
+
+; An action as that text.
+(def ho_act ((a HevcAct)) (list int)
+  (match a
+    ((HevcStartP1 k f) (append "p1 " (digits f)))
+    ((HevcStartP2 k f) (append "p2 " (digits f)))
+    ((HevcDecoded f) (append "decoded " (digits f)))
+    ((HevcFailed f why) (append "failed " (digits f)))
+    ((HevcFull f) (append "full " (digits f)))
+    ((HevcDropped f) (append "dropped " (digits f)))
+    ((HevcStuck) "stuck")
+    ((HevcDrained) "drained")
+    ((HevcStray p) (append "stray " (digits p)))))
+
+; A clip's buffers: for each the frame in it and who holds it, w to
+; write, q the queue of frames to be shown, h the HVS, r a reference; or
+; "-" if it is free, and "x" if the decoder was given up.
+(def ho_holds ((st HevcFlowed)) (list int)
+  (let h (.hold (ho_flow st)) (ho_outs h (.outs h))))
+
+; Buffers os of h as that text.
+(def ho_outs ((h HevcHold) (os (list HevcOut))) (list int)
+  (if (is_empty os) ""
+      (is_empty (tail os)) (ho_out h (head os))
+      (append (ho_out h (head os)) (append " " (ho_outs h (tail os))))))
+
+; Buffer o of h as that text.
+(def ho_out ((h HevcHold) (o HevcOut)) (list int)
+  (if (hevc_out_free h o) "-"
+      (.lost h) "x"
+      (append (digits (.frame o))
+              (append (if (.write o) "w" "")
+                      (append (if (.queue o) "q" "") (append (if (.hvs o) "h" "") (if (hevc_referred h (.frame o)) "r" "")))))))
+
+; Checks what the last event of script asked, and the holds after it.
+(def ho_check ((script (list int)) (said (list int)) (holds (list int))) int
+  (let st (ho script)
+    (add (check_str (append script ": asked") (ho_said st) said)
+         (check_str (append script ": holds") (ho_holds st) holds))))
+
+; ------------------------------------------------------------- the pool
+
+; Why a clip that keeps two pictures cannot be on buffers at pages, or "".
+(def ho_refused ((pages (list int))) (list int)
+  (match (hevc_hold_new 2 pages) ((Ok h) "") ((Err why) why)))
+
+; Two pictures kept need three buffers, each of its own pages.
+(def test_pool () int
+  (add (check_str "two" (ho_refused (ho_pages 2)) "2 output buffers, too few for a clip that keeps 2 pictures")
+    (add (check_str "three" (ho_refused (ho_pages 3)) "")
+         (check_str "twice" (ho_refused (cons 4096 (ho_pages 3))) "two output buffers have the same pages"))))
+
+; Why a new clip of two pictures cannot follow the one script leaves, its
+; first frame numbered 2, or "".
+(def ho_again_why ((script (list int))) (list int)
+  (match (hevc_flow_again (ho_flow (ho script)) 2 2) ((Ok c) "") ((Err why) why)))
+
+; Frame 1 closed in phase 2: it still writes its buffer and reads 0's, so
+; no clip follows until it ends.
+(def test_again_undrained () int
+  (add (check_str "in phase 2" (ho_again_why "i00 1 2 p110 1 c") "the last clip is not yet drained")
+       (check_str "ended" (ho_again_why "i00 1 2 p110 1 c 2") "")))
+
+; Every slot used: 0 in slot 0 and 2 in slot 1; 1 is out of its slot and
+; on the screen. Frame 3 names 0, which it displaces, so when its phase 1
+; ends all three buffers are held, and it waits. The last release told
+; frees 1's buffer, and phase 2 starts there. When it ends 0 is free, and
+; 2, still in its slot, is not.
+(def test_pool_least () int
+  (let s "i00 1 2 p110 1 2 p211 1 2 s1 s2 s r2 p300 1"
+    (add (ho_check s "" "0r 1h 2r")
+      (add (ho_check (append s " r1") "p2 3" "0r 3wr 2r")
+           (ho_check (append s " r1 2") "decoded 3" "- 3qr 2r")))))
+
+; The same on as many buffers as the pictures it keeps, made by saying it
+; keeps one: with no screen showing the clip, frame 2 still waits for a
+; buffer that only its own decoding would free. Closing it lets go.
+(def test_pool_too_small () int
+  (let (s "i00 1 2 p110 1 2 s1 s r1 p200 1"
+        st (ho_clip 1 2 s))
+    (add (check_str "asked" (ho_said st) "")
+      (add (check_str "holds" (ho_holds st) "0r 1r")
+           (check_str "closed" (ho_holds (ho_clip 1 2 (append s " c"))) "- -")))))
+
+; ------------------------------------------------------ a frame's holds
+
+; A frame's buffer from its phase 2 to its release: held to write; then
+; by the queue; by the HVS from the screen accepted; and, its release
+; told, by its slot alone.
+(def test_one_frame () int
+  (add (ho_check "i00 1" "p2 0" "0wr - -")
+    (add (ho_check "i00 1 2" "decoded 0" "0qr - -")
+      (add (ho_check "i00 1 2 s0" "" "0hr - -")
+           (ho_check "i00 1 2 s0 s r0" "" "0r - -")))))
+
+; With no buffer free, frame 3's phase 1 ends and its phase 2 waits;
+; phase 1 goes on to frame 4 meanwhile. A screen showing 2 skips 0 and
+; 1, which the queue then lets go, and phase 2 starts in 0's buffer.
+(def test_no_buffer () int
+  (let s "i00 1 2 p110 1 2 p201 1 2 p312 1"
+    (add (ho_check s "" "0q 1q 2qr")
+      (add (ho_check (append s " p403") "p1 4" "0q 1q 2qr")
+           (ho_check (append s " p403 s2") "p2 3" "3wr - 2hr")))))
+
+; A refused screen is no event: the frame it would have shown waits, and
+; may still be shown.
+(def test_refused_screen () int
+  (check_bool "may be shown" (hevc_hold_shows (.hold (ho_flow (ho "i00 1 2"))) 0) true))
+
+; A screen superseded before the HVS takes it: 0 stays the HVS's until
+; its release is told, as it is at once then.
+(def test_superseded () int
+  (add (ho_check "i00 1 2 p110 1 2 s0 s1" "" "0hr 1hr -")
+       (ho_check "i00 1 2 p110 1 2 s0 s1 r0" "" "0r 1hr -")))
+
+; A release decided and taken back, as 0 is shown again before it is
+; told: 0 is held throughout, and 1's release is the one told.
+(def test_taken_back () int
+  (ho_check "i00 1 2 p110 1 2 s0 s1 s0 r1" "" "0hr 1r -"))
+
+; Once its release is told, a frame may not be shown again, though its
+; buffer is still a reference. Should a screen that names it be accepted
+; all the same, the HVS reads the buffer, and so holds it.
+(def test_shown_late () int
+  (let s "i00 1 2 p110 1 2 s0 s1 r0"
+    (add (check_bool "may be shown" (hevc_hold_shows (.hold (ho_flow (ho s))) 0) false)
+         (ho_check (append s " s0") "" "0hr 1hr -"))))
+
+; A frame on two layers of a screen is held once, and one release told
+; frees it. So is a buffer by its pages: another's pages free nothing.
+(def test_twice_on_screen () int
+  (let s "i00 1 2 s00 s"
+    (add (ho_check (append s " r0") "" "0r - -")
+         (check_str "another's" (ho_holds (hevc_flow_released (ho_flow (ho s)) 8192 0)) "0hr - -"))))
+
+; Frame 2 is given slot 0 while it names 0, the frame there: 0 is held
+; till 2 is decoded, though the slot is no longer its.
+(def test_slot_given_away () int
+  (let s "i00 1 2 p110 1 2 s1 s r1 p200"
+    (add (ho_check s "p1 2" "0r 1r -")
+      (add (ho_check (append s " 1") "p2 2" "0r 1r 2wr")
+           (ho_check (append s " 1 2") "decoded 2" "- 1r 2qr")))))
+
+; The HVS stalls, and tells no release: the buffers run out and frame 3
+; waits. One release told, it starts.
+(def test_hvs_stalls () int
+  (let s "i00 1 2 s0 p110 1 2 s1 p201 1 2 s2 p312 1"
+    (add (ho_check s "" "0h 1h 2hr")
+         (ho_check (append s " r0") "p2 3" "3wr 1h 2hr"))))
+
+; An IDR queued behind frame 2 empties the slots at once. 0 is still held
+; by 2, which names it, until 2 is decoded; 1, named by none, is free.
+(def test_idr_midway () int
+  (let s "i00 1 2 p110 1 2 s1 s r1 p210 i30"
+    (add (ho_check s "" "0r - -")
+      (add (ho_check (append s " 1") "p2 2; p1 3" "0r 2w -")
+           (ho_check (append s " 1 2") "decoded 2" "- 2q -")))))
+
+; A frame that fails keeps its slot, with no buffer, and lets go what it
+; named: 0, whose slot it took, is free. The next, which names it, fails.
+(def test_failed_in_slot () int
+  (let s "i00 1 2 s0 s r0 p100 x"
+    (add (ho_check s "failed 1" "- - -")
+         (ho_check (append s " p211") "failed 2" "- - -"))))
+
+; With three frames queued a fourth is full: it has no slot and names
+; nothing, so 0, whose slot it would take, stays a reference.
+(def test_full_changes_nothing () int
+  (let s "i00 1 2 p110 p211 p312 p413 p504"
+    (add (check_str "asked" (ho_said (ho s)) "full 5")
+      (add (check_int "naming" (length (.users (.hold (ho_flow (ho s))))) 4)
+           (check_bool "0 in its slot" (hevc_in_slot (.slots (.hold (ho_flow (ho s)))) 0) true)))))
+
+; -------------------------------------------------------- off the screen
+
+; The clip taken off the screen while 1 is in phase 2. No frame waits
+; then; 1, which ends later, waits as any frame does, to be shown if the
+; clip comes back; and the close lets it go.
+(def test_cut () int
+  (let s "i00 1 2 s0 p110 1 s"
+    (add (ho_check s "" "0hr 1wr -")
+      (add (ho_check (append s " r0 2") "decoded 1" "0r 1qr -")
+           (ho_check (append s " r0 2 c") "drained" "- - -")))))
+
+; A frame waiting when the clip is taken off is let go.
+(def test_cut_lets_go () int
+  (ho_check "i00 1 2 p110 1 2 s0 s" "" "0hr 1r -"))
+
+; A screen without the clip, accepted before the clip is first shown,
+; takes nothing off: 0, decoded ahead, still waits.
+(def test_before_first_shown () int
+  (add (ho_check "i00 1 2 s" "" "0qr - -")
+       (ho_check "i00 1 2 s s0" "" "0hr - -")))
+
+; ------------------------------------------------------------- the close
+
+; Whether a new screen may show frame f after script.
+(def ho_may ((script (list int)) (f int)) bool (hevc_hold_shows (.hold (ho_flow (ho script))) f))
+
+; Closed with 0 on the screen and 1 waiting to be shown. A new screen
+; may still name 0, which the last accepted screen named and which has
+; its HVS hold; 1 may not. 1 is let go, and 0 stays the HVS's until its
+; release is told. A screen without 0 ends that: 0 can't come back.
+(def test_close_on_screen () int
+  (let s "i00 1 2 p110 1 2 s0"
+    (add (check_bool "0 before" (ho_may s 0) true)
+      (add (check_bool "1 before" (ho_may s 1) true)
+        (add (check_bool "0 after" (ho_may (append s " c") 0) true)
+          (add (check_bool "1 after" (ho_may (append s " c") 1) false)
+            (add (ho_check (append s " c") "drained" "0h - -")
+              (add (ho_check (append s " c s0") "" "0h - -")
+                (add (ho_check (append s " c s") "" "0h - -")
+                  (add (check_bool "0 after leave" (ho_may (append s " c s") 0) false)
+                       (ho_check (append s " c s r0") "" "- - -")))))))))))
+
+; A fade after a close: 60 screens that name the last frame keep it.
+; Then a screen without it, and naming it again is refused by the rule.
+(def test_close_fade () int
+  (let s "i00 1 2 s0 c"
+    (add (check_bool "kept" (ho_may s 0) true)
+      (add (ho_check (append s " s0 s0 s0") "" "0h - -")
+           (check_bool "left" (ho_may (append s " s0 s") 0) false)))))
+
+; A second clip on the same pool: the first one's last frame stays held
+; while the second decodes. The pool is not started again.
+(def test_second_clip () int
+  (match (hevc_flow_new 2 (ho_pages 3))
+    ((Err why) (fail_because "pool" why))
+    ((Ok c)
+      (let (st (ho_play (HevcFlowed c (nil HevcAct)) (split_spaces "i00 1 2 s0 c"))
+            c1 (ho_flow st))
+        (match (hevc_flow_again c1 2 1)
+          ((Err why) (fail_because "again" why))
+          ((Ok c2)
+            (add (check_str "held" (ho_outs (.hold c2) (.outs (.hold c2))) "0h - -")
+                 (check_bool "may name 0" (hevc_hold_shows (.hold c2) 0) true))))))))
+
+; Should a screen that names a closed clip's frame after it was left
+; out be accepted all the same, the HVS reads the buffer, and so holds
+; it: the driver is to refuse it, and the holds stay true if it does not.
+(def test_close_shown_anyway () int
+  (ho_check "i00 1 2 s0 c s s0" "" "0h - -"))
+
+; Closed in phase 2: the buffer is held to write until phase 2 ends, and
+; then by nothing, as no screen will show it; nor is the player told of a
+; frame decoded.
+(def test_close_in_p2 () int
+  (add (ho_check "i00 1 c" "" "0w - -")
+    (add (ho_check "i00 1 c 2" "dropped 0; drained" "- - -")
+         (check_bool "may be shown" (ho_may "i00 1 c 2" 0) false))))
+
+; The same where 2 names 1, whose slot it took, and the HVS reads 0: 1
+; is held until 2 is decoded, and 0 until its release is told.
+(def test_close_in_p2_held () int
+  (let s "i00 1 2 s0 p100 1 2 p201 1"
+    (add (ho_check s "p2 2" "0h 1qr 2wr")
+      (add (ho_check (append s " c") "" "0h 1r 2w")
+        (add (ho_check (append s " c 2") "dropped 2; drained" "0h - -")
+             (ho_check (append s " c 2 s r0") "" "- - -"))))))
+
+; Closed in phase 1: what its frame names is held until phase 1 ends.
+(def test_close_in_p1 () int
+  (add (ho_check "i00 1 2 p110 c" "" "0r - -")
+       (ho_check "i00 1 2 p110 c 1" "dropped 1; drained" "- - -")))
+
+; Closed while 3 waits for a buffer: it is dropped, every buffer freed
+; starts nothing, and the clip is drained at once.
+(def test_close_while_waiting () int
+  (ho_check "i00 1 2 p110 1 2 p201 1 2 p312 1 c" "dropped 3; drained" "- - -"))
+
+; Closed with 0 in phase 2 and 1, which names it, in phase 1. Phase 2
+; ending first leaves 0 held by 1 until phase 1 ends; phase 1 ending
+; first leaves 0 held to write; and both at once leave nothing held.
+(def test_close_in_both () int
+  (add (ho_check "i00 1 p110 c 2" "dropped 0" "0r - -")
+    (add (ho_check "i00 1 p110 c 2 1" "dropped 1; drained" "- - -")
+      (add (ho_check "i00 1 p110 c 1" "dropped 1" "0w - -")
+        (add (ho_check "i00 1 p110 c 1 2" "dropped 0; drained" "- - -")
+             (ho_check "i00 1 p110 c 12" "dropped 0; dropped 1; drained" "- - -"))))))
+
+; ------------------------------------------------------ the decoder stuck
+
+; A phase 2 that times out frees nothing, then or later: nothing says the
+; decoder has stopped. Not 0's buffer, whose release is told, nor one
+; that held no frame.
+(def test_timed_out () int
+  (add (ho_check "i00 1 2 s0 p110 1 t" "stuck; failed 1" "x x x")
+       (ho_check "i00 1 2 s0 p110 1 t s r0 c" "" "x x x")))
+
+; Nor does a phase 1 that times out, though it writes no output buffer:
+; phase 2 could read any.
+(def test_p1_timed_out () int
+  (ho_check "i00 1 2 s0 p110 t" "stuck; failed 1" "x x x"))
+
+; The same once the clip is closed, which is then never drained, though
+; the latch comes late: it is a stray, and frees nothing.
+(def test_timed_out_closing () int
+  (add (ho_check "i00 1 2 s0 p110 1 c t" "stuck; failed 1" "x x x")
+    (add (ho_check "i00 1 2 s0 p110 1 c t 2" "stray 2" "x x x")
+         (ho_check "i00 1 2 s0 p110 1 c t 2 s r0" "" "x x x"))))
+
+; --------------------------------------------------------- the property
+
+; The other version keeps every frame ever queued, and asks the rule of
+; its whole history: no list of slots, and nothing kept per buffer.
+
+; A frame queued: its number, the frames it names, its slot and whether
+; it is an IDR; its stage, 0 to be decoded, 1 in phase 2, 2 decoded, 3
+; failed or dropped; its buffer while no later frame has it, else -1;
+; whether it waits to be shown; and whether the HVS may read it.
+(data HoFrame (HoFrame (id int) (refs (list int)) (slot int) (idr bool) (stage int) (out int) (wait bool) (read bool)))
+
+; Every frame queued, latest first; the frames on the screen; the
+; frames of closed clips that the last accepted screen named and that
+; the HVS may still read; the first frame of the open clip; and whether
+; the clip is closed, and the decoder stuck.
+(data HoWorld (HoWorld (all (list HoFrame)) (screen (list int)) (kept (list int)) (from int) (over bool) (hung bool)))
+
+; Whether some frame of fs queued after f is an IDR or has slot.
+; Frames of a later clip start with an IDR, so they displace earlier
+; ones.
+(def ho_displaced ((fs (list HoFrame)) (f int) (slot int)) bool
+  (if (or (is_empty fs) (le (.id (head fs)) f)) false
+      (or (.idr (head fs)) (eq (.slot (head fs)) slot)) true
+      (ho_displaced (tail fs) f slot)))
+
+; Whether a frame of fs still to be decoded, or in phase 2, names f.
+(def ho_needed ((fs (list HoFrame)) (f int)) bool
+  (if (is_empty fs) false (if (and (le (.stage (head fs)) 1) (any_eq f (.refs (head fs)))) true (ho_needed (tail fs) f))))
+
+; Whether any device, any frame or the player may still use f's buffer.
+; A closed clip's slots are empty, so a frame of an earlier clip is not
+; held by its slot.
+(def ho_used ((w HoWorld) (f HoFrame)) bool
+  (or (eq (.stage f) 1)
+      (or (.wait f)
+          (or (.read f)
+              (or (ho_needed (.all w) (.id f))
+                  (and (ge (.id f) (.from w)) (and (not (.over w)) (not (ho_displaced (.all w) (.id f) (.slot f))))))))))
+
+; Whether buffer k is free in w, all its frames being fs.
+(def ho_free ((w HoWorld) (fs (list HoFrame)) (k int)) bool
+  (if (is_empty fs) (not (.hung w))
+      (and (eq (.out (head fs)) k) (ho_used w (head fs))) false
+      (ho_free w (tail fs) k)))
+
+; fs with frame f's stage now stage, and its buffer, where k is one, k,
+; which no other frame then has.
+(def ho_stage ((fs (list HoFrame)) (f int) (stage int) (k int)) (list HoFrame)
+  (if (is_empty fs)
+      fs
+      (let g (head fs)
+        (cons (if (eq (.id g) f) (.out (.stage g stage) (if (ge k 0) k (.out g)))
+                  (and (ge k 0) (eq (.out g) k)) (.out g -1)
+                  g)
+              (ho_stage (tail fs) f stage k)))))
+
+; fs with those numbered above last still waiting to be shown, if they
+; were, and no other; and those in shown that have a buffer read by the
+; HVS.
+(def ho_screened ((fs (list HoFrame)) (shown (list int)) (last int)) (list HoFrame)
+  (if (is_empty fs)
+      fs
+      (let g (head fs)
+        (cons (.wait (.read g (or (.read g) (and (ge (.out g) 0) (any_eq (.id g) shown)))) (and (.wait g) (gt (.id g) last)))
+              (ho_screened (tail fs) shown last)))))
+
+; fs with frame f waiting to be shown.
+(def ho_waits ((fs (list HoFrame)) (f int)) (list HoFrame)
+  (if (is_empty fs) fs (if (eq (.id (head fs)) f) (cons (.wait (head fs) true) (tail fs)) (cons (head fs) (ho_waits (tail fs) f)))))
+
+; fs with frame f no longer read by the HVS.
+(def ho_unread ((fs (list HoFrame)) (f int)) (list HoFrame)
+  (if (is_empty fs) fs (if (eq (.id (head fs)) f) (cons (.read (head fs) false) (tail fs)) (cons (head fs) (ho_unread (tail fs) f)))))
+
+; A random run: the clip and the world; how many pictures it keeps; the
+; next frame; the time; how often it was said to be drained; and what
+; broke first, or "".
+(data HoRun (HoRun (c HevcFlow) (w HoWorld) (keeps int) (next int) (now int) (drained int) (broken (list int))))
+
+; r with why broken, unless something was already.
+(def ho_broke ((r HoRun) (why (list int))) HoRun (if (is_empty (.broken r)) (.broken r why) r))
+
+; Run r, whose world has the event in it, after step st, the clip's
+; answer to it: the world after each action, and everything checked.
+(def ho_took ((r HoRun) (st HevcFlowed)) HoRun
+  (match st ((HevcFlowed c acts) (ho_checked (ho_acted (.c r c) acts)))))
+
+; r after acts. The buffer a frame's phase 2 is given must be free, and
+; frames are decoded only while the clip is open, and dropped only once
+; it is closed.
+(def ho_acted ((r HoRun) (acts (list HevcAct))) HoRun
+  (if (is_empty acts)
+      r
+      (let (w (.w r)
+            fs (.all w))
+        (ho_acted (match (head acts)
+                    ((HevcStartP2 s f)
+                      (let (k (hevc_hold_out (.hold (.c r)) f)
+                            r1 (.w r (.all w (ho_stage fs f 1 k))))
+                        (if (lt k 0) (ho_broke r1 "phase 2 with no buffer")
+                            (ho_free w fs k) r1
+                            (ho_broke r1 "phase 2 given a buffer in use"))))
+                    ((HevcDecoded f)
+                      (let r1 (.w r (.all w (ho_waits (ho_stage fs f 2 -1) f)))
+                        (if (.over w) (ho_broke r1 "a frame decoded in a clip closed") r1)))
+                    ((HevcFailed f why) (.w r (.all w (ho_stage fs f 3 -1))))
+                    ((HevcDropped f)
+                      (let r1 (.w r (.all w (ho_stage fs f 3 -1)))
+                        (if (.over w) r1 (ho_broke r1 "a frame dropped in a clip open"))))
+                    ((HevcStuck) (.w r (.hung (.all w (ho_closed_wait (.all w))) true)))
+                    ((HevcDrained) (.drained r (add (.drained r) 1)))
+                    ((HevcStartP1 s f) r) ((HevcFull f) r) ((HevcStray p) r))
+                  (tail acts)))))
+
+; r with what is wrong, if anything: a buffer free in one version and not
+; in the other; a frame that may be shown in one and not in the other; a
+; frame waiting for phase 2, idle in an open clip, with a buffer free, or
+; with no frame waiting to be shown or read by the HVS to blame.
+(def ho_checked ((r HoRun)) HoRun
+  (let (w (.w r)
+        s (.sched (.c r))
+        waits (and (lt (.p2 s) 0) (and (not (is_empty (.ready s))) (and (not (.over w)) (not (.hung w))))))
+    (if (not (ho_agree w (.hold (.c r)) (.outs (.hold (.c r))) 0)) (ho_broke r "a buffer free in one version only")
+        (not (ho_shows_agree (.hold (.c r)) w (.all w))) (ho_broke r "a frame may be shown in one version only")
+        (and waits (ge (hevc_hold_free (.hold (.c r))) 0)) (ho_broke r "phase 2 idle with a buffer free")
+        (and waits (is_empty (ho_showable (.all w)))) (ho_broke r "phase 2 waits and no screen is to blame")
+        r)))
+
+; Whether w and h agree which of buffers os, from k on, are free.
+(def ho_agree ((w HoWorld) (h HevcHold) (os (list HevcOut)) (k int)) bool
+  (if (is_empty os) true (if (eq (hevc_out_free h (head os)) (ho_free w (.all w) k)) (ho_agree w h (tail os) (add k 1)) false)))
+
+; Whether a new screen may show f, one of w's frames: one kept from a
+; closed clip, if the HVS may still read it; none other of a closed
+; clip; else one decoded that waits or that the HVS may read.
+(def ho_may_show ((w HoWorld) (f HoFrame)) bool
+  (if (any_eq (.id f) (.kept w))
+      (and (eq (.stage f) 2) (.read f))
+      (or (.over w) (lt (.id f) (.from w))) false
+      (and (eq (.stage f) 2) (or (.wait f) (.read f)))))
+
+; Whether h agrees with w which of its frames fs may be shown.
+(def ho_shows_agree ((h HevcHold) (w HoWorld) (fs (list HoFrame))) bool
+  (if (is_empty fs) true (if (eq (hevc_hold_shows h (.id (head fs))) (ho_may_show w (head fs))) (ho_shows_agree h w (tail fs)) false)))
+
+; Those of w's frames fs that a new screen may show.
+(def ho_offered ((w HoWorld) (fs (list HoFrame))) (list int)
+  (if (is_empty fs) (nil int) (if (ho_may_show w (head fs)) (cons (.id (head fs)) (ho_offered w (tail fs))) (ho_offered w (tail fs)))))
+
+; The frames of fs that wait to be shown or are read by the HVS.
+(def ho_showable ((fs (list HoFrame))) (list int)
+  (if (is_empty fs) (nil int) (if (or (.wait (head fs)) (.read (head fs))) (cons (.id (head fs)) (ho_showable (tail fs))) (ho_showable (tail fs)))))
+
+; The frames of fs that the HVS reads and that are not on screen, whose
+; releases may be told.
+(def ho_tellable ((fs (list HoFrame)) (screen (list int))) (list int)
+  (if (is_empty fs) (nil int)
+      (and (.read (head fs)) (not (any_eq (.id (head fs)) screen))) (cons (.id (head fs)) (ho_tellable (tail fs) screen))
+      (ho_tellable (tail fs) screen)))
+
+; The frames of fs in a slot of the open clip, from on, any of all
+; having displaced the others.
+(def ho_slotted ((fs (list HoFrame)) (all (list HoFrame)) (from int)) (list int)
+  (if (is_empty fs) (nil int)
+      (lt (.id (head fs)) from) (ho_slotted (tail fs) all from)
+      (ho_displaced all (.id (head fs)) (.slot (head fs))) (ho_slotted (tail fs) all from)
+      (cons (.id (head fs)) (ho_slotted (tail fs) all from))))
+
+; One of xs, which is not empty, from seed z.
+(def ho_pick ((xs (list int)) (z int)) int (nth xs (rand_below z (length xs))))
+
+; xs, each of them kept one time in two, from seed z.
+(def ho_some ((xs (list int)) (z int)) (list int)
+  (if (is_empty xs) xs (if (eq (rand_below z 2) 0) (cons (head xs) (ho_some (tail xs) (rand_next z))) (ho_some (tail xs) (rand_next z)))))
+
+; The events of a random run. A frame queued: the first and one in ten an
+; IDR, the rest naming some of the frames in slots; in any slot the clip
+; has. One answered as full, or failed as the clip is over, is not the
+; world's, and the first is tried again.
+(def ho_queue ((r HoRun) (z int)) HoRun
+  (let (w (.w r)
+        n (.next r)
+        z2 (rand_next z)
+        idr (or (eq n (.from w)) (eq (rand_below z 10) 0))
+        slot (rand_below z2 (.keeps r))
+        refs (if idr (nil int) (ho_some (ho_slotted (.all w) (.all w) (.from w)) (rand_next z2)))
+        f (HevcFrame n idr refs)
+        st (hevc_flow_queued (.c r) f slot (.now r)))
+    (if (or (.over w) (.hung w)) (ho_took (.next r (add n 1)) st)
+        (eq (ho_said st) (append "full " (digits n))) (ho_took r st)
+        (ho_took (.next (.w r (.all w (cons (HoFrame n refs slot idr 0 -1 false false) (.all w)))) (add n 1)) st))))
+
+; A screen accepted, showing frames fs. Those kept from a closed clip
+; stay only if this screen names them. Only a screen that takes the
+; open clip's own frames off the screen ends that clip's queue holds.
+(def ho_accept ((r HoRun) (fs (list int))) HoRun
+  (let (w (.w r)
+        last (if (not (is_empty fs)) (ho_greatest fs)
+                 (ho_open_on (.screen w) (.from w)) (.next r)
+                 -1))
+    (ho_took (.w r (.kept (.screen (.all w (ho_screened (.all w) fs last)) fs) (ho_kept_named (.kept w) fs (nil int))))
+             (hevc_flow_accepted (.c r) fs (.now r)))))
+
+; Whether screen names a frame of the open clip.
+(def ho_open_on ((screen (list int)) (from int)) bool
+  (if (is_empty screen) false (if (ge (head screen) from) true (ho_open_on (tail screen) from))))
+
+; Those of kept that fs still names, onto acc reversed.
+(def ho_kept_named ((kept (list int)) (fs (list int)) (acc (list int))) (list int)
+  (if (is_empty kept) (rev acc)
+      (ho_kept_named (tail kept) fs (if (any_eq (head kept) fs) (cons (head kept) acc) acc))))
+
+; The greatest of fs, which is not empty.
+(def ho_greatest ((fs (list int))) int (head (rev (sort fs))))
+
+; A random screen: without the clip, or if any frame may be shown, with
+; one, one twice, or two, as in a fade; one time in eight, any with a
+; buffer, even one that no screen may show.
+(def ho_screen ((r HoRun) (z int)) HoRun
+  (let (k (rand_below z 8)
+        fs (if (eq k 1) (ho_buffered (.all (.w r))) (ho_offered (.w r) (.all (.w r))))
+        z2 (rand_next z))
+    (if (or (is_empty fs) (eq k 0)) (ho_accept r (nil int))
+        (let a (ho_pick fs z2)
+          (ho_accept r (cons a (if (lt k 5) (nil int) (eq k 5) (cons a (nil int)) (cons (ho_pick fs (rand_next z2)) (nil int)))))))))
+
+; The frames of fs that have a buffer.
+(def ho_buffered ((fs (list HoFrame))) (list int)
+  (if (is_empty fs) (nil int) (if (ge (.out (head fs)) 0) (cons (.id (head fs)) (ho_buffered (tail fs))) (ho_buffered (tail fs)))))
+
+; The release of frame f's buffer told.
+(def ho_tell((r HoRun) (f int)) HoRun
+  (let h (.hold (.c r))
+    (ho_took (.w r (.all (.w r) (ho_unread (.all (.w r)) f)))
+             (hevc_flow_released (.c r) (.pages (nth (.outs h) (hevc_hold_out h f))) (.now r)))))
+
+; The clip closed. Frames waiting to be shown are let go; those the
+; last accepted screen named, and that the HVS may still read, are kept.
+(def ho_close ((r HoRun)) HoRun
+  (let w (.w r)
+    (ho_took (.w r (.kept (.over (.all w (ho_closed_wait (.all w))) true) (ho_kept_read (.all w) (.screen w) (nil int))))
+             (hevc_flow_closed (.c r) (.now r)))))
+
+; Those of screen that fs still has the HVS reading, onto acc reversed.
+(def ho_kept_read ((fs (list HoFrame)) (screen (list int)) (acc (list int))) (list int)
+  (if (is_empty fs) (rev acc)
+      (ho_kept_read (tail fs) screen
+                    (if (and (.read (head fs)) (any_eq (.id (head fs)) screen)) (cons (.id (head fs)) acc) acc))))
+
+; fs with none waiting to be shown.
+(def ho_closed_wait ((fs (list HoFrame))) (list HoFrame)
+  (if (is_empty fs) fs (cons (.wait (head fs) false) (ho_closed_wait (tail fs)))))
+
+; One random step of r from seed z. Time goes on 0 to 5 ms; a wake with
+; neither latch set is early, or one time in four late enough for any
+; phase to have run out.
+(def ho_step ((r HoRun) (z int)) HoRun
+  (let (k (rand_below z 60)
+        z2 (rand_next z)
+        r1 (.now r (add (.now r) (rand_below z2 5000000)))
+        z3 (rand_next z2)
+        p1 (Some (if (eq (rand_below z3 12) 0) (HevcP1Exhausted) (HevcP1Ok)))
+        tells (ho_tellable (.all (.w r1)) (.screen (.w r1))))
+    (if (lt k 15) (ho_queue r1 z3)
+        (lt k 24) (ho_took r1 (hevc_flow_woken (.c r1) (HevcSeen p1 false) (.now r1)))
+        (lt k 33) (ho_took r1 (hevc_flow_woken (.c r1) (HevcSeen ((None HevcP1End)) true) (.now r1)))
+        (lt k 39) (ho_took r1 (hevc_flow_woken (.c r1) (HevcSeen p1 true) (.now r1)))
+        (lt k 48) (ho_screen r1 z3)
+        (lt k 58) (if (is_empty tells) r1 (ho_tell r1 (ho_pick tells z3)))
+        (eq k 58) (ho_took r1 (hevc_flow_woken (.c r1) (HevcSeen ((None HevcP1End)) false) (add (.now r1) (if (eq (rand_below z3 4) 0) 100000000 0))))
+        (eq (rand_below z3 4) 0) (ho_close r1)
+        (ho_drained r1) (ho_again r1)
+        r1)))
+
+; Whether the clip is closed and drained, and the decoder not stuck.
+(def ho_drained ((r HoRun)) bool
+  (and (.over (.w r)) (and (not (.hung (.w r))) (ho_none_running (.all (.w r))))))
+
+; Whether none of fs is still to be decoded or in phase 2.
+(def ho_none_running ((fs (list HoFrame))) bool
+  (if (is_empty fs) true (if (le (.stage (head fs)) 1) false (ho_none_running (tail fs)))))
+
+; A new clip on the same pool, with the holds the buffers have. Frame
+; numbers go on, never used twice.
+(def ho_again ((r HoRun)) HoRun
+  (match (hevc_flow_again (.c r) (.keeps r) (.next r))
+    ((Err why) (ho_broke r why))
+    ((Ok c) (.c (.w r (.from (.over (.w r) false) (.next r))) c))))
+
+; r after n random steps from seed z.
+(def ho_steps ((r HoRun) (z int) (n int)) HoRun
+  (if (le n 0) r (ho_steps (ho_step r z) (rand_next (rand_next (rand_next z))) (sub n 1))))
+
+; r with every release that may be told, told.
+(def ho_tell_all ((r HoRun)) HoRun
+  (let tells (ho_tellable (.all (.w r)) (.screen (.w r)))
+    (if (is_empty tells) r (ho_tell_all (ho_tell r (head tells))))))
+
+; r after n rounds of both phases ended well, each frame taken off the
+; screen and its release told.
+(def ho_settled ((r HoRun) (n int)) HoRun
+  (if (le n 0)
+      r
+      (let (r1 (ho_took r (hevc_flow_woken (.c r) (HevcSeen (Some (HevcP1Ok)) true) (.now r)))
+            fs (ho_offered (.w r1) (.all (.w r1))))
+        (ho_settled (ho_tell_all (ho_accept (if (is_empty fs) r1 (ho_accept r1 (cons (ho_greatest fs) (nil int)))) (nil int))) (sub n 1)))))
+
+; What a run ended wrong, or "": let finish, no phase runs and no frame
+; waits, whatever happened before; then closed, with no screen showing
+; it, every buffer is free and it was said once to be drained; or, with
+; the decoder stuck, none is free and it was never.
+(def ho_ended ((r HoRun)) (list int)
+  (let (r1 (ho_settled r 12)
+        s (.sched (.c r1))
+        r2 (ho_close r1)
+        free (ho_count_free (.hold (.c r2)) (.outs (.hold (.c r2)))))
+    (if (not (is_empty (.broken r2))) (.broken r2)
+        (.hung (.w r2)) (if (and (eq free 0) (eq (.drained r2) (.drained r))) "" "a stuck decoder let go")
+        (not (and (lt (.p1 s) 0) (and (lt (.p2 s) 0) (and (is_empty (.ready s)) (is_empty (.waiting s)))))) "a frame waits for ever"
+        (not (eq free (length (.outs (.hold (.c r2)))))) "a buffer held for ever"
+        (lt (.drained r2) 1) "not drained once"
+        "")))
+
+; How many of buffers os of h are free.
+(def ho_count_free ((h HevcHold) (os (list HevcOut))) int
+  (if (is_empty os) 0 (add (if (hevc_out_free h (head os)) 1 0) (ho_count_free h (tail os)))))
+
+; Of n runs from seed z on, the first that broke, as its seed and what
+; broke; "" if none did. Each keeps 1 to 5 pictures on 1 to 3 buffers
+; more, and is 20 to 119 steps.
+(def ho_runs ((z int) (n int)) (list int)
+  (if (le n 0)
+      ""
+      (let (keeps (add 1 (rand_below z 5))
+            z2 (rand_next z)
+            why (match (hevc_flow_new keeps (ho_pages (add keeps (add 1 (rand_below z2 3)))))
+                  ((Err e) e)
+                  ((Ok c) (ho_ended (ho_steps (HoRun c (HoWorld (nil HoFrame) (nil int) (nil int) 0 false false) keeps 0 0 0 "") z2 (add 20 (rand_below z 100)))))))
+        (if (is_empty why) (ho_runs (rand_next (rand_next z2)) (sub n 1)) (append "seed " (append (digits z) (append ": " why)))))))
+
+; Over 400 random runs of every event there is, the holds and the other
+; version agree after each step which buffers are free and which frames
+; may be shown, phase 2 is given only a free one, and it never waits with
+; one free, nor with no screen to blame. Every run let finish, every
+; buffer is free in the end, unless the decoder was stuck. A run may
+; close a clip and open another on the same pool, two or three clips.
+(def test_hold_property () int
+  (check_str "the first run that broke" (ho_runs 1 400) ""))

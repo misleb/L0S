@@ -1,6 +1,7 @@
 # Feature request: the Raspberry Pi 5's H.265 decoder as regions, and its interrupt
 
-Status: open
+Status: landed (L0 commit 3050d5b): the three regions and interrupt 130 as
+asked, on which a Pi 5 decodes clips (L0S roadmap 0083)
 Project: L0S, a microkernel in L0, running on QEMU's virt board and on a
 Raspberry Pi 5 (L0S roadmap 0083, which 0084 needs)
 

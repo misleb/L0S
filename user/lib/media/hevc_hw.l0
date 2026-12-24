@@ -1,0 +1,278 @@
+; hevc_hw.l0 -- the Raspberry Pi 5's HEVC decoder as a driver holds it: its
+; clock turned on, its interrupt bound, and the IOMMU in front of it,
+; iommu2, with tables of the driver's, through which alone it reaches
+; memory; then a phase started by its writes (hevc_job), and what its
+; interrupt says has ended. iommu2 is iommu4's twin, so its registers,
+; its aperture and the words of its tables are user/sbin/hvs/iommu.l0's,
+; and it shares iommu4's cache. A program that links this is flagged dev.
+;
+; What the decoder was given stays its own: the kernel never frees a
+; driver's DMA pages, even once it has ended, so a phase that does not
+; end in time writes over nobody's.
+
+; ------------------------------------------------------------- the device
+
+; Its registers, its interrupt control and iommu2 in the CPU's map
+; (bcm2712-ds.dtsi), and the bytes of each; and its interrupt, SPI 98.
+(def hevc_regs_base () int 68727865344)     ; 0x1000800000
+(def hevc_regs_bytes () int 65536)
+(def hevc_intc_base () int 68728127488)     ; 0x1000840000
+(def hevc_intc_bytes () int 4096)
+(def hevc_iommu_base () int 68719497472)    ; 0x1000005100
+(def hevc_irq () int 130)
+
+; The version register, and what the one decoder this knows reads there.
+(def hevc_r_version () int 60)              ; 0x3C
+(def hevc_version () int 514)               ; 0x202
+
+; ------------------------------------------------------------- interrupts
+
+; The interrupt control's one register. Bits 0 and 4 are phase 1's and
+; phase 2's latches, each set as the phase ends and cleared by writing 1.
+; Bits 2 and 6 enable the two, on the edge that bits 1 and 5 choose, 0 as
+; a phase ends. Bit 8 raises the interrupt by itself. Bits 20 to 31 are
+; other cores'.
+(def hevc_enables () int 68)                ; 0x44
+(def hevc_latches () int 17)                ; 0x11
+(def hevc_others () int 4293918720)         ; 0xFFF00000
+
+; What is written to clear the latches set in v, the register as read,
+; with the enables as given: the other cores' bits as they were.
+(def hevc_clear_word ((v int) (enables int)) int
+  (bit_or (bit_and v (bit_or (hevc_latches) (hevc_others))) enables))
+
+; ------------------------------------------------------------- the clock
+
+; The firmware's number for the decoder's clock, and the tags that ask
+; its highest rate, set its rate and turn it on.
+(def hevc_clock () int 11)
+(def hevc_tag_highest () int 196612)        ; 0x00030004
+(def hevc_tag_rate () int 229378)           ; 0x00038002
+(def hevc_tag_state () int 229377)          ; 0x00038001
+
+; A property buffer of one tag: its bytes, a request's code, the tag, its
+; value's bytes, its code, the value vs, and the end.
+(def hevc_property ((tag int) (vs (list int))) (list int)
+  (let n (mul 4 (length vs))
+    (cons (add n 24) (cons 0 (cons tag (cons n (cons 0 (append vs (cons 0 (nil int))))))))))
+
+; What the firmware's reply r says of the decoder's clock, its second
+; value; or -1 if it did not answer, or of another clock.
+(def hevc_clock_said ((r (Option (list int)))) int
+  (match r
+    ((None) -1)
+    ((Some ws)
+      (if (and (property_answered ws) (and (ge (length ws) 7) (eq (nth ws 5) (hevc_clock)))) (nth ws 6) -1))))
+
+; Tag asked of the firmware for the decoder's clock, with vs after the
+; clock's number: what it says.
+(def hevc_clock_asked ((mb Mailbox) (tag int) (vs (list int))) int
+  (let ws (hevc_property tag (cons (hevc_clock) vs))
+    (hevc_clock_said (mailbox_ask mb ws (length ws)))))
+
+; The decoder's clock set to its highest rate, then turned on: its rate
+; in Hz; or -1 if the firmware would not. A clock's state has bit 0 set
+; if it is on, and bit 1 if there is none.
+(def hevc_clocked ((mb Mailbox)) int
+  (let highest (hevc_clock_asked mb (hevc_tag_highest) (cons 0 (nil int)))
+    (if (le highest 0)
+        -1
+        (let (rate (hevc_clock_asked mb (hevc_tag_rate) (cons highest (cons 0 (nil int))))
+              state (hevc_clock_asked mb (hevc_tag_state) (cons 1 (nil int))))
+          (if (and (gt rate 0) (and (ge state 0) (eq (bit_and state 3) 1))) rate -1)))))
+
+; ------------------------------------------------------------- held
+
+; The decoder, held: its registers, its interrupt control, iommu2 and the
+; cache it shares; the tables of iommu2, opened, and where this process
+; sees them; the port its interrupt comes to; and its clock's rate in Hz.
+(data HevcHw
+  (HevcHw (regs IoRegion) (intc IoRegion) (mmu IoRegion) (cache IoRegion)
+          (tables IoRegion) (tables_va int) (port int) (rate int)))
+
+; The decoder started; or none on the board; or one that did not start,
+; and why.
+(data HevcStart (HevcUp (hw HevcHw)) (HevcAbsent) (HevcDown (why (list int))))
+
+; The three regions of the decoder's own opened, and it started. cache is
+; iommuc, which a driver of the display has open already. A driver does
+; this once: what a start that fails had opened stays open.
+(def hevc_start ((cache IoRegion)) HevcStart
+  (match (open_region (hevc_regs_base) (hevc_regs_bytes))
+    ((IoRegionFailed fault why) (HevcAbsent))
+    ((IoRegionOpened regs)
+      (match (open_region (hevc_intc_base) (hevc_intc_bytes))
+        ((IoRegionFailed fault why) (HevcAbsent))
+        ((IoRegionOpened intc)
+          (match (open_region (hevc_iommu_base) (iommu_bytes))
+            ((IoRegionFailed fault why) (HevcAbsent))
+            ((IoRegionOpened mmu) (hevc_start_bound (HevcHw regs intc mmu cache (IoRegion 0) 0 (port_new) 0)))))))))
+
+; Its interrupt bound, before anything of the decoder's is changed: only
+; one process can have it, so a second driver stops here, and the first's
+; clock and tables stay as they are. A latch left set may raise it now,
+; which hevc_ended then finds nothing in.
+(def hevc_start_bound ((hw HevcHw)) HevcStart
+  (let why (irq_bind_or_why (hevc_irq) (.port hw))
+    (if (is_empty why) (hevc_start_clocked hw) (HevcDown why))))
+
+; Its clock on, before any of its registers is read, as one with no clock
+; may never answer; then its version.
+(def hevc_start_clocked ((hw HevcHw)) HevcStart
+  (match (mailbox_open)
+    ((NoMbox why) (HevcDown why))
+    ((MboxOpen mb)
+      (let rate (hevc_clocked mb)
+        (if (lt rate 0) (HevcDown "the firmware did not turn its clock on")
+            (not (eq (region_get32 (.regs hw) (hevc_r_version)) (hevc_version))) (HevcDown "its version is not 0x202")
+            (hevc_start_tables (.rate hw rate)))))))
+
+; The IOMMU's tables, in DMA pages of the driver's, and the interrupt
+; enabled. The latches are cleared twice, since one may be set only once
+; its enable is on.
+(def hevc_start_tables ((hw HevcHw)) HevcStart
+  (match (hevc_pages (table_pages))
+    ((HevcNoPages why) (HevcDown (append "its IOMMU's tables: " why)))
+    ((HevcPages va t addrs)
+      (let (l (hevc_tables_led t addrs 0) ok (hevc_synced va (table_pages) (dma_to_device)))
+        (if (not (and ok (hevc_mmu_on (.mmu hw) (.cache hw) (array_get addrs 0) (array_get addrs (default_page)))))
+            (HevcDown "its IOMMU did not come on")
+            (let (a (hevc_cleared hw (hevc_enables)) b (hevc_cleared hw (hevc_enables)))
+              (HevcUp (.tables_va (.tables hw t) va))))))))
+
+; The latches that are set cleared, with the enables as given: the
+; register as it was.
+(def hevc_cleared ((hw HevcHw) (enables int)) int
+  (let (v (region_get32 (.intc hw) 0)
+        w (region_set32 (.intc hw) 0 (hevc_clear_word v enables)))
+    v))
+
+; The decoder's interrupts turned off, as the driver is done with it. Its
+; clock and its IOMMU stay on, and the next start sets both again. 0.
+(def hevc_let_go ((hw HevcHw)) int (let a (hevc_cleared hw 0) 0))
+
+; ------------------------------------------------------------- iommu2
+
+; What is written to iommu2 between its reset and its cache's flush, in
+; iommu4's order (bringup.l0's iommu_ranged): two levels of tables, misc
+; being what MISC reads; the aperture's end; all below it let through;
+; its start, debug being what DEBUG_INFO reads; the first-level table, at
+; l1; and spare, the page for every address no table maps.
+(def hevc_mmu_writes ((misc int) (debug int) (l1 int) (spare int)) (list HevcEntry)
+  (cons (HevcEntry (mmu_misc) (misc_two_level misc))
+  (cons (HevcEntry (mmu_addr_cap) (addr_cap))
+  (cons (HevcEntry (mmu_bypass_start) 0)
+  (cons (HevcEntry (mmu_bypass_end) (bypass_end debug))
+  (cons (HevcEntry (mmu_pt_pa_base) (pt_pa_base l1))
+  (cons (HevcEntry (mmu_illegal_adr) (illegal_adr spare))
+    (nil HevcEntry))))))))
+
+; iommu2 reset, told its tables, and turned on, its first-level table at
+; l1 and its spare page at spare: whether its TLB and its cache cleared.
+; If not, it is left off.
+(def hevc_mmu_on ((mmu IoRegion) (cache IoRegion) (l1 int) (spare int)) bool
+  (let r (region_set32 mmu (mmu_ctrl) (mmu_ctrl_reset))
+    (if (not (hevc_bit_clears mmu (mmu_ctrl) 7 100))
+        false
+        (let (w (hevc_written mmu (hevc_mmu_writes (region_get32 mmu (mmu_misc)) (region_get32 mmu (mmu_debug_info)) l1 spare))
+              f (region_set32 cache 0 (cache_flush)))
+          (if (not (hevc_bit_clears cache 0 2 100))
+              false
+              (let on (region_set32 mmu (mmu_ctrl) (mmu_ctrl_on)) true))))))
+
+; The first-level table's entries in t from table i on, each the page of
+; the second-level table after it, the tables' pages being at addrs: 0.
+(def hevc_tables_led ((t IoRegion) (addrs (array int)) (i int)) int
+  (if (ge i (l2_tables))
+      0
+      (let w (region_set32 t (l1_offset i) (l1_entry (array_get addrs (add i 1)))) (hevc_tables_led t addrs (add i 1)))))
+
+; The aperture's pages from first mapped to the pages at addrs, and iommu2
+; told: whether it was, so the decoder may be given them.
+(def hevc_mapped ((hw HevcHw) (first int) (addrs (array int))) bool
+  (let w (hevc_ptes_written (.tables hw) first addrs 0) (hevc_mmu_told hw)))
+
+; The entries of the pages at addrs from i on, for the aperture's from
+; first: 0.
+(def hevc_ptes_written ((t IoRegion) (first int) (addrs (array int)) (i int)) int
+  (if (ge i (array_len addrs))
+      0
+      (let w (region_set32 t (pte_offset (add first i)) (pte (array_get addrs i))) (hevc_ptes_written t first addrs (add i 1)))))
+
+; The entries of the aperture's n pages from first cleared, so that they
+; map nothing: 0. iommu2 is then to be told (hevc_mmu_told).
+(def hevc_ptes_cleared ((t IoRegion) (first int) (n int)) int
+  (if (le n 0)
+      0
+      (let w (region_set32 t (pte_offset first) 0) (hevc_ptes_cleared t (add first 1) (sub n 1)))))
+
+; The tables cleaned out of the caches, then what iommu2 and the cache
+; kept of them before forgotten: whether each was.
+(def hevc_mmu_told ((hw HevcHw)) bool
+  (if (not (hevc_synced (.tables_va hw) (table_pages) (dma_to_device)))
+      false
+      (let (c (region_set32 (.mmu hw) (mmu_ctrl) (mmu_tlb_clear (mmu_ctrl_on)))
+            tlb (hevc_bit_clears (.mmu hw) (mmu_ctrl) 7 100)
+            f (region_set32 (.cache hw) 0 (cache_flush))
+            flushed (hevc_bit_clears (.cache hw) 0 2 100))
+        (and tlb flushed))))
+
+; Whether bit b of the register at off is clear, read up to n times more,
+; 100 microseconds apart.
+(def hevc_bit_clears ((d IoRegion) (off int) (b int) (n int)) bool
+  (if (eq (bit_and (bit_shr (region_get32 d off) b) 1) 0) true
+      (le n 0) false
+      (let z (sleep_ns 100000) (hevc_bit_clears d off b (sub n 1)))))
+
+; ------------------------------------------------------------- pages
+
+; DMA pages: where this process sees them, opened, and where a device
+; reaches each; or why there are none.
+(data HevcPages (HevcPages (va int) (mem IoRegion) (addrs (array int))) (HevcNoPages (why (list int))))
+
+; n DMA pages, zeroed, with nothing of them left in the caches: a zero
+; written back later would land on what the decoder wrote.
+(def hevc_pages ((n int)) HevcPages
+  (match (dma_alloc n)
+    ((DmaDenied) (HevcNoPages (dma_alloc_why (DmaDenied))))
+    ((DmaTooMany) (HevcNoPages (dma_alloc_why (DmaTooMany))))
+    ((DmaNoRoom) (HevcNoPages (dma_alloc_why (DmaNoRoom))))
+    ((DmaPages va)
+      (match (dma_open va n)
+        ((IoRegionFailed fault why) (HevcNoPages why))
+        ((IoRegionOpened mem)
+          (let addrs (dma_addresses va n)
+            (if (not (eq (array_len addrs) n)) (HevcNoPages "they are not DMA pages")
+                (not (hevc_synced va n (dma_both_ways))) (HevcNoPages "they do not leave the caches")
+                (HevcPages va mem addrs))))))))
+
+; Whether all n DMA pages from va were made to agree, one way or both.
+(def hevc_synced ((va int) (n int) (dir int)) bool
+  (match (dma_sync va n dir) ((DmaSynced k) (eq k n)) ((DmaSyncDenied) false) ((DmaSyncBad) false)))
+
+; ------------------------------------------------------------- a phase
+
+; Each write of ws made, in order: 0. A phase's (hevc_job) start it.
+(def hevc_written ((d IoRegion) (ws (list HevcEntry))) int
+  (if (is_empty ws)
+      0
+      (let w (region_set32 d (.reg (head ws)) (.value (head ws))) (hevc_written d (tail ws)))))
+
+; What has ended, once the decoder's interrupt has come: what its latches
+; say (hevc_looked), and the interrupt acknowledged. A phase that ends in
+; between leaves its latch set, which raises the interrupt again.
+(def hevc_ended ((hw HevcHw)) HevcSeen
+  (let (s (hevc_looked hw) a (irq_ack (hevc_irq))) s))
+
+; What has ended, by the latches alone, read and cleared: how phase 1
+; ended if its was set, and whether phase 2 did. An interrupt they raised
+; and that has not come yet still comes, to be acknowledged then, with
+; nothing in them.
+(def hevc_looked ((hw HevcHw)) HevcSeen
+  (let (v (hevc_cleared hw (hevc_enables))
+        p1 (if (eq (bit_and v 1) 1) (Some (hevc_p1_read (.regs hw))) ((None HevcP1End))))
+    (HevcSeen p1 (eq (bit_and v 16) 16))))
+
+; How phase 1 ended, from its registers.
+(def hevc_p1_read ((regs IoRegion)) HevcP1End
+  (hevc_p1_end (region_get32 regs (hevc_r_run)) (region_get32 regs (hevc_r_commands)) (region_get32 regs (hevc_r_status))))

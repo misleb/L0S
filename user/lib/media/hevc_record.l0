@@ -1,0 +1,264 @@
+; hevc_record.l0 -- the record of a clip that ShowOff writes beside its
+; HEVC stream (GL0WHVR1), read and checked, so the Raspberry Pi 5's
+; decoder never parses the stream's syntax: its header, the clip's
+; sizes, rate and fixed settings, as a HevcStream that hevc_setup takes
+; or refuses; and each frame's access unit, slice data, picture,
+; deblocking and references, checked against the frames before it and
+; given to the scheduler as a HevcFrame. Every refusal says why. Read
+; in place from bytes, little-endian. Pure.
+;
+; The format is ShowOff's, which its exporter writes: a 128-byte header,
+; then 64 bytes a frame, their fields where hevc_record_of and
+; hevc_record_frame read them.
+;
+; What is checked is that the record agrees with itself, with H.265's
+; ranges and with the stream's length. Nothing here reads the stream, so
+; a record of another stream as long is not told apart; whoever pairs the
+; two files sees to that.
+
+; A record's header: its frames; the coded size; the window shown, from
+; x and y; the rate as num frames in den seconds; whether the clip uses
+; SAO at all, and whether its loop filter may cross slices; and the
+; clip's settings.
+(data HevcRecord
+  (HevcRecord (count int) (coded_w int) (coded_h int) (shown_x int) (shown_y int) (shown_w int) (shown_h int)
+              (fps_num int) (fps_den int) (sao bool) (filter bool) (stream HevcStream)))
+
+; A reference: the slot its picture is held in, and its order count.
+(data HevcRef (HevcRef (slot int) (poc int)))
+
+; A frame of a record: its access unit's offset and length in the
+; stream; its slice data's, to the NAL unit's end; its order count; its
+; NAL unit's type and the slice's (1 P, 2 I, as the standard numbers
+; them); the slot it is held in; its QP; its merge candidates; its flags
+; (1 CABAC init, 2 SAO luma, 4 SAO chroma, 8 deblocking off, 16 loop
+; filter across slices, 32 no backward references, 64 random access);
+; its deblocking beta and tc offsets, halved; its Cb and Cr QP offsets;
+; how many references it says it has; and the first four of them, in
+; list 0's order.
+(data HevcRecFrame
+  (HevcRecFrame (au int) (au_len int) (slice_at int) (slice_len int) (poc int) (nal int) (slice int)
+                (slot int) (qp int) (merge int) (flags int) (beta int) (tc int) (cb int) (cr int)
+                (nrefs int) (refs (list HevcRef))))
+
+; The sizes of the header and of a frame.
+(def hevc_rec_header () int 128)
+(def hevc_rec_frame_size () int 64)
+
+; The signed 32-bit number at byte i of b, least significant byte first,
+; and the signed 8-bit one there.
+(def hevc_s32 ((b bytes) (i int)) int
+  (let u (le_u32 b i) (if (ge u 2147483648) (sub u 4294967296) u)))
+(def hevc_s8 ((b bytes) (i int)) int
+  (let u (bytes_get b i) (if (ge u 128) (sub u 256) u)))
+
+; Whether fixed value k of the header, at 52 + k, is 1.
+(def hevc_fixed_on ((b bytes) (k int)) bool (eq (bytes_get b (add 52 k)) 1))
+
+; The record in b read, its header checked and its settings taken by
+; hevc_setup; or why not.
+(def hevc_record_read ((b bytes)) (Result HevcRecord (list int))
+  (let why (hevc_header_why b)
+    (if (not (is_empty why))
+        ((Err HevcRecord (list int)) why)
+        (let r (hevc_record_of b)
+          (match (hevc_setup (.stream r))
+            ((HevcTaken w) ((Ok HevcRecord (list int)) r))
+            ((HevcRefused y) ((Err HevcRecord (list int)) y)))))))
+
+; Why the header of b is wrong, or "": short, another magic, other
+; sizes, no frames, a length that does not match them, no rate, a window
+; shown outside the coded picture, a fixed flag neither 0 nor 1, or a
+; byte set past the fixed values.
+(def hevc_header_why ((b bytes)) (list int)
+  (if (lt (bytes_len b) (hevc_rec_header)) "the record is shorter than its header"
+      (not (bytes_is_at b 0 "GL0WHVR1")) "not a GL0WHVR1 record"
+      (not (and (eq (le_u32 b 8) (hevc_rec_header)) (eq (le_u32 b 12) (hevc_rec_frame_size))))
+      "the record's header and frame sizes are not 128 and 64"
+      (lt (le_u32 b 16) 1) "the record has no frames"
+      (not (eq (bytes_len b) (add (hevc_rec_header) (mul (hevc_rec_frame_size) (le_u32 b 16)))))
+      (append "the record's length does not match its " (append (digits (le_u32 b 16)) " frames"))
+      (or (lt (le_u32 b 44) 1) (lt (le_u32 b 48) 1)) "the record has no frame rate"
+      (not (hevc_window_ok b)) "the picture shown is outside the coded one"
+      (not (hevc_flags_ok b (hevc_fixed_flags))) "a fixed flag of the record is neither 0 nor 1"
+      (not (hevc_zero_from b 75 (hevc_rec_header))) "a byte past the record's fixed values is set"
+      ""))
+
+; Whether the window shown in b's header, at least 1 by 1, lies in the
+; coded picture.
+(def hevc_window_ok ((b bytes)) bool
+  (and (and (ge (le_u32 b 36) 1) (ge (le_u32 b 40) 1))
+       (and (le (add (le_u32 b 28) (le_u32 b 36)) (le_u32 b 20))
+            (le (add (le_u32 b 32) (le_u32 b 40)) (le_u32 b 24)))))
+
+; The fixed values that are flags: AMP, SAO, strong intra smoothing, CU
+; QP deltas, transquant bypass, transform skip, sign data hiding,
+; constrained intra and the PPS's loop filter across slices.
+(def hevc_fixed_flags () (list int)
+  (match (word_numbers (split_spaces "9 10 11 12 14 15 16 17 21")) ((Some ns) ns) ((None) (nil int))))
+
+; Whether each fixed value ks names is 0 or 1.
+(def hevc_flags_ok ((b bytes) (ks (list int))) bool
+  (if (is_empty ks) true (if (le (bytes_get b (add 52 (head ks))) 1) (hevc_flags_ok b (tail ks)) false)))
+
+; Whether bytes i up to j of b are all 0.
+(def hevc_zero_from ((b bytes) (i int) (j int)) bool
+  (if (ge i j) true (if (eq (bytes_get b i) 0) (hevc_zero_from b (add i 1) j) false)))
+
+; The header of b, which is whole, as a record. The fixed values from
+; 52 are, a byte each: log2 of the least coding block, of the CTB, of
+; the least and greatest transform block; the transform depths for
+; intra and inter; luma's and chroma's bit depths; the chroma format;
+; AMP; SAO; strong intra smoothing; CU QP deltas; the log2 CTB size less
+; their depth; transquant bypass; transform skip; sign data hiding;
+; constrained intra; the PPS's Cb and Cr QP offsets, signed; log2 of the
+; merge level; the PPS's loop filter across slices; and the pictures
+; held. The constrained stream has no scaling lists, PCM, temporal MVP,
+; range extensions, long-term references, tiles, WPP, weighted
+; prediction or dependent slices: ShowOff refuses a clip with any.
+(def hevc_record_of ((b bytes)) HevcRecord
+  (let (ctb (bytes_get b 53)
+        sps (HevcSps (bytes_get b 60) (bytes_get b 58) (bytes_get b 59) (bytes_get b 52) ctb (bytes_get b 54) (bytes_get b 55)
+                     (bytes_get b 56) (bytes_get b 57) (le_u32 b 20) (le_u32 b 24) false false (hevc_fixed_on b 9)
+                     false (hevc_fixed_on b 11) false false (bytes_get b 74))
+        pps (HevcPps false false false false false (hevc_fixed_on b 12) (sub ctb (bytes_get b 65)) (hevc_fixed_on b 14)
+                     (hevc_fixed_on b 15) (hevc_fixed_on b 16) (hevc_fixed_on b 17) (bytes_get b 72) (hevc_s8 b 70)
+                     (hevc_s8 b 71)))
+    (HevcRecord (le_u32 b 16) (le_u32 b 20) (le_u32 b 24) (le_u32 b 28) (le_u32 b 32) (le_u32 b 36)
+                (le_u32 b 40) (le_u32 b 44) (le_u32 b 48) (hevc_fixed_on b 10) (hevc_fixed_on b 21)
+                (HevcStream sps pps))))
+
+; Frame n of the record in b, which has it.
+(def hevc_record_frame ((b bytes) (n int)) HevcRecFrame
+  (let o (add (hevc_rec_header) (mul (hevc_rec_frame_size) n))
+    (HevcRecFrame (le_u32 b o) (le_u32 b (add o 4)) (le_u32 b (add o 8)) (le_u32 b (add o 12))
+                  (hevc_s32 b (add o 16)) (bytes_get b (add o 20)) (bytes_get b (add o 21)) (bytes_get b (add o 22))
+                  (bytes_get b (add o 23)) (bytes_get b (add o 24)) (bytes_get b (add o 26)) (hevc_s8 b (add o 27))
+                  (hevc_s8 b (add o 28)) (hevc_s8 b (add o 29)) (hevc_s8 b (add o 30)) (bytes_get b (add o 25))
+                  (hevc_refs_at b (add o 32) (if (gt (bytes_get b (add o 25)) 4) 4 (bytes_get b (add o 25)))))))
+
+; The k references from o of b.
+(def hevc_refs_at ((b bytes) (o int) (k int)) (list HevcRef)
+  (if (le k 0) (nil HevcRef) (cons (HevcRef (bytes_get b o) (hevc_s32 b (add o 4))) (hevc_refs_at b (add o 8) (sub k 1)))))
+
+; Whether a frame is an IDR, by its NAL unit's type: 19 or 20.
+(def hevc_is_idr ((f HevcRecFrame)) bool (or (eq (.nal f) 19) (eq (.nal f) 20)))
+
+; Whether flag bit k of a frame is set.
+(def hevc_rec_flag ((f HevcRecFrame) (k int)) bool (not (eq (bit_and (.flags f) (bit_shl 1 k)) 0)))
+
+; A picture held as a reference: its slot, its order count, and its
+; frame's number.
+(data HevcHeld (HevcHeld (slot int) (poc int) (id int)))
+
+; What checking a record has come to: the next access unit's offset;
+; the pictures held since the last IDR, the latest in each slot; the
+; order count before; and the frames so far, as the scheduler takes
+; them, last first.
+(data HevcWalk (HevcWalk (next int) (held (list HevcHeld)) (prev int) (frames (list HevcFrame))))
+
+; The frames of record r in b, checked against each other and a stream
+; of len bytes, as the scheduler takes them, in order; or which frame
+; is wrong and why.
+(def hevc_record_check ((b bytes) (r HevcRecord) (len int)) (Result (list HevcFrame) (list int))
+  (hevc_check_from b r len 0 (HevcWalk 0 (nil HevcHeld) 0 (nil HevcFrame))))
+
+; The same from frame n, with w what the frames before have come to.
+(def hevc_check_from ((b bytes) (r HevcRecord) (len int) (n int) (w HevcWalk)) (Result (list HevcFrame) (list int))
+  (if (ge n (.count r))
+      (if (eq (.next w) len)
+          ((Ok (list HevcFrame) (list int)) (rev (.frames w)))
+          ((Err (list HevcFrame) (list int))
+           (append "the record's frames cover " (append (digits (.next w)) (append " bytes of the stream's " (digits len))))))
+      (let (f (hevc_record_frame b n)
+            held (if (hevc_is_idr f) (nil HevcHeld) (.held w))
+            why (hevc_frame_why r f n (.next w) held (.prev w)))
+        (if (not (is_empty why))
+            ((Err (list HevcFrame) (list int)) (append "frame " (append (digits n) (append ": " why))))
+            (hevc_check_from b r len (add n 1)
+                             (HevcWalk (add (.au f) (.au_len f)) (hevc_hold held (HevcHeld (.slot f) (.poc f) n)) (.poc f)
+                                       (cons (HevcFrame n (hevc_is_idr f) (hevc_ref_ids (.refs f) held)) (.frames w))))))))
+
+; Why frame f, number n, of record r is wrong, or "", with next where
+; its access unit must start, held the pictures it may refer to, and
+; prev the order count before it. Its slot is below the pictures the
+; clip says it keeps, so no more than those are ever held: an output
+; buffer is kept for each. Its offsets are within H.265 7.4.7.1's ranges,
+; the Cb and Cr ones with the clip's added too. Every frame comes after
+; those it refers to, so each P frame has the flag that says so, and an I
+; has neither that nor cabac_init_flag.
+(def hevc_frame_why ((r HevcRecord) (f HevcRecFrame) (n int) (next int) (held (list HevcHeld)) (prev int)) (list int)
+  (let (idr (hevc_is_idr f)
+        intra (eq (.slice f) 2)
+        nrefs (.nrefs f)
+        pps (.pps (.stream r))
+        kept (.max_dec_pics (.sps (.stream r))))
+    (if (not (eq (.au f) next)) "its access unit does not follow the one before"
+        (lt (.au_len f) 1) "its access unit is empty"
+        (or (lt (.slice_at f) (.au f)) (or (lt (.slice_len f) 1) (gt (add (.slice_at f) (.slice_len f)) (add (.au f) (.au_len f)))))
+        "its slice data is outside its access unit"
+        (not (or idr (or (eq (.nal f) 0) (eq (.nal f) 1)))) (append "its NAL unit type " (append (digits (.nal f)) " is neither IDR nor trailing"))
+        (and (eq n 0) (not idr)) "the first frame is not an IDR"
+        (if (hevc_rec_flag f 6) (not idr) idr) "its random-access flag does not match its NAL unit type"
+        (ge (.flags f) 128) "it has a flag the record does not define"
+        (not (or intra (eq (.slice f) 1))) (append "its slice type " (append (digits (.slice f)) " is neither I nor P"))
+        (and idr (not intra)) "an IDR that is not an I slice"
+        (and intra (gt nrefs 0)) "an I slice with references"
+        (and (not intra) (or (lt nrefs 1) (gt nrefs 4))) (append "a P slice with " (append (digits nrefs) " references, not 1 to 4"))
+        (gt (.slot f) 15) (append "its slot " (append (digits (.slot f)) " is past 15"))
+        (ge (.slot f) kept) (append "its slot " (append (digits (.slot f)) (append " is past the " (append (digits kept) " pictures the clip keeps"))))
+        (or (lt (.qp f) 0) (gt (.qp f) 51)) (append "its QP " (append (digits (.qp f)) " is outside 0 to 51"))
+        (and intra (gt (.merge f) 0)) "an I slice with merge candidates"
+        (and (not intra) (or (lt (.merge f) 1) (gt (.merge f) 5))) (append "its merge candidates, " (append (digits (.merge f)) ", are not 1 to 5"))
+        (and (not (.sao r)) (or (hevc_rec_flag f 1) (hevc_rec_flag f 2))) "it uses SAO, which the clip has off"
+        (and (not (.filter r)) (hevc_rec_flag f 4)) "it filters across slices, which the clip has off"
+        (and intra (hevc_rec_flag f 0)) "an I slice with cabac_init_flag"
+        (eq (hevc_rec_flag f 5) intra) "its no-backward-references flag does not match its slice type"
+        (not (and (hevc_between -6 (.beta f) 6) (hevc_between -6 (.tc f) 6))) "its deblocking beta or tc offset is not -6 to 6"
+        (not (and (hevc_slice_offset_ok (.cb_qp_offset pps) (.cb f)) (hevc_slice_offset_ok (.cr_qp_offset pps) (.cr f))))
+        "its Cb or Cr QP offset, or that and the clip's, is not -12 to 12"
+        (and idr (not (eq (.poc f) 0))) "an IDR whose order count is not 0"
+        (and (not idr) (le (.poc f) prev)) "its order count does not follow the one before"
+        (hevc_refs_why (.refs f) held (.poc f)))))
+
+; Whether a slice's Cb or Cr QP offset n is one H.265 allows, and so is
+; its sum with the clip's, base.
+(def hevc_slice_offset_ok ((base int) (n int)) bool (and (hevc_qp_offset_ok n) (hevc_qp_offset_ok (add base n))))
+
+; Why a reference of refs is not a picture held, or is too far before
+; order count poc, or "". H.265 8.3.1 has two pictures' counts differ by
+; less than 2^15, and the decoder is told only a count's low 16 bits.
+(def hevc_refs_why ((refs (list HevcRef)) (held (list HevcHeld)) (poc int)) (list int)
+  (if (is_empty refs)
+      ""
+      (let (ref (head refs)
+            named (append "its reference with order count " (digits (.poc ref))))
+        (if (not (hevc_holds held ref)) (append named (append " is not held in slot " (digits (.slot ref))))
+            (gt (sub poc (.poc ref)) 32767) (append named " is more than 32767 before it")
+            (hevc_refs_why (tail refs) held poc)))))
+
+; Whether a picture of held is ref, by slot and order count.
+(def hevc_holds ((held (list HevcHeld)) (ref HevcRef)) bool
+  (if (is_empty held)
+      false
+      (if (and (eq (.slot (head held)) (.slot ref)) (eq (.poc (head held)) (.poc ref))) true (hevc_holds (tail held) ref))))
+
+; held with h in its slot, in place of the picture there before.
+(def hevc_hold ((held (list HevcHeld)) (h HevcHeld)) (list HevcHeld)
+  (cons h (hevc_unhold held (.slot h))))
+
+; held without the picture in slot k.
+(def hevc_unhold ((held (list HevcHeld)) (k int)) (list HevcHeld)
+  (if (is_empty held)
+      held
+      (if (eq (.slot (head held)) k) (tail held) (cons (head held) (hevc_unhold (tail held) k)))))
+
+; The frame numbers of refs, each held, in order.
+(def hevc_ref_ids ((refs (list HevcRef)) (held (list HevcHeld))) (list int)
+  (if (is_empty refs) (nil int) (cons (hevc_held_id held (head refs)) (hevc_ref_ids (tail refs) held))))
+
+; The frame number of the picture of held that is ref; -1 if none is.
+(def hevc_held_id ((held (list HevcHeld)) (ref HevcRef)) int
+  (if (is_empty held)
+      -1
+      (if (and (eq (.slot (head held)) (.slot ref)) (eq (.poc (head held)) (.poc ref))) (.id (head held)) (hevc_held_id (tail held) ref))))

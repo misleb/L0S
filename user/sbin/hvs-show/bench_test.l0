@@ -664,10 +664,10 @@
 
 ; Photograph 7 as nv12 shares it: 1920 by 1080, rows 1,920 bytes apart
 ; in both planes, the chroma from byte 2,073,600, in 760 pages of its own.
-(def nv12_7 () Nv12 (Nv12 7 1920 1080 8388608 760 1920 1920 2073600))
+(def nv12_7 () Nv12 (Nv12 7 1920 1080 8388608 760 1920 1920 2073600 false))
 
 ; The same pages as 7's, as photograph 8: an alias.
-(def nv12_8 () Nv12 (Nv12 8 1920 1080 8388608 760 1920 1920 2073600))
+(def nv12_8 () Nv12 (Nv12 8 1920 1080 8388608 760 1920 1920 2073600 false))
 
 ; nv12 buffer n given to v as nv12 gives it once its pages are found:
 ; all of them cleaned and mapped, with no addresses, which the bench
@@ -770,12 +770,96 @@
     (add (check_bool "packed" (map_has (.yuv packed) 7) false)
          (check_bool "forgotten" (or (map_has (.bufs gone) 7) (map_has (.yuv gone) 7)) false))))
 
+; ---------------------------------------------------------------- nv12col
+
+; Frame 21 as nv12col shares it: 1080p as the decoder writes it, in 765
+; pages of its own.
+(def nv12col_21 () Nv12 (Nv12 21 1920 1080 8388608 765 1088 544 2088960 true))
+
+; The photographs' driver with 21 given as well.
+(def with_21 () Show (nv12_given (by_eof) (nv12col_21)))
+
+; 21 alone on the screen: test_nv12_screen's words but for CTL0's columns,
+; the two PTR2s, and its chroma, 2,088,960 bytes on, at 0x19b9000. A cut
+; to 1 releases it as any other.
+(def test_nv12col_screen () int
+  (let (v (eofs_n (asked (with_21) (show_req 21)) 2)
+        words (live_hex v))
+    (add (check_str "words" words "541c8009 00000000 0048fff0 0437077f c0c0c0c0 0000000a 017bb000 003b0440 0010040a 019b9000 003b0220 00000000 40800070 40800070 c0c0c0c0 00000ff5 00000ff5 00000ff5 00000ff5 80000000 80000000")
+         (check_str "told" (told (eofs_n (asked v (show_req 1)) 2)) "frame 1, release 21, frame 2"))))
+
+; 21 pushed 129 off the left and 5 off the top: from its second column's
+; second byte of row 5, 0x22000 + 0x281 on, 56 fetches a row; the chroma
+; from that column's first pair of row 2, 0x11000 + 0x100 on; both phases
+; from an odd pixel.
+(def test_nv12col_cut () int
+  (let v (eofs_n (asked (with_21) "layers 21 -129 -5 0") 2)
+    (check_str "words" (live_some v 5 9) "0000000a 017dd281 00370440 0010040a 019ca100 00370220 00000000 40800010 40800010")))
+
+; 21 in a stack: its left 100 pixels, at 10, half seen. Four fetches a
+; row; UPM as many units as whole, 16 for each.
+(def test_nv12col_stack () int
+  (let v (stacked (with_21) " 21 10 0 100 1080 2048 0 0 100 1080")
+    (add (check_str "words" (live_some v 0 11) "541c8009 0000000a 00488000 04370063 c0c0c0c0 0000000a 017bb000 00030440 0010040a 019b9000 00030220")
+         (check_str "UPM" (allocs_line (live_allocs v false)) "336:0+16/0 340:16+16/1"))))
+
+; Scaled, or larger by 64ths, or from within a pixel, or filtered from a
+; whole one: refused, the screen as it was.
+(def test_nv12col_stack_refused () int
+  (let (scale "error: this display does not scale an nv12col buffer: its part must be as large as the layer"
+        filter "error: this display does not filter an nv12col buffer: it starts at -1 -1")
+    (add (add (check_str "scaled" (reply (shown_21) "stack 21 0 0 1920 1080 4095 0 0 1280 720") scale)
+              (check_str "by 64ths" (reply (shown_21) "stackzoom 21 0 0 1280 1080 4095 0 0 1280 1080 0 0 1 0") scale))
+         (add (check_str "within" (reply (shown_21) "stackfine 21 0 0 100 100 4095 0 0 100 100 32 0") filter)
+              (add (check_str "whole" (reply (shown_21) "stackfine 21 0 0 100 100 4095 0 0 100 100 0 0") filter)
+                   (check_str "as it was" (state_text (asked (shown_21) "stack 21 0 0 1920 1080 4095 0 0 1280 720")) (state_text (shown_21))))))))
+
+; 21 whole on the screen.
+(def shown_21 () Show (stacked (with_21) (whole_at 21 4095)))
+
+; Not filtered, a fine stack shows it.
+(def test_nv12col_fine_whole () int
+  (check_str "taken" (reply (with_21) "stackfine 21 0 0 100 100 4095 0 0 100 100 -1 -1") "ok"))
+
+; nv12col is unknown on C0; refused on D0 for its numbers, and where its
+; pages are not shared, as none are under l0 test.
+(def test_nv12col_refused () int
+  (let (c0 (.hw (by_eof) (.gen (.hw (by_eof)) (HvsC0)))
+        body "nv12col 21 1920 1080 8388608 765 1088 544 2088960 709 full")
+    (add (check_str "C0" (reply c0 body) "error: no request nv12col")
+      (add (check_str "short" (reply (by_eof) "nv12col 21 1920 1080 8388608 764 1088 544 2088960 709 full") "error: an nv12col buffer's chroma ends past its pages")
+           (check_str "not shared" (reply (by_eof) body) "error: the buffer is not shared with the display")))))
+
+; Asked as a client asks it, over pages mapped already, it is kept as a
+; frame in columns, and given again as nv12 is one no more.
+(def test_nv12col_given () int
+  (let (v (asked (by_eof) "nv12col 5 1920 1080 1048576 2025 1088 544 2088960 709 full")
+        cols (kept_cols v 5)
+        w (asked v "nv12 5 1920 1080 1048576 2025 1920 1920 2073600 709 full"))
+    (add (check_str "columns" cols "columns") (check_str "rows" (kept_cols w 5) "rows"))))
+
+; How v keeps buffer id: in columns, in rows, or as no photograph.
+(def kept_cols ((v Show) (id int)) (list int)
+  (match (map_get (.yuv v) id) ((None) "none") ((Some n) (if (.cols n) "columns" "rows"))))
+
+; Damage to its rows, as to a photograph's.
+(def test_nv12col_damage () int
+  (add (check_str "uncleaned" (reply (bench_cleaning (with_21) false) "damage 21 0 0 8 8")
+         "error: buffer 21's rows could not be cleaned out of the caches for the HVS")
+       (check_str "cleaned" (reply (with_21) "damage 21 0 0 8 8") "ok")))
+
+; A width of 1,450 is 12 whole columns, 1,536 bytes of UPM a row, 13
+; units, where 1,450 would be 12.
+(def test_nv12col_upm () int
+  (let v (eofs_n (asked (nv12_given (by_eof) (Nv12 21 1450 1080 8388608 612 1088 544 1671168 true)) (show_req 21)) 2)
+    (check_str "UPM" (allocs_line (live_allocs v false)) "336:0+13/0 340:13+13/1")))
+
 ; ------------------------------------------- line memory while unconfirmed
 
 ; Photographs 9 and 10 as nv12 shares them, as 7 is, each in 760 pages
 ; of its own.
-(def nv12_9 () Nv12 (Nv12 9 1920 1080 12582912 760 1920 1920 2073600))
-(def nv12_10 () Nv12 (Nv12 10 1920 1080 20971520 760 1920 1920 2073600))
+(def nv12_9 () Nv12 (Nv12 9 1920 1080 12582912 760 1920 1920 2073600 false))
+(def nv12_10 () Nv12 (Nv12 10 1920 1080 20971520 760 1920 1920 2073600 false))
 
 ; The screen wanted's allocations, its LBM if lbm, else its UPM.
 (def want_allocs ((v Show) (lbm bool)) (list Alloc)
@@ -889,7 +973,7 @@
 
 ; Strip i as nv12 shares it: 1920 by 270, in 190 pages of its own, the
 ; chroma from byte 518,400.
-(def nv12_strip ((i int)) Nv12 (Nv12 i 1920 270 (add 100663296 (mul i 1048576)) 190 1920 1920 518400))
+(def nv12_strip ((i int)) Nv12 (Nv12 i 1920 270 (add 100663296 (mul i 1048576)) 190 1920 1920 518400 false))
 
 ; v with strips i up to 48 given.
 (def strips_given ((v Show) (i int)) Show
@@ -1402,7 +1486,7 @@
 
 ; An nv12 buffer is refused the same way.
 (def test_watch_full_nv12 () int
-  (match (show_mapped (watch_on) 1 8 (fresh) (array_from (nil int) 0) 1 (KindPhoto (Nv12 8 8 8 268435456 1 8 8 64)))
+  (match (show_mapped (watch_on) 1 8 (fresh) (array_from (nil int) 0) 1 (KindPhoto (Nv12 8 8 8 268435456 1 8 8 64 false)))
     ((Served v2 rep)
       (add (check_str "reply" rep "error: hvs-show cannot watch this client; the pages were given back")
            (check_bool "not nv12" (map_has (.yuv v2) 8) false)))))
@@ -1734,7 +1818,7 @@
 ; Photograph 11, 2400 by 1350, and 12, 2880 by 1620, with 7: each tight,
 ; in pages of its own.
 (def with_wide () Show
-  (nv12_given (nv12_given (with_7) (Nv12 11 2400 1350 33554432 1187 2400 2400 3240000)) (Nv12 12 2880 1620 50331648 1709 2880 2880 4665600)))
+  (nv12_given (nv12_given (with_7) (Nv12 11 2400 1350 33554432 1187 2400 2400 3240000 false)) (Nv12 12 2880 1620 50331648 1709 2880 2880 4665600 false)))
 
 ; 7's top left 1280 by 720 over the screen, larger by half: 24 words and
 ; the end; POS1 1079 and 1919, POS2 719 and 1279; the chroma's steps
@@ -1872,7 +1956,7 @@
   (check_str "ticket" (reply (wide_7) "stackzoomdone 90 12 0 0 1920 1080 4095 0 0 2400 1350 3 4 5 6") "stack 1 0"))
 
 ; Photograph id, 5760 by 2160, from page va.
-(def nv12_4k ((id int) (va int)) Nv12 (Nv12 id 5760 2160 va 4557 5760 5760 12441600))
+(def nv12_4k ((id int) (va int)) Nv12 (Nv12 id 5760 2160 va 4557 5760 5760 12441600 false))
 
 ; Photographs 13 and 14 on a 4K screen, 13 held at 2/3 its size across and
 ; 14 fading in over it from w of its columns.

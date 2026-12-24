@@ -1,0 +1,125 @@
+; clip_shown.l0 -- a clip's pictures on hvs-show's screen: a stack's layer
+; that names one read as an NV12 buffer in columns, where the decoder wrote
+; it, and shown at its own size; and the pictures the HVS holds, from a
+; screen that names one being accepted until no list reads it.
+;
+; A client knows a picture as large as its clip's shown window, which its
+; coded picture may go past each way. So a layer's part is held to the
+; window, then moved by where that starts in the picture. A picture is not
+; one of the driver's buffers: it is owed no release, as its clip's notice
+; says when it is live no more.
+
+; A screen as it is to be planned: the buffers and photographs its layers
+; may name, a clip's pictures among them, the screen with their parts
+; moved, and the IDs of its layers that are clips' pictures; or why it
+; cannot be shown.
+(data ClipScreen (ClipScreen (bufs (Map int Buffer)) (yuv (Map int Nv12)) (screen Screen) (ids (list int))) (NoClipScreen (list int)))
+
+; Screen sc of the client from, or as it was asked before if from is -1,
+; read so. One that names no clip's picture is as it was.
+(def clip_screen ((v Show) (from int) (sc Screen)) ClipScreen
+  (let ids (clip_ids_in (.clips (.known (.clips v))) (.bufs v) (screen_layers sc))
+    (if (is_empty ids)
+        (ClipScreen (.bufs v) (.yuv v) sc ids)
+        (match sc
+          ((ScreenLayers ls) (NoClipScreen "a clip's picture is shown by a stack, not by layers"))
+          ((ScreenStack ls)
+            (let why (if (lt from 0) "" (clip_ids_why v from ids))
+              (if (is_empty why) (clip_layers_read v ls ids ((MapEmpty int Buffer)) ((MapEmpty int Nv12)) (nil StackLayer)) (NoClipScreen why))))))))
+
+; Why the client from may not show the clips' pictures ids, or empty.
+(def clip_ids_why ((v Show) (from int) (ids (list int))) (list int)
+  (match (hevc_clips_screen (.known (.clips v)) from ids) ((Err why) why) ((Ok frames) "")))
+
+; The IDs of layers ls that are not of bufs but of pictures of clips cs, in
+; order.
+(def clip_ids_in ((cs (list HevcClip)) (bufs (Map int Buffer)) (ls (list Layer))) (list int)
+  (if (or (is_empty cs) (is_empty ls))
+      (nil int)
+      (let (id (.id (head ls))
+            rest (clip_ids_in cs bufs (tail ls)))
+        (if (map_has bufs id) rest
+            (match (hevc_clips_find cs id) ((None) rest) ((Some x) (cons id rest)))))))
+
+; Stack layers ls after acc reversed, those of the clips' pictures ids
+; moved to their windows; and in bufs and yuv, with those there, what the
+; layers name, the driver's own or a picture. They hold no more than that,
+; as adding to the driver's own maps would copy them for every screen.
+(def clip_layers_read ((v Show) (ls (list StackLayer)) (ids (list int)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (acc (list StackLayer))) ClipScreen
+  (if (is_empty ls)
+      (ClipScreen bufs yuv (ScreenStack (rev acc)) ids)
+      (let (l (head ls)
+            id (.id l))
+        (if (not (any_eq id ids))
+            (clip_layers_read v (tail ls) ids (match (map_get (.bufs v) id) ((None) bufs) ((Some b) (map_put bufs id b)))
+                              (match (map_get (.yuv v) id) ((None) yuv) ((Some n) (map_put yuv id n))) (cons l acc))
+            (match (hevc_clips_find (.clips (.known (.clips v))) id)
+              ((None) (NoClipScreen (append "no buffer " (digits id))))
+              ((Some x)
+                (match (clip_nv12 v x)
+                  ((None) (NoClipScreen (append "no buffer " (digits id))))
+                  ((Some n)
+                    (let (rec (.rec (.clip x))
+                          why (stack_source_refusal l (.shown_w rec) (.shown_h rec)))
+                      (if (is_empty why)
+                          (clip_layers_read v (tail ls) ids (map_put bufs id (yuv_stand_in n (clip_picture_shown_at v (.va n)))) (map_put yuv id n)
+                                            (cons (.sy (.sx l (add (.sx l) (.shown_x rec))) (add (.sy l) (.shown_y rec))) acc))
+                          (NoClipScreen why)))))))))))
+
+; The picture of frame x as an NV12 buffer in columns, as large as it was
+; coded; none if it has no buffer.
+(def clip_nv12 ((v Show) (x HevcFound)) (Option Nv12)
+  (match (clip_picture (.clips v) (.driver (.item x)))
+    ((None) ((None Nv12)))
+    ((Some b)
+      (let (rec (.rec (.clip x))
+            z (clip_sizes (.clip x)))
+        (Some (Nv12 (.id (.item x)) (.coded_w rec) (.coded_h rec) (.va b) (.n b) (.rows z) (div (.rows z) 2) (.luma z) true))))))
+
+; Where the HVS reaches the picture at va, one of the pool's.
+(def clip_picture_shown_at ((v Show) (va int)) int
+  (match (aperture_mapped (.ap v) va) ((None) (aperture_base)) ((Some m) (aperture_address (.first m)))))
+
+; ------------------------------------------------------------------- held
+
+; Screen accepted, of the client from, which names the clips' pictures ids:
+; those are the HVS's from now on, and those that waited and are passed
+; over are let go. It is taken before the screen's list is written, as
+; nothing refuses it by then, so no list ever reads a picture not held. A
+; screen planned again, from -1, shows the pictures it did, unless it now
+; shows none.
+(def clips_accepted ((v Show) (from int) (ids (list int))) Show
+  (if (or (clips_idle v) (and (lt from 0) (not (is_empty ids))))
+      v
+      (clip_stepped v (hevc_clips_accepted (.known (.clips v)) from ids (clock_ns)))))
+
+; The driver with each picture the HVS holds and no list may still read
+; let go. As pages given up are, one shown is read until the frame that
+; shows the next has ended; and while what the channel reads is not known,
+; every list kept may be (fallback.l0's lists_unsynced).
+(def clips_let_go ((v Show)) Show
+  (if (clips_idle v)
+      v
+      (clips_let_go_of v (clip_vas_unread (.outs (.hold (.flow (.known (.clips v))))) (lists_reading (.lists v))))))
+
+; Those the HVS holds of the pictures outs that reading has not, by where
+; they are.
+(def clip_vas_unread ((outs (list HevcOut)) (reading (list int))) (list int)
+  (if (is_empty outs) (nil int)
+      (and (.hvs (head outs)) (not (any_eq (.pages (head outs)) reading))) (cons (.pages (head outs)) (clip_vas_unread (tail outs) reading))
+      (clip_vas_unread (tail outs) reading)))
+
+; The driver with the pictures at vas let go.
+(def clips_let_go_of ((v Show) (vas (list int))) Show
+  (if (is_empty vas)
+      v
+      (clips_let_go_of (clip_stepped v (hevc_clips_released (.known (.clips v)) (head vas) (clock_ns))) (tail vas))))
+
+; The IDs of layers ls that are pictures of clips cs the client pid opened.
+(def clip_ids_of ((cs (list HevcClip)) (ls (list Layer)) (pid int)) (list int)
+  (if (or (is_empty cs) (is_empty ls))
+      (nil int)
+      (let rest (clip_ids_of cs (tail ls) pid)
+        (match (hevc_clips_find cs (.id (head ls)))
+          ((None) rest)
+          ((Some x) (if (eq (.pid (.clip x)) pid) (cons (.id (head ls)) rest) rest))))))

@@ -1,6 +1,6 @@
 # 0083: H.265 clips decoded on the Pi 5, for the display to show
 
-Track: Display · Status: active · Needs: 0073 (met), 0078 (met), probes/media/REQUEST-pi5-hevc.md · Spec: display.md, programs.md, pi5.md, testing.md
+Track: Display · Status: done · Needs: 0073 (met), 0078 (met), probes/media/REQUEST-pi5-hevc.md (met) · Spec: display.md, programs.md, pi5.md, testing.md
 
 ## Why
 
@@ -29,6 +29,9 @@ Linux driver, `drivers/media/platform/raspberrypi/hevc_dec/`, which is
 under the GPL. Facts about hardware may be used; that driver's code may
 not. So nothing moves until each part has been compared with it, and what
 follows it too closely has been written again.
+[linux-comparison.md](../probes/media/linux-comparison.md) is the record:
+most is its own, and it lists what is to be written again, and at which
+step.
 
 The decoder takes little on purpose: 8 bits, 4:2:0, blocks of 64, one
 slice a frame, I and P frames, and no tiles, wavefronts, scaling lists,
@@ -53,37 +56,53 @@ it is opened.
 
 - [x] The request to L0, for three regions and an interrupt, with
   `want.l0`, which opens the three and says how many it was given.
-- [ ] The comparison with Linux's driver, before any code moves.
-- [ ] The pure parts, as libraries: a clip's record read and checked, its
+- [x] The comparison with Linux's driver, before any code moves.
+- [x] The pure parts, as libraries: a clip's record read and checked, its
   settings as register words, a frame's command list, the scheduler of
   the decoder's two phases, and who holds each buffer. With them two
-  small pattern clips, made by a program, as test data.
-- [ ] `hvs-show` shows NV12 in columns: the ability `columns` and its
+  small pattern clips, made by a program, as test data. What the
+  comparison lists for this step is written again first. The clips one
+  client has open, `hevc_clip.l0`, are pure too, but answer the
+  protocol's requests and ask the decoder's sizes, so they come with
+  those.
+- [x] `hvs-show` shows NV12 in columns: the ability `columns` and its
   request.
-- [ ] The decoder's device code, and a program to try it on a board that
-  compares the pattern clip's frames.
-- [ ] The ability `clip` and its requests in the display protocol: a clip
+- [x] The decoder's device code, and a program to try it on a board that
+  compares the pattern clip's frames. What the comparison lists for this
+  step is written again first.
+- [x] The ability `clip` and its requests in the display protocol: a clip
   opened, a frame queued, a clip closed, and the notice of what is done.
-- [ ] `hvs-show` serves them, with the bench.
-- [ ] A Pi 5 plays the pattern clip, and clips of several sizes one after
+- [x] `hvs-show` serves them, with the bench.
+- [x] A Pi 5 plays the pattern clip, and clips of several sizes one after
   another.
 
 ## Open
 
-- **The decoder's work buffers** are four times the least size. At the
-  least size every frame of some clips failed. How large they must be is
-  not known.
+Both are Limits in the spec now.
+
+- **The decoder's work buffers** are at least four times the size first
+  tried, at which every frame of some clips failed. Each row of coding
+  tree blocks has an equal share, so one busy row can overflow its own
+  with the rest empty. How large they must be is not known.
+  `hevc-check` says how much of its share the fullest row of each frame
+  wrote. Of seven clips up to 1920 by 1080 and 38 Mb/s, the most was 22%
+  of the coefficients' and 15% of the prediction units', so half the size
+  would have left each more than twice what it used; a busier clip may
+  need more. At 1920 by 1080 a set is some 15 MB, and playing takes
+  three.
 - **A Pi 5 stopped twice at one clip of 1440×1080**, and not in the runs
   of 2026-12-22. Those never replaced the pool of picture buffers, which
   is one suspect: a show that starts with a small clip would try it.
+  `hvs-show`'s pool now has room for 1920 by 1080 from the first clip, so
+  only a clip larger than that replaces it.
+  `hevc-check` decoded four clips of 1440 by 1080 with no stop, but it
+  neither shows a picture nor replaces a pool. `hvs-show` then played
+  the four, seven times in all, after smaller clips and each other, with
+  no stop. Why it stopped is not known, nor has a board replaced a pool.
 
 ## Spec changes
 
-- display.md: the abilities `columns` and `clip` with their requests and
-  notice, how `hvs-show` shows a clip's frames, and what it refuses.
-- programs.md: `hvs-show`'s row and the new libraries.
-- pi5.md: the decoder's clock, power, interrupt and IOMMU.
-- testing.md: the libraries' tests, the pattern clips and the bench.
+All moved: display.md, programs.md, pi5.md and testing.md.
 
 ## Not here
 
@@ -95,3 +114,48 @@ it is opened.
 ## Log
 
 - 2026-12-23: written, and the request to L0. None of the three opens yet.
+- 2026-12-23: the comparison with Linux's driver. Nothing has moved, so
+  nothing is written again yet.
+- 2026-12-23: the pure parts moved: `user/lib/media`'s six libraries,
+  their tests and the two clips, with `tools/hevc-testdata`, which makes
+  the clips. The test and the comment the comparison listed are written
+  again. No program links them yet.
+- 2026-12-23: `hvs-show` shows NV12 in columns, at its own size: the
+  ability `columns`, and `nv12col`. Host tests alone; the board's turn is
+  the last step's. `hvs` builds to the same bytes.
+- 2026-12-23: the decoder's device code, `hevc_job.l0` and `hevc_hw.l0`,
+  and `hevc-check`, which decodes a clip and compares every picture with
+  `ffmpeg`'s. The buffers' sizes and the order of the writes are written
+  again. Host tests alone: it has not run on a board, which needs the L0
+  that gives the decoder's regions.
+- 2026-12-24: `hevc-check` on a Pi 5, with L0 at `3050d5b` for the
+  kernel: the decoder started, at 910 MHz, and all 12 frames of the
+  pattern clip were right, six runs of six, `hvs-show` and `showoff`
+  running beside it. Each phase took 0.02 to 0.14 ms. The fullest rows
+  wrote 8064 of 73728 bytes of coefficients and 1984 of 18432 of
+  prediction units, too small a clip to size the work buffers by.
+- 2026-12-24: the display protocol's clips: `clipopen`, `clipframe`,
+  `clipclose` and the notice `clp`, the client's side in `display.l0`, and
+  for a driver `display_clip.l0`, which reads them, and `hevc_clip.l0`,
+  which keeps the clips. That is written again, at half its length, and
+  asks `hevc_job.l0` for sizes. A clip is known by its client and its
+  number both, as two clients may each have a clip 1. No driver lists
+  `clip` or links these yet; host tests alone.
+- 2026-12-24: `hevc-check` on a Pi 5 with seven clips of a camera's, read
+  from the card's volume: 608, 816, 1440 (four) and 1920 by 1080, 4 to
+  24 MB each. All 847 frames were right, in each of two runs, the second
+  in the opposite order. The slowest frame's two phases took 18 ms
+  together in the first run, and nine in ten under 6; the clips are 30
+  frames a second. The fullest rows wrote 22% of their share of the
+  coefficients and 15% of the prediction units.
+- 2026-12-24: `hvs-show` serves clips, in four files of its own written
+  again over the libraries, some 860 lines for the 1,600 there were: the
+  requests and what the decoder is told, a picture on the screen, the
+  pool, and the decoder with the bench that stands in for it. It lists
+  `clip` where the decoder came up. Host tests alone; `hvs` builds to the
+  same bytes.
+- 2026-12-24: `playclip`, which plays clips one after another through the
+  display protocol, and a Pi 5 playing with it: the pattern clip; the
+  seven of a camera's; then six of the eight in another order. All 1,484 frames were shown, none
+  late, with no more than 16.6 ms between two refreshes, and they looked
+  right to the person watching. The pool took 96 ms, once.

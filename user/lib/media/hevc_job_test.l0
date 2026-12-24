@@ -1,0 +1,90 @@
+; hevc_job_test.l0 -- tests of a frame's job: a clip's sizes, and the
+; writes that start each phase, against values worked out in Python from
+; a map of the registers, which shares none of this code.
+
+; Sizes as text, in the order HevcSizes has them.
+(def sizes_text ((z HevcSizes)) (list int)
+  (unwords (cons (digits (.cols z)) (cons (digits (.rows z)) (cons (digits (.ctb_rows z)) (cons (digits (.luma z))
+           (cons (digits (.picture z)) (cons (digits (.coeffs z)) (cons (digits (.units z)) (nil (list int)))))))))))
+
+; Writes as text, each REG:VALUE, the register in hex.
+(def writes_text ((ws (list HevcEntry))) (list int)
+  (if (is_empty ws)
+      ""
+      (append (hex_digits (.reg (head ws)) 1)
+              (append ":" (append (digits (.value (head ws))) (append (if (is_empty (tail ws)) "" " ") (writes_text (tail ws))))))))
+
+; The pattern clip's picture, 136 by 96, is 2 columns of 96 rows; 1080p,
+; coded as 1920 by 1088, 15 of 1088.
+(def test_sizes () int
+  (add (check_str "pattern" (sizes_text (hevc_sizes 136 96)) "2 96 2 24576 36864 147456 36864")
+       (check_str "1080p" (sizes_text (hevc_sizes 1920 1088)) "15 1088 17 2088960 3133440 12533760 3133440")))
+
+; A width of whole columns has none to spare, and one more pixel's block
+; takes another.
+(def test_columns () int
+  (add (check_int "whole" (.cols (hevc_sizes 128 16)) 1) (check_int "one more" (.cols (hevc_sizes 136 16)) 2)))
+
+; The smallest work buffers that every clip has been decoded with on a
+; board: four times the first of 2^m and 3 x 2^m past the picture's
+; samples, whole columns of it, and past a quarter of them.
+(def proven ((luma int)) int (mul 4 (proven_from luma 256)))
+(def proven_from ((n int) (p int)) int
+  (if (gt p n) p (gt (add p (div p 2)) n) (add p (div p 2)) (proven_from n (mul p 2))))
+
+; How many of the sizes a decoder takes, each 8 pixels, from w by h on in
+; steps of 40 by 72, have a work buffer smaller than that.
+(def smaller ((w int) (h int) (count int)) int
+  (if (gt h 4096) count
+      (gt w 4096) (smaller 16 (add h 72) count)
+      (let z (hevc_sizes w h)
+        (smaller (add w 40) h
+                 (if (and (ge (.coeffs z) (proven (.luma z))) (ge (.units z) (proven (div (.luma z) 4)))) count (add count 1))))))
+(def test_work_buffers () int (check_int "smaller" (smaller 16 16 0) 0))
+
+; Where the tests' buffers are: the aperture's start, 40 GB, and past it.
+(def at ((n int)) int (add 42949672960 n))
+
+; The pattern clip's words that phase 2 takes, CONFIG2 111 for one.
+(def words () HevcWords (HevcWords 0 0 0 111 (bit_or 136 (bit_shl 96 16)) 2))
+
+; Phase 1 on 184 commands: the list's address, which starts it, is last.
+(def test_phase1 () int
+  (check_str "writes" (writes_text (hevc_phase1 (hevc_sizes 136 96) (HevcWork (at 4096) (at 8192) (at 196608)) 184))
+             "70:184 58:671088768 5c:1152 50:671091712 54:288 6c:671088704"))
+
+; Phase 2 with references in slots 4 and 2, and order count 5.
+(def writes2 () (list HevcEntry)
+  (hevc_phase2 (hevc_sizes 136 96) (HevcWork (at 4096) (at 8192) (at 196608)) (words) 5 (at 262144)
+               (cons (HevcAt 4 (at 327680)) (cons (HevcAt 2 (at 393216)) (nil HevcAt)))))
+
+; Its registers but the references': by address, each once, but the rows
+; of CTBs, 0x8010, which starts it, last.
+(def test_phase2 () int
+  (add (check_str "first" (writes_text (take (writes2) 15))
+                  "8000:671091712 8004:288 8008:671088768 800c:1152 8014:111 8018:671092736 801c:192 8020:671093120 8024:96 802c:6291592 8030:0 8034:0 8038:0 803c:0 8040:5")
+       (add (check_str "last" (writes_text (drop (writes2) 79)) "8010:2")
+            (check_int "writes" (length (writes2)) 80))))
+
+; Slots 1 to 4: 1 and 3 name no picture, so have the first reference's,
+; slot 4's.
+(def test_refs () int
+  (check_str "slots" (writes_text (take (drop (writes2) 19) 16))
+             "9010:671093760 9014:192 9018:671094144 901c:96 9020:671094784 9024:192 9028:671095168 902c:96 9030:671093760 9034:192 9038:671094144 903c:96 9040:671093760 9044:192 9048:671094144 904c:96"))
+
+; A frame that refers to none, an I: every slot is its own picture, slot
+; 15's the last.
+(def test_no_refs () int
+  (let ws (hevc_phase2 (hevc_sizes 1920 1088) (HevcWork (at 0) (at 0) (at 0)) (words) 0 (at 0) (nil HevcAt))
+    (check_str "slot 15" (writes_text (take (drop ws 75) 4)) "90f0:671088640 90f4:2176 90f8:671121280 90fc:1088")))
+
+; How phase 1 ended, as text.
+(def end_text ((e HevcP1End)) (list int)
+  (match e ((HevcP1Ok) "ok") ((HevcP1Exhausted) "full") ((HevcP1Stopped n) (append "stopped at " (digits n)))))
+
+; Every command run is an end, whatever STATUS says; else bit 3 or 4 is a
+; full buffer, and anything else a stop. No commands is no end.
+(def test_p1_end () int
+  (add (add (check_str "all" (end_text (hevc_p1_end 184 184 1)) "ok") (check_str "bit 3" (end_text (hevc_p1_end 9 184 8)) "full"))
+       (add (add (check_str "bit 4" (end_text (hevc_p1_end 9 184 16)) "full") (check_str "stop" (end_text (hevc_p1_end 9 184 7)) "stopped at 9"))
+            (check_str "none" (end_text (hevc_p1_end 0 0 0)) "stopped at 0"))))

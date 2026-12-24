@@ -1,0 +1,882 @@
+; hevc_clip_test.l0 -- tests of the clips a display driver keeps: scripts
+; of events with what each asks of the driver, a player that knows only
+; replies and notices, long shows, and random runs against a model.
+
+; --------------------------------------------------------------- records
+
+; The numbers of s, its words.
+(def nums ((s (list int))) (list int) (match (word_numbers (split_spaces s)) ((Some ns) ns) ((None) (nil int))))
+(def u32s ((ns (list int))) (list int) (if (is_empty ns) ns (append (u32_le (head ns)) (u32s (tail ns)))))
+
+; A record's header, count frames cw by ch, x y w h of them shown, for a
+; clip that keeps 5 pictures.
+(def header ((count int) (cw int) (ch int) (x int) (y int) (w int) (h int)) (list int)
+  (append "GL0WHVR1"
+    (append (u32s (cons 128 (cons 64 (cons count (cons cw (cons ch (cons x (cons y (cons w (cons h (nums "30000 1001")))))))))))
+      (append (nums "3 6 2 5 0 0 8 8 1 0 1 1 1 5 0 0 1 0 0 0 2 1 5") (zeros 53)))))
+
+; Frame n of a record, 50 bytes from 50 n, with its order count, NAL unit
+; type, slice type, slot, QP, merge candidates, flags and references.
+(def frame_bytes ((n int) (poc int) (nal int) (slice int) (slot int) (qp int) (merge int) (flags int) (refs (list HevcRef))) (list int)
+  (append (u32s (cons (mul 50 n) (cons 50 (cons (add (mul 50 n) 20) (cons 30 (cons poc (nil int)))))))
+    (append (cons nal (cons slice (cons slot (cons qp (cons merge (cons (length refs) (cons flags (nil int))))))))
+      (append (zeros 5) (refs_bytes refs 4)))))
+(def refs_bytes ((refs (list HevcRef)) (k int)) (list int)
+  (if (le k 0) (nil int)
+      (is_empty refs) (zeros (mul 8 k))
+      (append (cons (.slot (head refs)) (zeros 3)) (append (u32_le (.poc (head refs))) (refs_bytes (tail refs) (sub k 1))))))
+
+; Frames i to n of a record with an IDR each gap frames, the rest P frames
+; that name the one before, in slots 0 to 4 by turns; from 1 on, their QP
+; is qp.
+(def frames_from ((i int) (n int) (gap int) (qp int)) (list int)
+  (if (ge i n) (nil int)
+      (append (if (eq (mod i gap) 0) (frame_bytes i 0 20 2 (mod i 5) 30 0 86 (nil HevcRef))
+                  (frame_bytes i (mod i gap) 1 1 (mod i 5) qp 3 54 (cons (HevcRef (mod (sub i 1) 5) (mod (sub i 1) gap)) (nil HevcRef))))
+              (frames_from (add i 1) n gap qp))))
+
+; A record of n such frames, 816 by 1080 with 810 shown.
+(def record ((n int) (gap int)) bytes (bytes_from_list (append (header n 816 1080 0 0 810 1080) (frames_from 0 n gap 30))))
+
+; --------------------------------------------------------------- scripts
+
+; The clips as a script has them; the client that asks; whether ports are
+; full; how many buffers a pool has; the record's gap between IDRs; and
+; what the last event said.
+(data Run (Run (s HevcClips) (pid int) (full bool) (pool int) (gap int) (said (list int))))
+
+(def start () Run (Run (hevc_clips_new) 7 false 10 1000 ""))
+
+; n buffers' pages: 4096, 8192 and so on.
+(def pages_of ((n int)) (list int) (if (le n 0) (nil int) (append (pages_of (sub n 1)) (cons (mul n 4096) (nil int)))))
+
+; Client pid's clipopen of clip, its notices to a port of 10 times its pid.
+(def asked ((pid int) (clip int) (rec bytes)) ClipOpen (ClipOpen clip (mul pid 10) 0 (bytes_len rec) 1048576 2))
+
+(def step_s ((st HevcClipStep)) HevcClips (match st ((HevcClipStep s reply acts) s)))
+(def step_reply ((st HevcClipStep)) (list int) (match st ((HevcClipStep s reply acts) reply)))
+(def step_acts ((st HevcClipStep)) (list HevcClipAct) (match st ((HevcClipStep s reply acts) acts)))
+
+; r after step st: what it said, each send answered as r's ports are, and
+; CHANGED if a refusal or full changed anything.
+(def took ((r Run) (st HevcClipStep)) Run
+  (let (reply (step_reply st)
+        no (or (eq reply "full") (starts_with reply "error: "))
+        said (join_with "; " (append (if (is_empty reply) (nil (list int)) (cons reply (nil (list int)))) (acts_text (step_acts st)))))
+    (.said (.s r (answered (step_s st) (step_acts st) (.full r)))
+           (if (and no (not (eq (.s r) (step_s st)))) (append said " CHANGED") said))))
+
+(def answered ((s HevcClips) (as (list HevcClipAct)) (full bool)) HevcClips
+  (if (is_empty as) s
+      (answered (match (head as)
+                  ((HevcClipSched a) s) ((HevcClipUnmap) s)
+                  ((HevcClipSend pid clip port b) (if full (hevc_clips_full s pid clip) (hevc_clips_sent s pid clip))))
+                (tail as) full)))
+
+; Each action as text: a notice as its port, then its numbers.
+(def acts_text ((as (list HevcClipAct))) (list (list int))
+  (if (is_empty as) (nil (list int))
+      (cons (match (head as)
+              ((HevcClipSched a) (sched_text a))
+              ((HevcClipUnmap) "unmap")
+              ((HevcClipSend pid clip port b) (append (digits port) (append " told " (unwords (numbers_words (notice_nums b)))))))
+            (acts_text (tail as)))))
+(def sched_text ((a HevcAct)) (list int)
+  (match a
+    ((HevcStartP1 k f) (append "p1 " (digits f)))
+    ((HevcStartP2 k f) (append "p2 " (digits f)))
+    ((HevcDecoded f) (append "decoded " (digits f)))
+    ((HevcFailed f why) (append "failed " (digits f)))
+    ((HevcFull f) (append "full " (digits f)))
+    ((HevcDropped f) (append "dropped " (digits f)))
+    ((HevcStuck) "stuck") ((HevcDrained) "drained")
+    ((HevcStray p) (append "stray " (digits p)))))
+
+; A notice's six numbers.
+(def notice_nums ((b (list int))) (list int)
+  (if (not (starts_with b "clp")) (nil int) (notice_u32s (bytes_from_list b) 3)))
+(def notice_u32s ((b bytes) (i int)) (list int) (if (ge i (bytes_len b)) (nil int) (cons (le_u32 b i) (notice_u32s b (add i 4)))))
+
+; The events, each a few words, "; " between:
+;   open CLIP N         a clip of N frames opened by the client
+;   frame CLIP N ID OFF frame N queued
+;   feed CLIP N M ID    frames N up to M queued from byte 0 and decoded
+;                       one at a time, their IDs from ID on
+;   feed_on CLIP N M ID the same, each from 50 bytes past the one before
+;   1, 2, x, late       phase 1 ended, phase 2 did, phase 1 failed, 100 ms up
+;   show ID ...         a screen accepted that names these clips' frames
+;   release ID          that picture's release told
+;   close CLIP, eof     a clip closed; an end of frame
+;   full, room          ports are full from now on; are not
+;   as PID, gone PID    the client that asks from now on; one gone
+;   pool N, gap N       a pool's buffers; the frames from IDR to IDR
+(def event ((r Run) (ws (list (list int)))) Run
+  (let (op (head ws)
+        ns (match (word_numbers (tail ws)) ((Some ns) ns) ((None) (nil int)))
+        a (if (is_empty ns) 0 (head ns))
+        s (.s r)
+        pid (.pid r))
+    (if (eq op "open") (let rec (record (nth ns 1) (.gap r)) (took r (hevc_clips_opened s pid (asked pid a rec) rec (pages_of (.pool r)))))
+        (eq op "frame") (took r (hevc_clips_framed s pid (ClipFrame a (nth ns 1) (nth ns 2) (nth ns 3)) false 0))
+        (eq op "feed") (fed r a (nth ns 1) (nth ns 2) (nth ns 3) 0)
+        (eq op "feed_on") (fed r a (nth ns 1) (nth ns 2) (nth ns 3) 50)
+        (eq op "1") (took r (hevc_clips_woken s (HevcSeen (Some (HevcP1Ok)) false) 0))
+        (eq op "2") (took r (hevc_clips_woken s (HevcSeen ((None HevcP1End)) true) 0))
+        (eq op "x") (took r (hevc_clips_woken s (HevcSeen (Some (HevcP1Exhausted)) false) 0))
+        (eq op "late") (took r (hevc_clips_woken s (HevcSeen ((None HevcP1End)) false) 100000000))
+        (eq op "show") (took r (hevc_clips_accepted s pid ns 0))
+        (eq op "release") (took r (hevc_clips_released s (pages_at s a) 0))
+        (eq op "close") (took r (hevc_clips_closed s pid a 0))
+        (eq op "eof") (took r (hevc_clips_eof s))
+        (eq op "full") (.full r true)
+        (eq op "room") (.full r false)
+        (eq op "as") (.pid r a)
+        (eq op "gone") (took r (hevc_clips_gone s a 0))
+        (eq op "pool") (.pool r a)
+        (eq op "gap") (.gap r a)
+        (.said r "NO SUCH EVENT"))))
+
+; Frames n up to m fed, each at gap bytes for each frame before it.
+(def fed ((r Run) (clip int) (n int) (m int) (id int) (gap int)) Run
+  (if (ge n m) r
+      (fed (event (event (took r (hevc_clips_framed (.s r) (.pid r) (ClipFrame clip n id (mul n gap)) false 0)) (split_spaces "1")) (split_spaces "2"))
+           clip (add n 1) m (add id 1) gap)))
+
+; The pages of the buffer that holds the picture ID, or 0.
+(def pages_at ((s HevcClips) (id int)) int
+  (match (hevc_clips_find (.clips s) id)
+    ((None) 0)
+    ((Some f)
+      (let (h (.hold (.flow s))
+            k (hevc_hold_out h (.driver (.item f))))
+        (if (lt k 0) 0 (.pages (nth (.outs h) k)))))))
+
+(def play ((r Run) (es (list (list int)))) Run
+  (if (is_empty es) r (play (event r (split_spaces (head es))) (tail es))))
+(def run ((script (list int))) Run (play (start) (split_on 59 script)))
+
+; What a script's last event said.
+(def said ((script (list int))) (list int) (.said (run script)))
+
+; The clips after a script, newest first, each as its client, number,
+; DONE, FAILED, LIVE and STATE.
+(def left ((script (list int))) (list int) (join_with ", " (clips_text (.clips (.s (run script))))))
+(def clips_text ((cs (list HevcClip))) (list (list int))
+  (if (is_empty cs) (nil (list int)) (cons (unwords (numbers_words (notice_nums (hevc_clip_notice (head cs))))) (clips_text (tail cs)))))
+
+; script, then more.
+(def then ((script (list int)) (more (list int))) (list int) (append script (append "; " more)))
+
+; ------------------------------------------------------- a clip's course
+
+; A frame through the decoder: its serial, then each phase, then the
+; notice, to port 70 from client 7's clip 1.
+(def test_course () int
+  (add (check_str "open" (said "open 1 2") "ok")
+    (add (check_str "frame" (said "open 1 2; frame 1 0 7 0") "ok 1; p1 0")
+      (add (check_str "phase 1" (said "open 1 2; frame 1 0 7 0; 1") "p2 0")
+           (check_str "phase 2" (said "open 1 2; frame 1 0 7 0; 1; 2") "decoded 0; 70 told 7 1 1 0 1 0")))))
+
+; A picture shown, then left out, is live until its release is told.
+(def test_live () int
+  (let shown "open 1 2; feed 1 0 2 7; show 8"
+    (add (check_str "7 skipped" (said shown) "ok; 70 told 7 1 2 0 1 0")
+      (add (check_str "left out" (said (then shown "show")) "ok")
+           (check_str "released" (said (then shown "show; release 8")) "70 told 7 1 2 0 0 0")))))
+
+; Its picture on the screen, a closed clip is over at once, and is
+; forgotten once that is released and the notice of it went.
+(def test_close () int
+  (let closed "open 1 1; feed 1 0 1 7; show 7; close 1"
+    (add (check_str "closed" (said closed) "ok; drained; unmap; 70 told 7 1 1 0 1 1")
+      (add (check_str "shown on" (said (then closed "show 7")) "ok")
+        (add (check_str "released" (said (then closed "show; release 7")) "70 told 7 1 1 0 0 1")
+             (check_str "forgotten" (left (then closed "show; release 7")) ""))))))
+
+; A picture that waits to be shown goes with its clip.
+(def test_close_waiting () int
+  (check_str "closed" (said "open 1 1; feed 1 0 1 7; close 1") "ok; drained; unmap; 70 told 7 1 1 0 0 1"))
+
+; Closed with a frame in each phase and one queued: that is dropped at
+; once, though DONE can't say so yet, and the clip is over when both have
+; ended.
+(def test_close_running () int
+  (let closed "open 1 3; frame 1 0 7 0; 1; frame 1 1 8 50; frame 1 2 9 100; close 1"
+    (add (check_str "closed" (said closed) "ok; dropped 2; unmap")
+      (add (check_str "its id kept" (id_used closed 9) "used")
+        (add (check_str "phase 1" (said (then closed "1")) "dropped 1")
+             (check_str "phase 2" (said (then closed "1; 2")) "dropped 0; drained; 70 told 7 1 3 7 0 1"))))))
+
+(def id_used ((script (list int)) (id int)) (list int) (if (hevc_clips_uses (.s (run script)) id) "used" "free"))
+
+; A failed frame has no picture, and one that names it fails too.
+(def test_failed () int
+  (add (check_str "phase 1" (said "open 1 3; frame 1 0 7 0; x") "failed 0; 70 told 7 1 1 1 0 0")
+       (check_str "the next" (said "open 1 3; frame 1 0 7 0; x; frame 1 1 8 0") "ok 2; failed 1; 70 told 7 1 2 3 0 0")))
+
+; ------------------------------------------------------------- a decoder given up
+
+; Every frame not ended failed, and STATE is 2; the picture on the screen
+; stays until released, and the one that waited is let go.
+(def test_lost () int
+  (let lost "open 1 3; feed 1 0 2 7; show 7; frame 1 2 9 0; late"
+    (add (check_str "given up" (said lost) "stuck; failed 2; unmap; 70 told 7 1 3 1 4 2")
+      (add (check_str "shown on" (said (then lost "show 7")) "ok")
+        (add (check_str "8 let go" (said (then lost "show 8")) "error: a frame not decoded, failed or no longer live")
+             (check_str "open" (said (then lost "show; release 7; open 2 1")) "error: the decoder was given up"))))))
+
+; Once left out it can't come back, though the HVS may still read it.
+(def test_lost_left_out () int
+  (let left "open 1 2; feed 1 0 1 7; show 7; frame 1 1 8 0; late; show"
+    (add (check_str "back" (said (then left "show 7")) "error: a frame not decoded, failed or no longer live")
+      (add (check_str "id" (id_used left 7) "used")
+           (check_str "released" (said (then left "release 7")) "70 told 7 1 2 1 0 2")))))
+
+; Closed already, or closing as it is given up: over once, unmapped once.
+(def test_lost_closing () int
+  (add (check_str "closing" (said "open 1 1; frame 1 0 7 0; close 1; late") "stuck; failed 0; 70 told 7 1 1 1 0 2")
+       (check_str "closed after" (said "open 1 2; feed 1 0 1 7; show 7; frame 1 1 8 0; late; close 1") "error: a clip closed already")))
+
+; ---------------------------------------------------------------- opening
+
+(def test_open_numbers () int
+  (add (check_str "again" (said "open 5 1; close 5; open 5 1") "error: a clip's number is not above the last")
+    (add (check_str "below" (said "open 5 1; close 5; open 4 1") "error: a clip's number is not above the last")
+         (check_str "above" (said "open 5 1; close 5; open 4294967295 1") "ok"))))
+
+(def test_open_busy () int
+  (add (check_str "open" (said "open 1 1; open 2 1") "error: a clip is not yet drained")
+       (check_str "closing" (said "open 1 1; frame 1 0 7 0; close 1; open 2 1") "error: a clip is not yet drained")))
+
+; One clip over may be on the screen as the next opens, but not two, nor
+; two of its pictures.
+(def test_open_around () int
+  (add (check_str "one" (said "open 1 1; feed 1 0 1 7; show 7; close 1; open 2 1") "ok")
+    (add (check_str "two" (said "open 1 1; feed 1 0 1 7; show 7; close 1; open 2 1; feed 2 0 1 8; show 7 8; close 2; open 3 1")
+                    "error: more than one earlier clip is around")
+         (check_str "pictures" (said "open 1 2; feed 1 0 2 7; show 7; show 8; close 1; open 2 1")
+                    "error: more than one picture of earlier clips is still held"))))
+
+; What a record in b is answered, opened with n buffers.
+(def opening ((b bytes) (n int)) (list int)
+  (step_reply (hevc_clips_opened (hevc_clips_new) 7 (asked 7 1 b) b (pages_of n))))
+
+(def test_open_record () int
+  (add (check_str "not one" (opening (bytes_slice (record 1 9) 0 100) 10) "error: the record is shorter than its header")
+    (add (check_str "6 buffers" (opening (record 1 9) 6) "ok")
+         (check_str "5" (opening (record 1 9) 5) "error: 5 output buffers, too few for a clip that keeps 5 pictures"))))
+
+; One frame w by h, x y sw sh of it shown.
+(def sized ((w int) (h int) (x int) (y int) (sw int) (sh int)) bytes
+  (bytes_from_list (append (header 1 w h x y sw sh) (frames_from 0 1 9 30))))
+
+; Coefficients take 6 bytes a pixel, and 16384 pages are 67,108,864: 4096
+; by 2728 is 67,043,328, and 8 rows more are 67,239,936.
+(def test_open_large () int
+  (add (check_str "4K" (opening (sized 3840 2176 0 0 3840 2160) 10) "ok")
+    (add (check_str "the most" (opening (sized 4096 2728 0 0 4096 2728) 10) "ok")
+         (check_str "past" (opening (sized 4096 2736 0 0 4096 2736) 10) "error: a clip's picture is too large for the decoder's buffers"))))
+
+(def test_open_window () int
+  (add (check_str "x" (opening (sized 816 1080 1 0 810 1080) 10) "error: a shown window whose place or size is odd")
+    (add (check_str "y" (opening (sized 816 1080 0 1 810 1078) 10) "error: a shown window whose place or size is odd")
+      (add (check_str "w" (opening (sized 816 1080 0 0 809 1080) 10) "error: a shown window whose place or size is odd")
+           (check_str "h" (opening (sized 816 1080 0 0 810 1079) 10) "error: a shown window whose place or size is odd")))))
+
+; The pool is given up only once nothing can reach it: the next clip then
+; opens on the pages it is given, here too few.
+(def unpooled ((script (list int))) (list int)
+  (let (r (run script)
+        rec (record 1 9))
+    (step_reply (hevc_clips_opened (hevc_clips_unpooled (.s r)) 7 (asked 7 9 rec) rec (pages_of 5)))))
+
+(def test_unpooled () int
+  (add (check_str "idle" (unpooled "open 1 1; close 1") "error: 5 output buffers, too few for a clip that keeps 5 pictures")
+    (add (check_str "shown" (unpooled "open 1 1; feed 1 0 1 7; show 7; close 1") "ok")
+         (check_str "lost" (unpooled "open 1 1; frame 1 0 7 0; late") "error: the decoder was given up"))))
+
+; ---------------------------------------------------------------- frames
+
+(def test_frame_clip () int
+  (add (check_str "none" (said "frame 1 0 7 0") "error: a clip that is not this client's open one")
+    (add (check_str "closed" (said "open 1 1; feed 1 0 1 7; show 7; close 1; frame 1 0 8 0") "error: a clip that is not this client's open one")
+         (check_str "another's" (said "open 1 1; as 9; frame 1 0 7 0") "error: a clip that is not this client's open one"))))
+
+; The next frame, or a later IDR.
+(def test_frame_order () int
+  (let first "gap 6; open 1 12; feed 1 0 2 7"
+    (add (check_str "skipped" (said (then first "frame 1 3 20 0")) "error: a frame out of order")
+      (add (check_str "again" (said (then first "frame 1 0 20 0")) "error: a frame out of order")
+        (add (check_str "IDR" (said (then first "frame 1 6 20 0")) "ok 3; p1 2")
+             (check_str "past the last" (said (then first "frame 1 12 20 0")) "error: a frame outside the record"))))))
+
+; Frame 7, the driver's 2 after the skip, refers to the driver's 1; and in
+; a second clip frame 1 is its 2 and refers to its 1.
+(def test_frame_refs () int
+  (add (check_str "after a skip" (refs_text "gap 6; open 1 12; frame 1 0 7 0; frame 1 6 8 50; frame 1 7 9 100" 2) "1")
+       (check_str "a second clip" (refs_text "open 1 1; feed 1 0 1 7; close 1; open 2 2; frame 2 0 8 0; frame 2 1 9 50" 2) "1")))
+
+; The driver's numbers its frame f names, not yet decoded.
+(def refs_text ((script (list int)) (f int)) (list int) (refs_in (.users (.hold (.flow (.s (run script))))) f))
+(def refs_in ((us (list HevcFrame)) (f int)) (list int)
+  (if (is_empty us) "none" (if (eq (.id (head us)) f) (unwords (numbers_words (.refs (head us)))) (refs_in (tail us) f))))
+
+; A frame the record has wrong is refused as it is queued.
+(def test_frame_record () int
+  (let (rec (bytes_from_list (append (header 2 816 1080 0 0 810 1080) (frames_from 0 2 9 52)))
+        s (step_s (hevc_clips_opened (hevc_clips_new) 7 (asked 7 1 rec) rec (pages_of 10)))
+        s1 (step_s (hevc_clips_framed s 7 (ClipFrame 1 0 7 0) false 0)))
+    (check_str "QP" (step_reply (hevc_clips_framed s1 7 (ClipFrame 1 1 8 50) false 0)) "error: its QP 52 is outside 0 to 51")))
+
+; 50 bytes of 8192; and beside the first frame's, over its last, and free
+; again once it has ended.
+(def test_frame_bytes () int
+  (add (check_str "the end" (said "open 1 1; frame 1 0 7 8142") "ok 1; p1 0")
+    (add (check_str "past" (said "open 1 1; frame 1 0 7 8143") "error: a frame's bytes end past the input area")
+      (add (check_str "beside" (said "open 1 2; frame 1 0 7 0; frame 1 1 8 50") "ok 2")
+        (add (check_str "over" (said "open 1 2; frame 1 0 7 0; frame 1 1 8 49") "error: bytes that overlap those of a frame not ended")
+             (check_str "after" (said "open 1 2; feed 1 0 1 7; frame 1 1 8 0") "ok 2; p1 1"))))))
+
+; An ID is taken by a frame not ended, a live one, one of an earlier clip,
+; or a buffer; and free once let go.
+(def test_frame_id () int
+  (let why "error: an id of a buffer or a live frame"
+    (add (check_str "queued" (said "open 1 2; frame 1 0 7 0; frame 1 1 7 50") why)
+      (add (check_str "live" (said "open 1 2; feed 1 0 1 7; frame 1 1 7 0") why)
+        (add (check_str "earlier" (said "open 1 1; feed 1 0 1 7; show 7; close 1; open 2 1; frame 2 0 7 0") why)
+          (add (check_str "a buffer's" (step_reply (hevc_clips_framed (.s (run "open 1 1")) 7 (ClipFrame 1 0 7 0) true 0)) why)
+               (check_str "free" (said "open 1 3; feed 1 0 2 7; show 8; frame 1 2 7 0") "ok 3; p1 2")))))))
+
+; Three wait behind the one in phase 1; the next waits for a notice.
+(def test_frame_full () int
+  (add (check_str "third" (said "open 1 9; frame 1 0 7 0; frame 1 1 8 50; frame 1 2 9 100; frame 1 3 10 150") "ok 4")
+       (check_str "fourth" (said "open 1 9; frame 1 0 7 0; frame 1 1 8 50; frame 1 2 9 100; frame 1 3 10 150; frame 1 4 11 200") "full")))
+
+; 32 frames all live fill a notice's bits: a 33rd would push the first
+; past them.
+(def test_frame_window () int
+  (let most "pool 40; open 1 40; feed 1 0 32 100"
+    (add (check_str "32" (left most) "7 1 32 0 4294967295 0")
+      (add (check_str "33rd" (said (then most "frame 1 32 200 0")) "full")
+           (check_str "one let go" (said (then most "show 101; frame 1 32 200 0")) "ok 33; p1 32")))))
+
+(def test_frame_last_serial () int
+  (let s (.s (run "open 1 1"))
+    (check_str "refused" (step_reply (hevc_clips_framed (.clips s (cons (.serial (head (.clips s)) 4294967295) (nil HevcClip))) 7 (ClipFrame 1 0 7 0) false 0))
+      "error: a serial past 4294967295")))
+
+(def test_close_refused () int
+  (add (check_str "none" (said "close 1") "error: a clip that is not this client's")
+    (add (check_str "another's" (said "open 1 1; as 9; close 1") "error: a clip that is not this client's")
+         (check_str "closed" (said "open 1 1; feed 1 0 1 7; show 7; close 1; close 1") "error: a clip closed already"))))
+
+; --------------------------------------------------------------- screens
+
+; A frame queued, failed, or never given.
+(def test_screen_not_ready () int
+  (let why "error: a frame not decoded, failed or no longer live"
+    (add (check_str "queued" (said "open 1 1; frame 1 0 7 0; show 7") why)
+      (add (check_str "failed" (said "open 1 1; frame 1 0 7 0; x; show 7") why)
+        (add (check_str "unknown" (said "open 1 1; show 7") why)
+             (check_str "skipped" (said "open 1 2; feed 1 0 2 7; show 8; show 7") why))))))
+
+; One of the open clip and one of a closed one, on as many layers as
+; asked.
+(def test_screen_count () int
+  (let two "open 1 1; feed 1 0 1 7; show 7; close 1; open 2 2; feed 2 0 2 8"
+    (add (check_str "both" (said (then two "show 7 8 7")) "ok")
+      (add (check_str "two open" (said (then two "show 8 9")) "error: more than one frame of the open clip")
+           (check_str "two closed" (said (then two "show 7 8; close 2; show 7 8")) "error: more than one frame of closed clips")))))
+
+; A closed clip's frame left out of a screen can't come back, though live.
+(def test_screen_left_out () int
+  (check_str "back" (said "open 1 1; feed 1 0 1 7; show 7; close 1; show; show 7") "error: a frame not decoded, failed or no longer live"))
+
+; Frames decoded ahead wait on while screens show the earlier clip's last,
+; or neither.
+(def test_screen_ahead () int
+  (let ahead "open 1 1; feed 1 0 1 7; show 7; close 1; open 2 2; feed 2 0 1 8"
+    (add (check_str "earlier" (left (then ahead "show 7")) "7 2 1 0 1 0, 7 1 1 0 1 1")
+         (check_str "neither" (left (then ahead "show; release 7")) "7 2 1 0 1 0"))))
+
+; ---------------------------------------------------------------- notices
+
+; A port that was full is sent one notice at the end of a frame, the
+; newest, and again until it goes.
+(def test_notice_full () int
+  (let full "open 1 3; full; feed_on 1 0 2 7"
+    (add (check_str "still" (said (then full "show 8")) "ok")
+      (add (check_str "tried" (said (then full "show 8; eof")) "70 told 7 1 2 0 1 0")
+        (add (check_str "again" (said (then full "show 8; eof; room; eof")) "70 told 7 1 2 0 1 0")
+             (check_str "went" (said (then full "show 8; eof; room; eof; eof")) ""))))))
+
+; Until its client has been told, a picture let go keeps its ID, even from
+; another client, and a frame that ended its bytes.
+(def test_notice_untold () int
+  (let let_go "open 1 1; feed 1 0 1 7; full; close 1; as 9; open 1 1"
+    (add (check_str "untold" (said (then let_go "frame 1 0 7 0")) "error: an id of a buffer or a live frame")
+      (add (check_str "told" (said (then let_go "room; eof; frame 1 0 7 0")) "ok 1; p1 1")
+           (check_str "bytes" (said "open 1 2; full; feed 1 0 1 7; frame 1 1 8 0") "error: bytes that overlap those of a frame not ended")))))
+
+; A frame that failed as the port was full is not pushed past a notice's
+; bits: the 33rd serial waits until it is told.
+(def test_notice_window () int
+  (let most "gap 1; pool 40; open 1 40; full; frame 1 0 100 0; x; feed_on 1 1 32 101"
+    (add (check_str "33rd" (said (then most "frame 1 32 200 7000")) "full")
+      (add (check_str "told" (said (then most "room; eof")) "70 told 7 1 32 2147483648 2147483647 0")
+           (check_str "after" (said (then most "room; eof; frame 1 32 200 7000")) "ok 33; p1 32")))))
+
+; A clip over, its last notice not gone, is kept for it.
+(def test_notice_last () int
+  (let over "open 1 1; full; feed 1 0 1 7; close 1"
+    (add (check_str "kept" (left over) "7 1 1 0 0 1")
+      (add (check_str "sent" (said (then over "room; eof")) "70 told 7 1 1 0 0 1")
+           (check_str "forgotten" (left (then over "room; eof")) "")))))
+
+; Two clips' ports, the older clip's first; one full does not hold the
+; other's.
+(def test_notice_each () int
+  (let two "open 1 1; feed 1 0 1 7; show 7; close 1; as 9; open 1 1; feed 1 0 1 8; full; show"
+    (add (check_str "both" (left (then two "release 7; show 8")) "9 1 1 0 1 0, 7 1 1 0 0 1")
+      (add (check_str "sent" (said (then two "release 7; close 1; room; eof")) "70 told 7 1 1 0 0 1; 90 told 9 1 1 0 0 1")
+           (check_str "other" (said (then two "release 7; room; close 1")) "ok; drained; unmap; 90 told 9 1 1 0 0 1")))))
+
+; ---------------------------------------------------------------- clients
+
+; Each client's numbers are its own. One may open once the other's clip is
+; over, but can't show its frames; the first is still told of its clip.
+(def test_two_clients () int
+  (let two "open 5 1; feed 5 0 1 7; show 7; close 5; as 9; open 1 1"
+    (add (check_str "opened" (said two) "ok")
+      (add (check_str "not its own" (said (then two "show 7")) "error: another client's frame")
+        (add (check_str "told" (said (then two "show; release 7")) "70 told 7 5 1 0 0 1")
+             (check_str "7 again" (said (then two "close 1; as 7; open 5 1")) "error: a clip's number is not above the last"))))))
+
+; A client gone with a frame in the decoder and one on the screen: nothing
+; more is sent, the next can open once it has drained, and the picture
+; keeps its ID until released.
+(def test_gone () int
+  (let gone "open 1 3; feed 1 0 1 7; show 7; frame 1 1 8 0; gone 7; as 9"
+    (add (check_str "gone" (said gone) "unmap")
+      (add (check_str "open" (said (then gone "open 1 1")) "error: a clip is not yet drained")
+        (add (check_str "drained" (said (then gone "1")) "dropped 1; drained")
+          (add (check_str "its frame" (said (then gone "1; open 1 1; show 7")) "error: another client's frame")
+            (add (check_str "its id" (said (then gone "1; open 1 1; frame 1 0 7 0")) "error: an id of a buffer or a live frame")
+                 (check_str "freed" (said (then gone "1; open 1 1; show; release 7; frame 1 0 7 0")) "ok 1; p1 2"))))))))
+
+; Gone with a notice waiting, given up or not, it is forgotten without it.
+(def test_gone_silent () int
+  (add (check_str "waiting" (left "open 1 1; full; feed 1 0 1 7; close 1; gone 7") "")
+    (add (check_str "given up" (said "open 1 1; frame 1 0 7 0; gone 7; late") "stuck; failed 0")
+         (check_str "eof" (said "open 1 1; feed 1 0 1 7; show 7; full; close 1; gone 7; room; eof") ""))))
+
+; Another process with its pid starts again at 1, and does not own the
+; clip still around.
+(def test_gone_pid_again () int
+  (let again "open 1 1; feed 1 0 1 7; show 7; gone 7; open 1 1"
+    (add (check_str "opened" (said again) "ok")
+      (add (check_str "not its frame" (said (then again "show 7")) "error: another client's frame")
+           (check_str "its own" (said (then again "feed 1 0 1 8")) "decoded 1; 70 told 7 1 1 0 1 0")))))
+
+; ---------------------------------------------------------------- a player
+
+; A player knows only replies and notices. It keeps at most 6 frames past
+; DONE, cycles 16 IDs, shows the newest picture each notice says is live,
+; goes to the next IDR after a failure, and closes at the end. It plays
+; clip after clip on one pool.
+;   clip, frame, serial   the clip, the next frame to queue, the last serial
+;   ids                   the IDs given, the last serial's first
+;   done, failn, live, state  the last notice's
+;   shown                 the ID on the screen, or -1
+;   bad, turns            a refusal it did not expect, and its turns so far
+(data Player
+  (Player (r Run) (clip int) (frame int) (serial int) (ids (list int)) (done int) (failn int) (live int) (state int)
+          (shown int) (bad (list int)) (turns int)))
+
+; What makes phase 1 fail: nothing, every third frame, or all; and whether
+; a port is full two times in three.
+(data Trouble (Trouble (every int) (full bool)))
+
+(def player_plays ((every int) (full bool)) (list int)
+  (let p (player_clips (Player (.gap (start) 6) 0 0 0 (nil int) 0 0 0 0 -1 "" 0) (Trouble every full) 3)
+    (if (is_empty (.bad p)) (append "played " (digits (.clip p))) (.bad p))))
+
+(def player_clips ((p Player) (t Trouble) (n int)) Player
+  (if (or (le n 0) (not (is_empty (.bad p)))) p
+      (let (clip (add (.clip p) 1)
+            r (event (.r p) (split_spaces (append "open " (append (digits clip) " 60")))))
+        (player_clips
+          (if (eq (.said r) "ok") (player_turn (Player r clip 0 0 (nil int) 0 0 0 0 (.shown p) "" 0) t)
+              (.bad p (append "open: " (.said r))))
+          t (sub n 1)))))
+
+; Turns until the clip is over and nothing of it is live.
+(def player_turn ((p Player) (t Trouble)) Player
+  (if (not (is_empty (.bad p))) p
+      (gt (.turns p) 1000) (.bad p "waited for good")
+      (and (not (eq (.state p) 0)) (eq (.live p) 0)) p
+      (let (q (.turns p (add (.turns p) 1))
+            q1 (player_wakes (player_feeds q) t)
+            q2 (player_shows q1))
+        (player_turn (player_eof q2 t) t))))
+
+; Frames queued while it may; at the end, the clip closed once, with its
+; last picture on the screen, as closing drops one that waits.
+(def player_feeds ((p Player)) Player
+  (if (or (not (is_empty (.bad p))) (not (eq (.state p) 0))) p
+      (ge (.frame p) 60) (if (and (and (eq (.done p) (.serial p)) (lt (.frame p) 1000)) (eq (player_newest p) (.shown p))) (.frame (player_took p (hevc_clips_closed (.s (.r p)) 7 (.clip p) 0)) 1000) p)
+      (or (ge (sub (.serial p) (.done p)) 6) (player_id_live p)) p
+      (let (id (add 10 (mod (.serial p) 16))
+            st (hevc_clips_framed (.s (.r p)) 7 (ClipFrame (.clip p) (.frame p) id (mul 50 (mod (.serial p) 16))) false 0)
+            reply (step_reply st))
+        (if (eq reply "full") p
+            (eq reply (append "ok " (digits (add (.serial p) 1))))
+            (player_feeds (player_took (.ids (.serial (.frame p (add (.frame p) 1)) (add (.serial p) 1)) (cons id (.ids p))) st))
+            (.bad p (append "frame: " reply))))))
+
+; Whether the next frame's ID, that of 16 serials before it, is live as far
+; as it knows.
+(def player_id_live ((p Player)) bool
+  (let i (sub (.done p) (sub (.serial p) 15))
+    (and (and (gt (.serial p) 15) (ge i 0)) (eq (bit_and (bit_shr (.live p) i) 1) 1))))
+
+; Step st taken, and its notices of the clip read.
+(def player_took ((p Player) (st HevcClipStep)) Player
+  (player_told (.r p (took (.r p) st)) (if (.full (.r p)) (nil HevcClipAct) (step_acts st))))
+(def player_told ((p Player) (as (list HevcClipAct))) Player
+  (if (is_empty as) p
+      (player_told (match (head as)
+                     ((HevcClipSched a) p) ((HevcClipUnmap) p)
+                     ((HevcClipSend pid clip port b) (if (eq clip (.clip p)) (player_heard p (notice_nums b)) p)))
+                   (tail as))))
+; A new failure sends the player to the next IDR.
+(def player_heard ((p Player) (ns (list int))) Player
+  (let (failed (and (not (eq (nth ns 3) 0)) (gt (nth ns 2) (.done p)))
+        q (.state (.live (.failn (.done p (nth ns 2)) (nth ns 3)) (nth ns 4)) (nth ns 5)))
+    (if (and failed (and (eq (bit_and (nth ns 3) 1) 1) (lt (.frame p) 60))) (.frame q (mul 6 (div (add (.frame p) 5) 6))) q)))
+
+(def player_wakes ((p Player) (t Trouble)) Player
+  (let (n (.next (.s (.r p)))
+        bad (and (gt (.every t) 0) (eq (mod n (.every t)) 0))
+        q (player_took p (hevc_clips_woken (.s (.r p)) (HevcSeen (Some (if bad (HevcP1Exhausted) (HevcP1Ok))) false) 0)))
+    (player_took q (hevc_clips_woken (.s (.r q)) (HevcSeen ((None HevcP1End)) true) 0))))
+
+; The newest live picture shown, or none once the clip is over.
+(def player_shows ((p Player)) Player
+  (player_screen p (if (eq (.state p) 0) (player_newest p) -1)))
+; The ID of the newest picture it knows to be live, or what it shows.
+(def player_newest ((p Player)) int
+  (let i (lowest_bit (.live p) 0)
+    (if (lt i 0) (.shown p) (nth (.ids p) (add i (sub (.serial p) (.done p)))))))
+(def lowest_bit ((n int) (i int)) int (if (eq n 0) -1 (eq (bit_and n 1) 1) i (lowest_bit (bit_shr n 1) (add i 1))))
+
+; A screen of id, or of no clip for -1; then the release of the picture
+; before it.
+(def player_screen ((p Player) (id int)) Player
+  (if (eq id (.shown p)) p
+      (let (st (hevc_clips_accepted (.s (.r p)) 7 (if (lt id 0) (nil int) (cons id (nil int))) 0)
+            was (.shown p)
+            q (.shown (player_took p st) id))
+        (if (not (eq (step_reply st) "ok")) (.bad p (append "show: " (step_reply st)))
+            (lt was 0) q
+            (player_took q (hevc_clips_released (.s (.r q)) (pages_at (.s (.r q)) was) 0))))))
+
+(def player_eof ((p Player) (t Trouble)) Player
+  (let q (player_took p (hevc_clips_eof (.s (.r p))))
+    (.r q (.full (.r q) (and (.full t) (gt (mod (.turns p) 3) 0))))))
+
+(def test_player () int
+  (add (check_str "good" (player_plays 0 false) "played 3")
+       (check_str "ports full" (player_plays 0 true) "played 3")))
+(def test_player_failures () int
+  (add (check_str "some" (player_plays 3 false) "played 3")
+    (add (check_str "some, ports full" (player_plays 3 true) "played 3")
+         (check_str "all" (player_plays 1 true) "played 3"))))
+
+; ------------------------------------------------------------- long shows
+
+; Whether what is kept is bounded: frames and the holds' lists.
+(def bounded ((s HevcClips)) bool
+  (let h (.hold (.flow s))
+    (and (and (le (length (.clips s)) 2) (items_bounded (.clips s)))
+         (and (and (le (length (.slots h)) 5) (le (length (.users h)) 6)) (and (le (length (.shown h)) 1) (le (length (.kept h)) 1))))))
+(def items_bounded ((cs (list HevcClip))) bool
+  (if (is_empty cs) true (if (le (length (.items (head cs))) 34) (items_bounded (tail cs)) false)))
+
+; A clip's frames i to n decoded, shown and let go, 16 IDs by turns.
+(def long_show ((r Run) (i int) (n int)) Run
+  (if (or (ge i n) (not (bounded (.s r)))) r
+      (let (id (add 10 (mod i 16))
+            r1 (event (fed r 1 i (add i 1) id 0) (cons "show" (cons (digits id) (nil (list int)))))
+            was (add 10 (mod (add i 15) 16)))
+        (long_show (if (eq i 0) r1 (event r1 (cons "release" (cons (digits was) (nil (list int)))))) (add i 1) n))))
+
+(def test_long_clip () int
+  (let r (long_show (run "open 1 2000") 0 2000)
+    (add (check_true "bounded" (bounded (.s r)))
+         (check_str "all" (join_with ", " (clips_text (.clips (.s r)))) "7 1 2000 0 1 0"))))
+
+(def many_clips ((r Run) (clip int) (n int)) Run
+  (if (or (gt clip n) (not (bounded (.s r)))) r
+      (let c (digits clip)
+        (many_clips (play r (split_on 59 (append "open " (append c (append " 1; feed " (append c (append " 0 1 7; show 7; close " (append c "; show; release 7")))))))) (add clip 1) n))))
+
+(def test_many_clips () int
+  (let r (many_clips (start) 1 200)
+    (add (check_true "bounded" (bounded (.s r)))
+      (add (check_int "clips" (.last (.s r)) 200) (check_int "left" (length (.clips (.s r))) 0)))))
+
+; ------------------------------------------------------------ random runs
+
+; Random opens, frames, wakes, failures, time-outs, screens, releases,
+; closes, full ports and clients that leave or take turns, against a model
+; that keeps every frame ever queued and learns of the pictures only from
+; the actions and the notices. After every step:
+;   a buffer given to a frame is not being written, read by the HVS, or
+;   one that a frame not decoded, or a slot, refers to;
+;   DONE and FAILED are what the frames' ends say, a picture the HVS reads
+;   is LIVE, and one that failed is not;
+;   an ID is free just when the notices leave it so, and never one of a
+;   frame not ended or read by the HVS;
+;   a live picture of the open clip can be shown, and no picture not
+;   decoded, or another client's, is.
+; In the end, once every phase has ended and every picture is released, a
+; closed clip is over, and is forgotten with its last notice.
+
+; A frame: whose, its clip, serial, driver's number, ID and slot, -1 once
+; another has that, its order count, the driver's numbers it names, and
+; whether it ended, and with no picture.
+(data Mq (Mq (pid int) (clip int) (serial int) (driver int) (id int) (slot int) (poc int) (refs (list int)) (ended bool) (failed bool)))
+
+; A buffer: its pages, the last frame given it, and whether it is written
+; or read by the HVS.
+(data Mb (Mb (pages int) (frame int) (write bool) (hvs bool)))
+
+; The last notice a client had of a clip.
+(data Mh (Mh (pid int) (clip int) (done int) (live int)))
+
+; A run: the clips, the model's buffers and frames, the notices, the
+; client and its last clip, whether that is open, whether ports are full,
+; the driver's numbers of the screen's frames, the clients gone, and what
+; broke.
+(data Mr
+  (Mr (s HevcClips) (bufs (list Mb)) (qs (list Mq)) (heard (list Mh)) (pid int) (clip int) (frame int) (open bool)
+      (full bool) (screen (list int)) (gone (list int)) (broken (list int))))
+
+(def broke ((r Mr) (why (list int))) Mr (if (is_empty (.broken r)) (.broken r why) r))
+
+; 300 runs of 70 steps: "", or the first that broke, its seed and why.
+(def test_random () int (check_str "the first run that broke" (random_runs 1 300) ""))
+
+(def random_runs ((z int) (n int)) (list int)
+  (if (le n 0) ""
+      (let why (.broken (m_ended (m_steps (Mr (hevc_clips_new) (m_bufs (pages_of 8)) (nil Mq) (nil Mh) 1 0 0 false false (nil int) (nil int) "") z 70)))
+        (if (is_empty why) (random_runs (rand_next (add z 7)) (sub n 1)) (append (digits z) (append ": " why))))))
+
+(def m_bufs ((ps (list int))) (list Mb) (if (is_empty ps) (nil Mb) (cons (Mb (head ps) -1 false false) (m_bufs (tail ps)))))
+
+(def m_steps ((r Mr) (z int) (n int)) Mr
+  (if (or (le n 0) (not (is_empty (.broken r)))) r
+      (m_steps (m_check (m_step r (rand_below z 100) (rand_next z))) (rand_next (rand_next z)) (sub n 1))))
+
+(def m_step ((r Mr) (k int) (z int)) Mr
+  (if (lt k 10) (m_open r)
+      (lt k 35) (m_frame r z)
+      (lt k 65) (m_wake r (HevcSeen (if (lt k 55) (Some (if (lt k 38) (HevcP1Exhausted) (HevcP1Ok))) ((None HevcP1End))) (ge k 42)) 0)
+      (lt k 66) (m_wake r (HevcSeen ((None HevcP1End)) false) 100000000)
+      (lt k 78) (m_screen r (add 10 (rand_below z 6)))
+      (lt k 87) (m_release r (.bufs r))
+      (lt k 90) (.full r (not (.full r)))
+      (lt k 93) (m_took r (hevc_clips_eof (.s r)))
+      (lt k 97) (m_close r)
+      (lt k 98) (m_leave r)
+      (m_turn r)))
+
+; Another client's turn, the last one still there; or it gone first.
+(def m_turn ((r Mr)) Mr (.frame (.open (.clip (.pid r (add (.pid r) 1)) 0) false) 0))
+(def m_leave ((r Mr)) Mr
+  (let r1 (if (.open r) (m_unslotted r) r)
+    (m_turn (m_took (.gone r1 (cons (.pid r) (.gone r))) (hevc_clips_gone (.s r) (.pid r) 0)))))
+
+(def m_open ((r Mr)) Mr
+  (let (rec (record 12 6)
+        st (hevc_clips_opened (.s r) (.pid r) (asked (.pid r) (add (.clip r) 1) rec) rec (m_pages (.bufs r))))
+    (if (eq (step_reply st) "ok") (.frame (.open (.clip (m_took r st) (add (.clip r) 1)) true) 0) r)))
+(def m_pages ((bs (list Mb))) (list int) (if (is_empty bs) (nil int) (cons (.pages (head bs)) (m_pages (tail bs)))))
+
+; The next frame, or one time in five the next IDR, under one of six IDs.
+; Refused for the ID, the model must know it for one in use.
+(def m_frame ((r Mr) (z int)) Mr
+  (let (n (if (eq (rand_below z 5) 0) (mul 6 (div (add (.frame r) 5) 6)) (.frame r))
+        id (add 10 (rand_below (rand_next z) 6)))
+    (if (or (not (.open r)) (ge n 12)) r
+        (let (st (hevc_clips_framed (.s r) (.pid r) (ClipFrame (.clip r) n id (mul 50 (mod n 12))) false 0)
+              reply (step_reply st))
+          (if (starts_with reply "ok ") (m_took (m_queued r n id) st)
+              (and (eq reply "error: an id of a buffer or a live frame") (m_free r id)) (broke r "a free ID refused")
+              r)))))
+
+; Frame n of the record queued under id, before its actions are taken.
+(def m_queued ((r Mr) (n int) (id int)) Mr
+  (let (idr (eq (mod n 6) 0)
+        refs (if idr (nil int) (cons (m_slotted (.qs r) (mod (sub n 1) 5) (mod (sub n 1) 6)) (nil int)))
+        qs (m_unslot (.qs r) (if idr -1 (mod n 5)))
+        q (Mq (.pid r) (.clip r) (add (m_count qs (.pid r) (.clip r)) 1) (length qs) id (mod n 5) (mod n 6) refs false false))
+    (.frame (.qs r (append qs (cons q (nil Mq)))) (add n 1))))
+(def m_slotted ((qs (list Mq)) (slot int) (poc int)) int
+  (if (is_empty qs) -1 (if (and (eq (.slot (head qs)) slot) (eq (.poc (head qs)) poc)) (.driver (head qs)) (m_slotted (tail qs) slot poc))))
+(def m_unslot ((qs (list Mq)) (slot int)) (list Mq)
+  (if (is_empty qs) qs (cons (if (or (lt slot 0) (eq (.slot (head qs)) slot)) (.slot (head qs) -1) (head qs)) (m_unslot (tail qs) slot))))
+(def m_count ((qs (list Mq)) (pid int) (clip int)) int
+  (if (is_empty qs) 0 (add (if (m_of (head qs) pid clip) 1 0) (m_count (tail qs) pid clip))))
+(def m_of ((q Mq) (pid int) (clip int)) bool (and (eq (.pid q) pid) (eq (.clip q) clip)))
+
+(def m_unslotted ((r Mr)) Mr (.open (.qs r (m_unslot (.qs r) -1)) false))
+(def m_close ((r Mr)) Mr
+  (if (not (.open r)) r (m_took (m_unslotted r) (hevc_clips_closed (.s r) (.pid r) (.clip r) 0))))
+(def m_wake ((r Mr) (seen HevcSeen) (now int)) Mr (m_took r (hevc_clips_woken (.s r) seen now)))
+
+; A screen of id alone, or of no clip's for 15.
+(def m_screen ((r Mr) (id int)) Mr
+  (let (ids (if (eq id 15) (nil int) (cons id (nil int)))
+        st (hevc_clips_accepted (.s r) (.pid r) ids 0))
+    (if (not (eq (step_reply st) "ok")) (if (m_must_show r id) (broke r "a live picture refused") r)
+        (match (hevc_clips_screen (.s r) (.pid r) ids)
+          ((Err why) (broke r "a screen accepted and refused"))
+          ((Ok fs)
+            (if (not (m_may_show (.qs r) fs (.pid r) id)) (broke r "a screen of what is no picture")
+                (m_took (.screen (.bufs r (m_shown (.bufs r) fs)) fs) st)))))))
+
+; Whether the open clip's snapshot has id live.
+(def m_must_show ((r Mr) (id int)) bool
+  (if (not (.open r)) false
+      (match (hevc_clips_find (.clips (.s r)) id)
+        ((None) false)
+        ((Some f) (and (.open (.clip f)) (.live (.item f)))))))
+(def m_may_show ((qs (list Mq)) (fs (list int)) (pid int) (id int)) bool
+  (if (is_empty fs) true
+      (let q (nth qs (head fs)) (and (and (eq (.pid q) pid) (eq (.id q) id)) (and (.ended q) (not (.failed q)))))))
+(def m_shown ((bs (list Mb)) (fs (list int))) (list Mb)
+  (if (is_empty bs) bs (cons (if (any_eq (.frame (head bs)) fs) (.hvs (head bs) true) (head bs)) (m_shown (tail bs) fs))))
+
+; The first buffer the HVS reads that the screen leaves out, released.
+(def m_release ((r Mr) (bs (list Mb))) Mr
+  (if (is_empty bs) r
+      (and (.hvs (head bs)) (not (any_eq (.frame (head bs)) (.screen r))))
+      (m_took (.bufs r (m_unread (.bufs r) (.pages (head bs)))) (hevc_clips_released (.s r) (.pages (head bs)) 0))
+      (m_release r (tail bs))))
+(def m_unread ((bs (list Mb)) (pages int)) (list Mb)
+  (if (is_empty bs) bs (cons (if (eq (.pages (head bs)) pages) (.hvs (head bs) false) (head bs)) (m_unread (tail bs) pages))))
+
+; Step st taken: its actions in the model, its notices checked and
+; answered.
+(def m_took ((r Mr) (st HevcClipStep)) Mr
+  (.s (m_acts r (step_s st) (step_acts st)) (answered (step_s st) (step_acts st) (.full r))))
+(def m_acts ((r Mr) (s HevcClips) (as (list HevcClipAct))) Mr
+  (if (is_empty as) r
+      (m_acts (match (head as)
+                ((HevcClipSched a) (m_act r s a))
+                ((HevcClipUnmap) (.open r false))
+                ((HevcClipSend pid clip port b) (m_heard r (notice_nums b))))
+              s (tail as))))
+(def m_act ((r Mr) (s HevcClips) (a HevcAct)) Mr
+  (match a
+    ((HevcStartP2 k f)
+      (let i (hevc_hold_out (.hold (.flow s)) f)
+        (if (or (lt i 0) (m_busy r (nth (.bufs r) i))) (broke r "a buffer given while in use")
+            (.bufs r (m_given (.bufs r) i f)))))
+    ((HevcDecoded f) (m_end r f false)) ((HevcFailed f why) (m_end r f true)) ((HevcDropped f) (m_end r f true))
+    ((HevcStuck) (.qs r (m_unslot (.qs r) -1)))
+    ((HevcStartP1 k f) r) ((HevcDrained) r) ((HevcFull f) r) ((HevcStray p) r)))
+(def m_given ((bs (list Mb)) (i int) (f int)) (list Mb)
+  (if (is_empty bs) bs (if (eq i 0) (cons (Mb (.pages (head bs)) f true false) (tail bs)) (cons (head bs) (m_given (tail bs) (sub i 1) f)))))
+(def m_busy ((r Mr) (b Mb)) bool (or (or (.write b) (.hvs b)) (m_named (.qs r) (.frame b))))
+(def m_named ((qs (list Mq)) (f int)) bool
+  (if (or (is_empty qs) (lt f 0)) false
+      (or (and (eq (.driver (head qs)) f) (ge (.slot (head qs)) 0)) (and (not (.ended (head qs))) (any_eq f (.refs (head qs))))) true
+      (m_named (tail qs) f)))
+(def m_end ((r Mr) (f int) (failed bool)) Mr
+  (if (.ended (nth (.qs r) f)) (broke r "a frame ended twice")
+      (.bufs (.qs r (m_ended_q (.qs r) f failed)) (m_wrote (.bufs r) f))))
+(def m_ended_q ((qs (list Mq)) (f int) (failed bool)) (list Mq)
+  (if (is_empty qs) qs (if (eq (.driver (head qs)) f) (cons (.failed (.ended (head qs) true) failed) (tail qs)) (cons (head qs) (m_ended_q (tail qs) f failed)))))
+(def m_wrote ((bs (list Mb)) (f int)) (list Mb)
+  (if (is_empty bs) bs (cons (if (eq (.frame (head bs)) f) (.write (head bs) false) (head bs)) (m_wrote (tail bs) f))))
+
+; A notice checked against the frames, and heard unless the port was full.
+(def m_heard ((r Mr) (ns (list int))) Mr
+  (let (pid (nth ns 0)
+        clip (nth ns 1)
+        done (nth ns 2))
+    (if (any_eq pid (.gone r)) (broke r "a client gone was told")
+        (not (eq done (m_done (.qs r) pid clip 0))) (broke r "DONE is wrong")
+        (not (m_bits_ok (.qs r) (.bufs r) pid clip done (nth ns 3) (nth ns 4))) (broke r "FAILED or LIVE is wrong")
+        (.full r) r
+        (.heard r (cons (Mh pid clip done (nth ns 4)) (m_unheard (.heard r) pid clip))))))
+(def m_done ((qs (list Mq)) (pid int) (clip int) (done int)) int
+  (if (is_empty qs) done
+      (not (m_of (head qs) pid clip)) (m_done (tail qs) pid clip done)
+      (.ended (head qs)) (m_done (tail qs) pid clip (.serial (head qs)))
+      done))
+(def m_bits_ok ((qs (list Mq)) (bs (list Mb)) (pid int) (clip int) (done int) (failn int) (live int)) bool
+  (if (is_empty qs) true
+      (let (q (head qs)
+            i (sub done (.serial q))
+            bit (if (lt i 0) 0 (bit_shl 1 i)))
+        (if (or (not (m_of q pid clip)) (lt i 0)) (m_bits_ok (tail qs) bs pid clip done failn live)
+            (not (eq (.failed q) (not (eq (bit_and failn bit) 0)))) false
+            (and (.failed q) (not (eq (bit_and live bit) 0))) false
+            (and (m_read bs (.driver q)) (eq (bit_and live bit) 0)) false
+            (m_bits_ok (tail qs) bs pid clip done failn live)))))
+(def m_read ((bs (list Mb)) (f int)) bool
+  (if (is_empty bs) false (if (and (eq (.frame (head bs)) f) (.hvs (head bs))) true (m_read (tail bs) f))))
+(def m_unheard ((hs (list Mh)) (pid int) (clip int)) (list Mh)
+  (if (is_empty hs) hs (if (and (eq (.pid (head hs)) pid) (eq (.clip (head hs)) clip)) (tail hs) (cons (head hs) (m_unheard (tail hs) pid clip)))))
+
+; Whether the notices leave id free: no frame has it that is past its
+; clip's last DONE, or LIVE there. A client gone hears none, so one of its
+; is free once all its clip's have ended and the HVS does not read it.
+(def m_free ((r Mr) (id int)) bool (m_free_in r (.qs r) id))
+(def m_free_in ((r Mr) (qs (list Mq)) (id int)) bool
+  (if (is_empty qs) true
+      (and (eq (.id (head qs)) id) (m_holds r (head qs))) false
+      (m_free_in r (tail qs) id)))
+(def m_holds ((r Mr) (q Mq)) bool
+  (if (any_eq (.pid q) (.gone r)) (or (gt (.serial q) (m_done (.qs r) (.pid q) (.clip q) 0)) (m_read (.bufs r) (.driver q)))
+      (m_holds_told (.heard r) q)))
+(def m_holds_told ((hs (list Mh)) (q Mq)) bool
+  (if (is_empty hs) true
+      (and (eq (.pid (head hs)) (.pid q)) (eq (.clip (head hs)) (.clip q)))
+      (let i (sub (.done (head hs)) (.serial q)) (or (lt i 0) (not (eq (bit_and (.live (head hs)) (bit_shl 1 i)) 0))))
+      (m_holds_told (tail hs) q)))
+
+; Each ID free by the notices is free, and no other is.
+(def m_check ((r Mr)) Mr (m_check_ids r 10))
+(def m_check_ids ((r Mr) (id int)) Mr
+  (if (ge id 16) r
+      (let used (hevc_clips_uses (.s r) id)
+        (if (and used (m_free r id)) (broke r "a free ID is in use")
+            (and (not used) (or (not (m_free r id)) (m_sure r (.qs r) id))) (broke r "an ID in use is free")
+            (m_check_ids r (add id 1))))))
+(def m_sure ((r Mr) (qs (list Mq)) (id int)) bool
+  (if (is_empty qs) false
+      (and (eq (.id (head qs)) id) (or (not (.ended (head qs))) (m_read (.bufs r) (.driver (head qs))))) true
+      (m_sure r (tail qs) id)))
+
+; The end: closed, every phase ended, nothing shown, all released, every
+; notice sent; then no clip is left.
+(def m_ended ((r Mr)) Mr
+  (if (not (is_empty (.broken r))) r
+      (let (r1 (m_all_closed (.full r false))
+            r2 (m_wake (m_wake r1 (HevcSeen (Some (HevcP1Ok)) true) 0) (HevcSeen (Some (HevcP1Ok)) true) 0)
+            r3 (m_took (.screen r2 (nil int)) (hevc_clips_accepted (.s r2) (.pid r2) (nil int) 0))
+            r4 (m_check (m_took (m_released r3 8) (hevc_clips_eof (.s (m_released r3 8))))))
+        (if (not (is_empty (.broken r4))) r4
+            (is_empty (.clips (.s r4))) r4
+            (broke r4 "a clip is left")))))
+(def m_released ((r Mr) (n int)) Mr (if (le n 0) r (m_released (m_release r (.bufs r)) (sub n 1))))
+; Whichever client's clip is open, closed.
+(def m_all_closed ((r Mr)) Mr
+  (match (hevc_clips_open (.s r))
+    ((None) r)
+    ((Some c) (m_took (m_unslotted r) (hevc_clips_closed (.s r) (.pid c) (.clip c) 0)))))

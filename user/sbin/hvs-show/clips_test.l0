@@ -1,0 +1,557 @@
+; clips_test.l0 -- hvs-show's clips driven whole on a bench: requests
+; through show_handle, ends of frame through show_eof, and the decoder's
+; phases ended by the test, with clip_decoder.l0's ClipBench in the
+; decoder's place. What it was told is read back after each step, as are
+; the screens and who holds each picture.
+
+; --------------------------------------------------------------- records
+
+; The numbers of s, its words; and numbers as a record has them.
+(def nums ((s (list int))) (list int) (match (word_numbers (split_spaces s)) ((Some ns) ns) ((None) (nil int))))
+(def u32s ((ns (list int))) (list int) (if (is_empty ns) ns (append (u32_le (head ns)) (u32s (tail ns)))))
+
+; A record's header, for a clip that keeps 5 pictures: how many frames,
+; the coded size, and the window shown, x y w h, all in s.
+(def header ((s (list int))) (list int)
+  (append "GL0WHVR1"
+    (append (u32s (cons 128 (cons 64 (append (nums s) (nums "30000 1001")))))
+      (append (nums "3 6 2 5 0 0 8 8 1 0 1 1 1 5 0 0 1 0 0 0 2 1 5") (zeros 53)))))
+
+; Frames i to n of a record, 50 bytes each, their slices' 30 bytes from
+; 20: the first an IDR, each other a P frame that names the one before, in
+; slots 0 to 4 by turns.
+(def frames_from ((i int) (n int)) (list int)
+  (if (ge i n) (nil int)
+      (append (u32s (cons (mul 50 i) (cons 50 (cons (add (mul 50 i) 20) (cons 30 (cons i (nil int)))))))
+        (append (if (eq i 0) "\x14\x02" "\x01\x01")
+          (append (cons (mod i 5) (if (eq i 0) (nums "30 0 0 86") (nums "30 3 1 54")))
+            (append (zeros 5)
+              (append (if (eq i 0) (zeros 8) (cons (mod (sub i 1) 5) (append (zeros 3) (u32_le (sub i 1)))))
+                (append (zeros 24) (frames_from (add i 1) n)))))))))
+
+; A record of n such frames, of the size and window in s.
+(def record_of ((n int) (s (list int))) bytes
+  (bytes_from_list (append (header (append (digits n) (append " " s))) (frames_from 0 n))))
+
+; The one most tests use: 40 frames, 816 by 1080 with 810 shown.
+(def record () bytes (record_of 40 "816 1080 0 0 810 1080"))
+
+; An input area of 2 pages, byte i of it i mod 251.
+(def input () bytes (bytes_from_list (input_from 8191 (nil int))))
+(def input_from ((i int) (acc (list int))) (list int) (if (lt i 0) acc (input_from (sub i 1) (cons (mod i 251) acc))))
+
+; ---------------------------------------------------------------- driver
+
+; Where a client shares its record and its input area, a second record and
+; input area, and where the driver's own pages start.
+(def rec_va () int 16777216)
+(def in_va () int 33554432)
+(def rec2_va () int 50331648)
+(def in2_va () int 67108864)
+(def own_va () int 1073741824)
+
+; A driver on D0, 1920 by 1080, with ends of frame, two photographs, 1 and
+; 2, and a decoder, all on benches that do as they are told; room is the
+; pages the kernel has.
+(def clip_show ((rec bytes) (rec2 bytes) (room int)) Show
+  (let (v (show_new (Hw (IoRegion 0) (HvsD0) (IoRegion 0) (IoRegion 0) (IoRegion 0) 0 (array_from (nil int) 0)
+                        (Frames (IoRegion 0) 5 0 false (changes_new) 0 (nil int))) 1920 1080 0)
+        shared (map_put (map_put (map_put (map_put ((MapEmpty int bytes)) (rec_va) rec) (in_va) (input)) (rec2_va) rec2) (in2_va) (input))
+        b (ClipBench shared room (own_va) true true (Sent) (nil HevcEntry) (nil (list int)))
+        a (photo_mapped (photo_mapped (aperture_new) 268435456) 536870912)
+        bufs (map_put (map_put ((MapEmpty int Buffer)) 1 (Buffer 1920 1080 1920 268435456 2025 (aperture_address 0) (square)))
+                      2 (Buffer 1920 1080 1920 536870912 2025 (aperture_address 2025) (square))))
+    (.clips (.bench (.ap (.bufs v bufs) a) (Some (Bench true 0 false 0 0 true true 0 true false (nil (list int)))))
+            (clips_new (DecoderBench b)))))
+(def photo_mapped ((a Aperture) (va int)) Aperture
+  (match (aperture_take a va 2025) ((Taken a2 first) a2) ((NoRoom) (aperture_new))))
+
+; The usual one.
+(def start () Show (clip_show (record) (record) 1000000))
+
+; Client pid's request; the driver after it, and the reply.
+(def asked_by ((v Show) (pid int) (body (list int))) Show (match (show_handle v pid body) ((Served v2 r) v2)))
+(def reply_to ((v Show) (pid int) (body (list int))) (list int) (match (show_handle v pid body) ((Served v2 r) r)))
+
+; clipopen of clip, its notices to port, by the first pages or the second.
+(def open_req ((clip int) (port int)) (list int) (open_at clip port (rec_va) (in_va)))
+(def open_at ((clip int) (port int) (rva int) (iva int)) (list int)
+  (append "clipopen " (unwords (numbers_words (cons clip (cons port (cons rva (cons (bytes_len (record)) (cons iva (cons 2 (nil int)))))))))))
+
+; A stack of the pictures ids side by side, 100 pixels wide each.
+(def stack_req ((ids (list int))) (list int) (append "stack" (stack_words ids 0)))
+(def stack_words ((ids (list int)) (x int)) (list int)
+  (if (is_empty ids) ""
+      (append " " (append (unwords (numbers_words (cons (head ids) (cons x (nums "0 100 1080 4095 0 0 100 1080")))))
+        (stack_words (tail ids) (add x 100))))))
+
+; The decoder's phases ended: the first, the second, neither at time now.
+(def p1 ((v Show)) Show (clip_woken v (HevcSeen (Some (HevcP1Ok)) false) (clock_ns)))
+(def p2 ((v Show)) Show (clip_woken v (HevcSeen ((None HevcP1End)) true) (clock_ns)))
+(def late ((v Show)) Show (clip_woken v (HevcSeen ((None HevcP1End)) false) (add (clock_ns) 1000000000)))
+
+; An end of frame; n of them.
+(def eof ((v Show)) Show (show_eof v (message_new 0 (append "irq" (u32_le (disp_intr_irq))))))
+(def eofs_n ((v Show) (n int)) Show (if (le n 0) v (eofs_n (eof v) (sub n 1))))
+
+; The clip's bench: read, replaced, and with nothing told.
+(def dec ((v Show)) ClipBench
+  (match (.decoder (.clips v))
+    ((DecoderBench b) b)
+    ((NoDecoder) (dec (start))) ((DecoderUp hw) (dec (start)))))
+(def dec_kept ((v Show) (b ClipBench)) Show (.clips v (.decoder (.clips v) (DecoderBench b))))
+(def fresh ((v Show)) Show (dec_kept v (.told (dec v) (nil (list int)))))
+
+; What the decoder's bench was told, "; " between.
+(def told ((v Show)) (list int) (join_with "; " (.told (dec v))))
+
+; v after client 7 opens clip 1 and queues frames i to n of it, their IDs
+; from 500 on.
+(def opened () Show (fresh (asked_by (start) 7 (open_req 1 70))))
+(def queued ((v Show) (i int) (n int)) Show
+  (if (ge i n) v
+      (queued (asked_by v 7 (frame_req 1 i (add 500 i))) (add i 1) n)))
+(def frame_req ((clip int) (i int) (id int)) (list int)
+  (append "clipframe " (unwords (numbers_words (cons clip (cons i (cons id (cons (mul 50 i) (nil int)))))))))
+
+; v after frames i to n of clip 1 are queued and decoded one at a time.
+(def decoded ((v Show) (i int) (n int)) Show
+  (if (ge i n) v (decoded (p2 (p1 (queued v i (add i 1)))) (add i 1) n)))
+
+; The pictures held, each by its place in the pool, w being written, q
+; waiting to be shown, h the HVS's: "0q 2h".
+(def held ((v Show)) (list int) (unwords (held_of (.outs (.hold (.flow (.known (.clips v))))) 0)))
+(def held_of ((outs (list HevcOut)) (i int)) (list (list int))
+  (if (is_empty outs) (nil (list int))
+      (let (o (head outs)
+            s (append (if (.write o) "w" "") (append (if (.queue o) "q" "") (if (.hvs o) "h" "")))
+            rest (held_of (tail outs) (add i 1)))
+        (if (is_empty s) rest (cons (append (digits i) s) rest)))))
+
+; ------------------------------------------------------- open and decode
+
+; clip is listed only with a decoder, and is an unknown request without
+; one, its pages given back.
+(def test_listed () int
+  (let (v (start)
+        none (.clips v (clips_new (NoDecoder))))
+    (add (check_str "with" (reply_to v 7 "info") "display 1920 1080 scale 1 hz 0 can stack alpha fine resize zoom stackdone yuv columns background clip")
+      (add (check_str "without" (reply_to none 7 "info") "display 1920 1080 scale 1 hz 0 can stack alpha fine resize zoom stackdone yuv columns background")
+           (check_str "refused" (reply_to none 7 (open_req 1 70)) "error: no request clipopen")))))
+
+; A clip opened has its record's pages given back, and its input area's
+; kept.
+(def test_open () int
+  (let (v (start) o (open_req 1 70))
+    (add (check_str "reply" (reply_to v 7 o) "ok")
+      (add (check_str "told" (told (asked_by v 7 o)) "unshared 16777216")
+           (check_int "area" (.va (.area (.clips (asked_by v 7 o)))) (in_va))))))
+
+; A frame's life: phase 1 with 30 bytes of slice, phase 2 into the first
+; picture, and its notice: client 7, clip 1, DONE 1, none FAILED, LIVE 1.
+(def test_one_frame () int
+  (let v (queued (opened) 0 1)
+    (add (check_str "reply" (reply_to (opened) 7 (frame_req 1 0 500)) "ok 1")
+      (add (check_str "phase 1" (told v) "p1 0 0 30")
+           (check_str "the rest" (told (p2 (p1 (fresh v)))) (append "p2 0 0 " (append (digits (aperture_address 0)) "; to 70 7 1 1 0 1 0")))))))
+
+; A frame's slice is its own bytes of the input area, from where its access
+; unit was put: frame 3's is 20 into the one at 150, so bytes 170 to 199.
+(def test_slice () int
+  (match (clip_frame_of (.clips (.known (.clips (queued (decoded (opened) 0 3) 3 4)))) 3)
+    ((None) (fail_because "slice" "no frame 3"))
+    ((Some x)
+      (let v (opened)
+        (check_str "slice" (bytes_to_list (clip_slice (.clips v) (.item x) (hevc_record_frame (record) 3)))
+                   (bytes_to_list (bytes_slice (input) 170 200)))))))
+
+; Phase 1's registers for the second frame: the commands and work of the
+; set it was given, the second.
+(def test_phase1_writes () int
+  (let (v (queued (p1 (queued (opened) 0 1)) 1 2)
+        s (nth (.sets (.pool (.clips v))) 1)
+        r (hevc_record_frame (record) 1)
+        n (length (hevc_list (.stream (record_read (record))) r (.at (.slice s)))))
+    (add (check_str "told" (told (fresh v)) "")
+         (check_bool "writes" (eq (.writes (dec v)) (hevc_phase1 (hevc_sizes 816 1080) (HevcWork (.at (.commands s)) (.at (.coeffs s)) (.at (.units s))) n)) true))))
+(def record_read ((b bytes)) HevcRecord
+  (match (hevc_record_read b) ((Ok r) r) ((Err why) (record_read b))))
+
+; Phase 2's of the second frame: into the second picture, from the first,
+; which is in slot 0.
+(def test_phase2_writes () int
+  (let (v (p1 (queued (decoded (opened) 0 1) 1 2))
+        c (.clips v)
+        pic (.pictures (.pool c))
+        want (hevc_phase2 (hevc_sizes 816 1080) (clip_work (nth (.sets (.pool c)) 0)) (hevc_words (.stream (record_read (record)))) 1
+                          (.at (nth pic 1)) (cons (HevcAt 0 (.at (nth pic 0))) (nil HevcAt))))
+    (check_bool "writes" (eq (.writes (dec v)) want) true)))
+
+; A broken frame has no picture: the notice's FAILED has its bit, and the
+; decoder goes on.
+(def test_failed_frame () int
+  (let v (clip_woken (fresh (queued (opened) 0 1)) (HevcSeen (Some (HevcP1Stopped 3)) false) (clock_ns))
+    (check_str "told" (told v) "to 70 7 1 1 1 0 0")))
+
+; ---------------------------------------------------------------- refused
+
+; What each refused clipopen says, and that it gives both the record's
+; pages and the input area's back and changes nothing else.
+(def test_open_refused () int
+  (let (v (clip_show (bytes_from_list (zeros 4096)) (record_of 40 "816 1080 1 0 810 1080") 1000000)
+        w (asked_by v 7 (open_req 1 70)))
+    (add (check_bool "bad record" (starts_with (reply_to v 7 (open_req 1 70)) "error: ") true)
+      (add (check_str "both back" (told w) "unshared 16777216; unshared 33554432")
+           (check_str "odd window" (reply_to v 7 (open_at 1 70 (rec2_va) (in2_va))) "error: a shown window whose place or size is odd")))))
+
+; Pages not shared, and words that are wrong. Those of a clipopen whose
+; numbers count pages are given back all the same.
+(def test_open_unshared () int
+  (let v (start)
+    (add (check_str "not shared" (reply_to v 7 (open_at 1 70 (rec_va) 83886080)) "error: a clip's record or input area is not shared with the display")
+      (add (check_str "clip 0" (told (asked_by v 7 (open_req 0 70))) "unshared 16777216; unshared 33554432")
+           (check_str "no numbers" (told (asked_by v 7 "clipopen 1 2 x")) "")))))
+
+; Pages that are a photograph's, or each other's, or the open clip's.
+(def test_open_pages_in_use () int
+  (let (v (start) why "error: a clip's pages are in use, by each other, a buffer, a clip or the display")
+    (add (check_str "photograph" (reply_to v 7 (open_at 1 70 268435456 (in_va))) why)
+      (add (check_str "each other" (reply_to v 7 (open_at 1 70 (rec_va) (rec_va))) why)
+           (check_str "the clip's" (reply_to (opened) 7 (open_at 2 70 (rec2_va) (in_va))) why)))))
+
+; The tables of the HVS's IOMMU, which the bench has at 0, are no client's:
+; a clipopen that names them, right or wrong, does not unmap them, nor does
+; a buffer refused there.
+(def test_own_pages () int
+  (let v (start)
+    (add (check_str "refused" (reply_to v 7 (open_at 1 70 4096 (in_va))) "error: a clip's pages are in use, by each other, a buffer, a clip or the display")
+      (add (check_str "clip 0" (told (asked_by v 7 (open_at 0 70 0 (in_va)))) "unshared 33554432")
+           (check_str "a buffer" (reply_to v 7 "buffer 9 8 8 4096 1 4") "error: a buffer has no pixels, or its stride is less than its width")))))
+
+; The input area of the open clip stays when another clipopen names it.
+(def test_open_area_kept () int
+  (check_str "record alone" (told (asked_by (opened) 7 (open_at 2 70 (rec2_va) (in_va)))) "unshared 50331648"))
+
+; A second clip while one is open, its pages given back; and an op that
+; only starts as a clip's.
+(def test_second_open () int
+  (let v (opened)
+    (add (check_bool "refused" (starts_with (reply_to v 7 (open_at 2 70 (rec2_va) (in2_va))) "error: ") true)
+      (add (check_str "back" (told (asked_by v 7 (open_at 2 70 (rec2_va) (in2_va)))) "unshared 50331648; unshared 67108864")
+           (check_str "clippy" (reply_to v 7 "clippy 1") "error: no request clippy")))))
+
+; IDs: a buffer's is refused to a frame, a frame's to a buffer; and pages
+; of the clip's are refused to a buffer.
+(def test_ids () int
+  (let v (decoded (opened) 0 1)
+    (add (check_bool "a buffer's" (starts_with (reply_to v 7 (frame_req 1 1 2)) "error: ") true)
+      (add (check_str "a frame's" (reply_to v 7 "buffer 500 8 8 83886080 1") "error: a clip's frame has the ID 500; the pages were given back")
+           (check_str "its pages" (reply_to v 7 "buffer 9 8 8 33554432 1") "error: a buffer's pages are a clip's or the display's own")))))
+
+; ----------------------------------------------------------------- shown
+
+; A picture is waiting to be shown until a screen names it, the HVS's
+; until two ends of frame after one that does not, and its notice says
+; so once it is.
+(def test_shown () int
+  (let (v (decoded (opened) 0 2)
+        a (eofs_n (asked_by v 7 (stack_req (nums "500"))) 2)
+        b (eof (asked_by (fresh a) 7 (stack_req (nums "501"))))
+        c (eof b))
+    (add (check_str "before" (held v) "0q 1q")
+      (add (check_str "both read" (append (held a) (append " | " (append (held b) (append " | " (held c))))) "0h 1q | 0h 1h | 1h")
+           (check_str "told" (append (told b) (append " | " (told c))) " | to 70 7 1 2 0 1 0")))))
+
+; What a layer of a clip's picture is planned as: the picture where the
+; decoder wrote it, as the HVS reaches it, past the photographs' 4,050
+; pages, in columns of 816 by 1080; and its part moved by where the window
+; starts, here 8 and 4.
+(def test_window () int
+  (let v (decoded (fresh (asked_by (clip_show (record_of 40 "816 1080 8 4 800 1072") (record) 1000000) 7 (open_req 1 70))) 0 1)
+    (match (clip_screen v 7 (ScreenStack (cons (StackLayer 500 5 6 100 200 4095 10 20 100 200 (fine_none)) (nil StackLayer))))
+      ((NoClipScreen why) (fail_because "window" why))
+      ((ClipScreen bufs yuv sc ids)
+        (match sc
+          ((ScreenLayers ls) (fail_because "window" "layers"))
+          ((ScreenStack ls)
+            (let (l (head ls)
+                  n (nth (map_values yuv) 0)
+                  b (nth (map_values bufs) 0))
+              (add (check_str "part" (unwords (numbers_words (cons (.x l) (cons (.y l) (cons (.sx l) (cons (.sy l) (nil int))))))) "5 6 18 24")
+                (add (check_str "picture" (unwords (numbers_words (cons (.w n) (cons (.h n) (cons (.va n) (nil int)))))) "816 1080 1073741824")
+                     (check_int "at" (.addr b) (aperture_address 4050)))))))))))
+
+; The planes are those of a photograph in columns given the same pixels at
+; the same place: its list has the same words.
+(def test_same_as_nv12col () int
+  (let (v (decoded (opened) 0 1)
+        rows (.rows (hevc_sizes 816 1080))
+        n (Nv12 9 816 1080 (own_va) 100 rows (div rows 2) (.luma (hevc_sizes 816 1080)) true)
+        w (.yuv (.bufs v (map_put (.bufs v) 9 (yuv_stand_in n (aperture_address 4050)))) (map_put (.yuv v) 9 n))
+        a (.lists (asked_by v 7 (stack_req (nums "500"))))
+        b (.lists (asked_by w 7 (stack_req (nums "9")))))
+    (add (check_bool "words" (eq (.words (lists_latest a)) (.words (lists_latest b))) true)
+         (check_bool "some" (gt (length (.words (lists_latest a))) 20) true))))
+
+; Screens refused leave the one shown, and who holds what, as they were:
+; a part past the window though in the coded picture, a scaled layer, one
+; by layers, another client's, and one not decoded.
+(def test_screens_refused () int
+  (let v (queued (eofs_n (asked_by (decoded (opened) 0 2) 7 (stack_req (nums "500"))) 2) 2 3)
+    (add (refused_as_was v 7 "stack 501 0 0 814 1080 4095 0 0 814 1080" "a layer's part must be in its buffer")
+      (add (refused_as_was v 7 "stack 501 0 0 200 200 4095 0 0 100 100" "this display does not scale an nv12col buffer: its part must be as large as the layer")
+        (add (refused_as_was v 7 "layers 501 0 0 0" "a clip's picture is shown by a stack, not by layers")
+          (add (refused_as_was v 8 (stack_req (nums "501")) "another client's frame")
+               (refused_as_was v 7 (stack_req (nums "502")) "a frame not decoded, failed or no longer live")))))))
+
+; Client pid's screen body refused for why, with the screen asked, the
+; lists and who holds each picture as they were.
+(def refused_as_was ((v Show) (pid int) (body (list int)) (why (list int))) int
+  (let (w (asked_by v pid body)
+        r (reply_to v pid body)
+        same (and (eq (.screen w) (.screen v)) (and (eq (.lists w) (.lists v)) (eq (held w) (held v)))))
+    (add (check_str "why" r (append "error: " why)) (check_bool "as it was" same true))))
+
+; A list not taken in its time, nor seen taken over the firmware's: while
+; what the channel reads is not known, nothing it held is let go; once the
+; last is seen taken there, what it does not read is.
+(def test_unconfirmed () int
+  (let (a (eofs_n (asked_by (decoded (opened) 0 3) 7 (stack_req (nums "500"))) 2)
+        b (overdue (asked_by (channel a false false) 7 (stack_req (nums "501"))))
+        c (asked_by b 7 (stack_req (nums "502"))))
+    (add (check_bool "not known" (lists_unconfirmed (.lists c)) true)
+      (add (check_str "kept" (held (eofs_n c 2)) "0h 1h 2h")
+           (check_str "seen" (held (alarm (channel c false true))) "2h")))))
+(def channel ((v Show) (taken bool) (fw bool)) Show
+  (match (.bench v) ((None) v) ((Some b) (.bench v (Some (.fw (.taken b taken) fw))))))
+(def alarm ((v Show)) Show (show_eof v (message_new 0 "alarm")))
+(def overdue ((v Show)) Show (alarm (.lists v (.due (.lists v) 0))))
+
+; A photograph shown over a clip's picture lets both of the clip's go.
+(def test_photograph_after () int
+  (let v (eofs_n (asked_by (eofs_n (asked_by (decoded (opened) 0 2) 7 (stack_req (nums "500"))) 2) 7 (stack_req (nums "1"))) 2)
+    (check_str "held" (held v) "")))
+
+; --------------------------------------------------------- close and exit
+
+; Closed with its picture on the screen: the input area is let go and the
+; clip over, the picture still the HVS's. A second clip opens beside it
+; and both are shown, then the second alone.
+(def test_close_then_next () int
+  (let (a (eofs_n (asked_by (decoded (opened) 0 2) 7 (stack_req (nums "501"))) 2)
+        b (asked_by (fresh a) 7 "clipclose 1")
+        c (asked_by b 7 (open_at 2 71 (rec2_va) (in2_va)))
+        d (p2 (p1 (asked_by c 7 (frame_req 2 0 600))))
+        e (eofs_n (asked_by d 7 (stack_req (nums "501 600"))) 2)
+        f (eofs_n (asked_by (fresh e) 7 (stack_req (nums "600"))) 2))
+    (add (check_str "closed" (told b) "unshared 33554432; to 70 7 1 2 0 1 1")
+      (add (check_str "both" (append (held b) (append " | " (held e))) "1h | 0h 1h")
+           (check_str "the second" (append (held f) (append " | " (told f))) "0h | to 70 7 1 2 0 0 1")))))
+
+; A client's exit: its picture leaves the screen, the photograph stays; its
+; clip is closed, telling no one; its pictures are free two ends of frame
+; on, and another client's clip opens.
+(def test_exit () int
+  (let (a (eofs_n (asked_by (decoded (opened) 0 2) 7 (stack_req (nums "1 501"))) 2)
+        b (show_client_exited (fresh a) 7)
+        c (eofs_n b 2))
+    (add (check_str "told" (told b) "unshared 33554432")
+      (add (check_str "left" (append (unwords (numbers_words (ids_of (show_layers b)))) (append " | " (append (held b) (append " | " (held c))))) "1 | 1h | ")
+           (check_str "another's" (reply_to c 8 (open_at 1 80 (rec2_va) (in2_va))) "ok")))))
+(def ids_of ((ls (list Layer))) (list int) (if (is_empty ls) (nil int) (cons (.id (head ls)) (ids_of (tail ls)))))
+
+; A notice whose port is full goes at the next end of frame that finds
+; room, as things are by then; one whose port is gone closes the clip.
+(def test_ports () int
+  (let (full (decoded (dec_kept (opened) (.answer (dec (opened)) (SendFull))) 0 1)
+        room (eof (dec_kept (fresh full) (.answer (.told (dec full) (nil (list int))) (Sent))))
+        gone (decoded (dec_kept (opened) (.answer (dec (opened)) (SendNoPort))) 0 1))
+    (add (check_str "again" (told room) "to 70 7 1 1 0 1 0")
+      (add (check_str "once" (told (eof (fresh room))) "")
+           (check_int "area" (.n (.area (.clips gone))) 0)))))
+
+; A phase that does not end in time: the decoder is given up, the clip told
+; so with STATE 2, and no other opens.
+(def test_stuck () int
+  (let v (late (fresh (queued (opened) 0 1)))
+    (add (check_str "told" (told v) "unshared 33554432; to 70 7 1 1 1 0 2")
+         (check_bool "no more" (starts_with (reply_to v 7 (open_at 2 70 (rec2_va) (in2_va))) "error: ") true))))
+
+; Bytes that stay in the caches never reach the decoder: no phase starts,
+; and it is given up in its time.
+(def test_uncleaned () int
+  (let v (queued (dec_kept (opened) (.cleans (dec (opened)) false)) 0 1)
+    (add (check_str "not started" (told v) "")
+         (check_str "given up" (told (late v)) "unshared 33554432; to 70 7 1 1 1 0 2"))))
+
+; ------------------------------------------------------------------ pool
+
+; The pool is kept from clip to clip, one of 608 by 1080 then one of 1440
+; by 1080 among them; the second clip's pages come from no new ones.
+(def test_pool_kept () int
+  (let (v (clip_show (record_of 40 "608 1080 0 0 608 1080") (record_of 40 "1440 1080 0 0 1440 1080") 1000000)
+        a (asked_by (asked_by v 7 (open_req 1 70)) 7 "clipclose 1")
+        b (asked_by a 7 (open_at 2 70 (rec2_va) (in2_va))))
+    (add (check_int "room" (.room (dec b)) (.room (dec a)))
+      (add (check_bool "taken" (lt (.room (dec a)) 1000000) true)
+           (check_int "next" (.next (dec b)) (.next (dec a)))))))
+
+; A larger clip gets a pool in its place, whose first pages have been given
+; back, all of them. Each of its buffers has a place of its own where the
+; decoder reaches it, and each picture one where the HVS does.
+(def test_pool_replaced () int
+  (let (v (clip_show (record) (record_of 40 "3840 2160 0 0 3840 2160") 1000000)
+        a (asked_by (asked_by v 7 (open_req 1 70)) 7 "clipclose 1")
+        b (asked_by a 7 (open_at 2 70 (rec2_va) (in2_va)))
+        pool (clip_pool_bufs (.pool (.clips b))))
+    (add (check_str "opened" (reply_to a 7 (open_at 2 70 (rec2_va) (in2_va))) "ok")
+      (add (check_int "room" (add (.room (dec b)) (clip_bufs_pages pool 0)) 1000000)
+           (check_str "apart" (append (apart (sort (places (.reach (.clips b)) pool))) (append ", " (apart (sort (places (.ap b) (.pictures (.pool (.clips b)))))))) "22 apart, 10 apart")))))
+
+; Where a buffer is in an aperture, from its first page; each of bufs that
+; is mapped in a whole; and of places in order, how many if none reaches
+; into the next.
+(data MapRange (MapRange (first int) (pages int)))
+(def places ((a Aperture) (bufs (list ClipBuf))) (list MapRange)
+  (if (is_empty bufs) (nil MapRange)
+      (let rest (places a (tail bufs))
+        (match (aperture_mapped a (.va (head bufs)))
+          ((None) rest)
+          ((Some m) (if (eq (.pages m) (.n (head bufs))) (cons (MapRange (.first m) (.pages m)) rest) rest))))))
+(def apart ((ps (list MapRange))) (list int)
+  (if (places_meet ps) "some meet" (append (digits (length ps)) " apart")))
+(def places_meet ((ps (list MapRange))) bool
+  (if (or (is_empty ps) (is_empty (tail ps))) false
+      (gt (add (.first (head ps)) (.pages (head ps))) (.first (head (tail ps)))) true
+      (places_meet (tail ps))))
+
+; It waits until the pictures before it are let go: refused while one is on
+; the screen, and then not.
+(def test_pool_held () int
+  (let (v (clip_show (record) (record_of 40 "3840 2160 0 0 3840 2160") 1000000)
+        a (eofs_n (asked_by (decoded (asked_by v 7 (open_req 1 70)) 0 1) 7 (stack_req (nums "500"))) 2)
+        b (asked_by a 7 "clipclose 1")
+        o (open_at 2 70 (rec2_va) (in2_va))
+        c (eofs_n (asked_by b 7 (stack_req (nums "1"))) 2))
+    (add (check_str "held" (reply_to b 7 o) "error: a clip larger than those before it, while a picture of theirs is still held")
+         (check_str "let go" (reply_to c 7 o) "ok"))))
+
+; With too little room for a pool the clip is refused, everything taken for
+; it given back, and the next is tried again.
+(def test_pool_no_room () int
+  (let (v (clip_show (record) (record) 5000)
+        w (asked_by v 7 (open_req 1 70)))
+    (add (check_str "refused" (reply_to v 7 (open_req 1 70)) "error: no memory for a clip's pictures: the kernel has no room")
+      (add (check_int "room" (.room (dec w)) 5000)
+           (check_str "again" (reply_to (dec_kept w (.room (dec w) 1000000)) 7 (open_req 1 70)) "ok")))))
+
+; If the decoder's IOMMU does not take its tables, the clip is refused and
+; the pages kept, as it may reach them; and another try takes no more.
+(def test_pool_unmapped () int
+  (let (v (dec_kept (start) (.flushes (dec (start)) false))
+        w (asked_by v 7 (open_req 1 70)))
+    (add (check_str "refused" (reply_to v 7 (open_req 1 70)) "error: the decoder's IOMMU did not take a clip's pages")
+      (add (check_bool "kept" (lt (.room (dec w)) 1000000) true)
+        (add (check_str "none given back" (told w) "unshared 16777216; unshared 33554432")
+             (check_int "no more" (.room (dec (asked_by w 7 (open_req 1 70)))) (.room (dec w))))))))
+
+; Nor does one that fails to as a pool is replaced: the larger one is not
+; taken, and the old one's pages are kept.
+(def test_pool_replace_untold () int
+  (let (v (clip_show (record) (record_of 40 "3840 2160 0 0 3840 2160") 1000000)
+        a (asked_by (asked_by v 7 (open_req 1 70)) 7 "clipclose 1")
+        w (dec_kept a (.flushes (dec a) false))
+        o (open_at 2 70 (rec2_va) (in2_va)))
+    (add (check_str "refused" (reply_to w 7 o) "error: the decoder's IOMMU did not take a clip's pages")
+         (check_int "room" (.room (dec (asked_by w 7 o))) (.room (dec a))))))
+
+; ------------------------------------------------------------ random runs
+
+; Whether v keeps the rule the pool is for: each picture a list may read is
+; held for the HVS and not written, no two buffers are in one picture, and
+; no reference of a frame in phase 2 is free. Only the first is asked of
+; every state here; hevc_hold_test.l0 has the rest.
+(def reading_held ((v Show)) bool
+  (outs_held (.outs (.hold (.flow (.known (.clips v))))) (lists_reading (.lists v))))
+(def outs_held ((outs (list HevcOut)) (reading (list int))) bool
+  (if (is_empty outs) true
+      (and (any_eq (.pages (head outs)) reading) (or (.write (head outs)) (not (.hvs (head outs))))) false
+      (outs_held (tail outs) reading)))
+
+; A random run's place: the driver; the seed; the last clip opened, its
+; next frame and the next ID; how many frames were shown; and the step the
+; rule was first broken at, or -1.
+(data Walk (Walk (v Show) (seed int) (clip int) (frame int) (id int) (shown int) (bad int)))
+
+; One random step: a frame queued, a phase ended, an end of frame, one or
+; two pictures shown, a photograph, the channel taking lists or not, a list
+; past its time, or a clip closed and the next opened.
+(def walk_step ((w Walk) (k int)) Walk
+  (let (v (.v w)
+        n (rand_below (.seed w) 100)
+        r2 (rand_next (.seed w))
+        pick (rand_below r2 4)
+        w2 (.seed w (rand_next r2)))
+    (if (lt n 25) (queue_step w2 (show_handle v 7 (frame_req (.clip w) (.frame w) (.id w))))
+        (lt n 34) (.v w2 (p1 v))
+        (lt n 43) (.v w2 (p2 v))
+        (lt n 55) (.v w2 (p2 (p1 v)))
+        (lt n 72) (.v w2 (eof v))
+        (lt n 90) (show_step w2 (show_handle v 7 (stack_req (picked (live_ids (.clips (.known (.clips v)))) (.id w) pick (mod n 5)))))
+        (lt n 92) (.v w2 (asked_by v 7 (stack_req (nums "1"))))
+        (lt n 94) (.v w2 (channel v (eq pick 0) (eq (mod pick 2) 0)))
+        (lt n 95) (.v w2 (overdue v))
+        (lt n 98) (.v w2 (channel v true true))
+        (open_step (.v w2 (asked_by v 7 (append "clipclose " (digits (.clip w)))))))))
+
+; The pictures to show: mostly one of those live, or two of them if five is
+; 0; one that may not be if none is or pick is 0.
+(def picked ((live (list int)) (id int) (pick int) (five int)) (list int)
+  (let n (length live)
+    (if (or (eq n 0) (and (eq pick 0) (gt five 2))) (cons (sub id pick) (nil int))
+        (append (cons (nth live (mod pick n)) (nil int))
+                (if (eq five 0) (cons (nth live (mod (add pick 1) n)) (nil int)) (nil int))))))
+
+; The IDs of the pictures live of cs.
+(def live_ids ((cs (list HevcClip))) (list int)
+  (if (is_empty cs) (nil int) (append (live_of (.items (head cs))) (live_ids (tail cs)))))
+(def live_of ((items (list HevcItem))) (list int)
+  (if (is_empty items) (nil int)
+      (let rest (live_of (tail items)) (if (.live (head items)) (cons (.id (head items)) rest) rest))))
+
+; The next clip opened, if it can be; and what a frame asked for did: one
+; refused, as its clip is closed, has the next clip opened.
+(def open_step ((w Walk)) Walk
+  (let o (add (.clip w) 1)
+    (match (show_handle (.v w) 7 (open_req o 70))
+      ((Served v reply) (if (eq reply "ok") (.frame (.clip (.v w v) o) 0) (.v w v))))))
+(def queue_step ((w Walk) (s (Served Show))) Walk
+  (match s
+    ((Served v reply)
+      (if (starts_with reply "ok") (.id (.frame (.v w v) (add (.frame w) 1)) (add (.id w) 1))
+          (eq reply "full") (.v w v)
+          (open_step (.v w v))))))
+(def show_step ((w Walk) (s (Served Show))) Walk
+  (match s ((Served v reply) (.shown (.v w v) (if (eq reply "ok") (add (.shown w) 1) (.shown w))))))
+
+; w after steps k to n, the rule asked after each.
+(def walked ((w Walk) (k int) (n int)) Walk
+  (if (or (ge k n) (ge (.bad w) 0)) w
+      (let w2 (walk_step w k) (walked (if (reading_held (.v w2)) w2 (.bad w2 k)) (add k 1) n))))
+
+; Runs of 150 steps from seeds up to n: how many broke the rule, and how
+; many screens were shown.
+(def runs ((seed int) (n int) (v Show) (bad int) (shown int)) (list int)
+  (if (ge seed n) (append (digits bad) (append " bad, " (if (gt shown 500) "enough shown" (append (digits shown) " shown"))))
+      (let w (walked (Walk (fresh v) (rand_next (add 1000 seed)) 1 0 500 0 -1) 0 150)
+        (runs (add seed 1) n v (if (ge (.bad w) 0) (add bad 1) bad) (add shown (.shown w))))))
+(def test_random () int (check_str "runs" (runs 0 60 (opened) 0 0) "0 bad, enough shown"))
+
+; --------------------------------------------------------------- started
+
+; Off a Pi 5 there is no decoder, nor on C0, nor without ends of frame;
+; and what is said of one that came up.
+(def test_started () int
+  (add (check_bool "D0" (decoder_there (decoder_started (HvsD0) true (IoRegion 0))) false)
+    (add (check_bool "C0" (decoder_there (decoder_started (HvsC0) true (IoRegion 0))) false)
+         (check_str "line" (decoder_line 910000000) "the HEVC decoder at 0x1000800000, irq 130, its clock at 910 MHz, for clips"))))

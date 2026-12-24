@@ -1,0 +1,315 @@
+; playclip.l0 -- plays H.265 clips through the display driver, one after
+; another, each in the middle of the screen at its own size and rate, and
+; says how each went. It is for a driver that lists clip and stackdone,
+; hvs-show on a Pi 5 whose decoder came up, and asks it itself, so
+; nothing else may be showing: neither a slideshow nor the desktop.
+;
+;   playclip BASE...   each clip BASE.hevc, whose record is BASE.record
+;
+; A clip's frames are put in its input area as those before them end, and
+; decoded ahead of the time they are due. Each refresh asks for a screen:
+; the newest picture due by the clock, so one that comes late is passed
+; over and the clip keeps its time. The last picture of a clip stays on
+; the screen until the next clip's first. It exits 1 if a clip could not
+; be played or a frame of one had no picture.
+
+; Fails, saying why.
+(def complain ((why (list int))) int (complain_as "playclip" why))
+
+; ---------------------------------------------------------------- a clip
+
+; A clip read: its name, its record, the record's bytes and its stream.
+(data Clip (Clip (name (list int)) (record HevcRecord) (rec bytes) (stream bytes)))
+
+; The clip of the files base names, or why not.
+(def clip_read ((base (list int))) (Result Clip (list int))
+  (match (read_whole (append base ".record"))
+    ((Err why) ((Err Clip (list int)) why))
+    ((Ok rec)
+      (match (read_whole (append base ".hevc"))
+        ((Err why) ((Err Clip (list int)) why))
+        ((Ok stream) (clip_of base rec stream))))))
+
+; The clip of a record and a stream, checked against each other, or why
+; not.
+(def clip_of ((name (list int)) (rec bytes) (stream bytes)) (Result Clip (list int))
+  (match (hevc_record_read rec)
+    ((Err why) ((Err Clip (list int)) why))
+    ((Ok r)
+      (match (hevc_record_check rec r (bytes_len stream))
+        ((Err why) ((Err Clip (list int)) why))
+        ((Ok frames) ((Ok Clip (list int)) (Clip name r rec stream)))))))
+
+; The longest access unit of clip c's frames from k on, or most if that is
+; more.
+(def longest_unit ((c Clip) (k int) (most int)) int
+  (if (ge k (.count (.record c))) most
+      (longest_unit c (add k 1) (max most (.au_len (hevc_record_frame (.rec c) k))))))
+
+; How many frames an input area has room for when the longest is len
+; bytes: 4, or as many as its most pages, 2048, hold.
+(def area_slots ((len int)) int (min 4 (div (mul 2048 (page_size)) (max len 1))))
+
+; ------------------------------------------------------------- its time
+
+; A refresh of the screen, at 60 a second.
+(def refresh_ns () int 16666667)
+
+; The frame due t ns after the first was shown, of a clip of num frames in
+; den seconds. Half a refresh is added, so that a refresh told a little
+; early or late is not another frame's. It is reckoned in microseconds, so
+; that no rate a record may give makes the product too large in 35 minutes.
+(def frame_due ((t int) (num int) (den int)) int
+  (div (mul (div (add t (div (refresh_ns) 2)) 1000) num) (mul den 1000000)))
+
+; The newest frame, from 0, up to due that notice n says may be shown, or
+; shown if none after it may. Frame k has the serial k + 1.
+(def frame_ready ((n ClipNotice) (shown int) (due int)) int
+  (frame_ready_from n shown (min due (sub (.done n) 1))))
+(def frame_ready_from ((n ClipNotice) (shown int) (k int)) int
+  (let back (sub (sub (.done n) 1) k)
+    (if (or (le k shown) (gt back 31)) shown
+        (eq (bit_and (bit_shr (.live n) back) 1) 1) k
+        (frame_ready_from n shown (sub k 1)))))
+
+; How many frames notice n says ended with no picture that the one before
+; it, which said done, had not said ended.
+(def newly_failed ((n ClipNotice) (done int)) int
+  (let new (min 32 (sub (.done n) done))
+    (if (le new 0) 0 (bit_count (bit_and (.failed n) (sub (bit_shl 1 new) 1))))))
+
+; --------------------------------------------------------------- playing
+
+; What does not change as a clip plays: the display; the port of its
+; notices, and this process's pid, which they name; the clip and its
+; number; its first frame's buffer ID, the others' after it; its input
+; area, and how many frames of how many bytes that holds; and where its
+; pictures go.
+(data Env
+  (Env (d Display) (note int) (pid int) (clip Clip) (number int) (first int) (area IoRegion) (slots int) (slot int) (x int) (y int)))
+
+; How a clip is going: the frames queued; whether the driver had room for
+; no more, until its next notice; the newest notice; the frame shown, or
+; -1; the last ticket accepted, the last known to be finished, and the
+; last whose notice was timed, as a reply may say so first; when the first
+; screen was told, or -1, and the last; the longest between two; how many
+; frames were shown and had no picture; how many refreshes a frame that
+; was due was not there for; and why it cannot go on, or empty.
+(data Play
+  (Play (queued int) (full bool) (notice ClipNotice) (shown int) (accepted int) (finished int) (timed int) (start int) (told int) (gap int)
+        (pictures int) (failed int) (late int) (why (list int))))
+
+; A clip of this number about to start.
+(def play_new ((pid int) (number int)) Play
+  (Play 0 false (ClipNotice pid number 0 0 0 0) -1 0 0 0 -1 -1 0 0 0 0 ""))
+
+; How many frames are decoded before the first is shown.
+(def before_first () int 4)
+
+; How long the display has to say anything.
+(def told_ns () int 3000000000)
+
+; The frame of e's clip due at now, 0 until the first is told.
+(def play_due ((e Env) (p Play) (now int)) int
+  (let r (.record (.clip e)) (if (lt (.start p) 0) 0 (frame_due (sub now (.start p)) (.fps_num r) (.fps_den r)))))
+
+; Whether a clip of count frames, the one due being due, is over: every
+; frame ended, and the last had its time, or none has a picture.
+(def play_over ((p Play) (count int) (due int)) bool
+  (and (ge (.done (.notice p)) count)
+       (or (ge due count) (and (lt (.start p) 0) (lt (frame_ready (.notice p) (.shown p) count) 0)))))
+
+; Whether a screen may be asked for, of a clip of count frames: enough are
+; decoded, and one screen at most is on its way.
+(def play_can_ask ((p Play) (count int)) bool
+  (and (lt (sub (.accepted p) (.finished p)) 2)
+       (or (ge (.shown p) 0)
+           (and (ge (.done (.notice p)) (min (before_first) count)) (ge (frame_ready (.notice p) -1 count) 0)))))
+
+; Frames queued until the driver has no room for more, or the input area
+; none.
+(def play_queued ((e Env) (p Play)) Play
+  (let (c (.clip e) k (.queued p))
+    (if (or (or (.full p) (ge k (.count (.record c)))) (ge (sub k (.done (.notice p))) (.slots e))) p
+        (let (f (hevc_record_frame (.rec c) k)
+              off (mul (mod k (.slots e)) (.slot e))
+              w (put_bytes_range (.area e) off (.stream c) (.au f) (add (.au f) (.au_len f))))
+          (match (display_clipframe (.d e) (.number e) k (add (.first e) k) off)
+            ((ClipQueued serial) (play_queued e (.queued p (add k 1))))
+            ((ClipFull) (.full p true))
+            ((ClipRefused why) (.why p (append "frame " (append (digits k) (append " was refused: " why))))))))))
+
+; Screens asked for at now while they may be: each the newest picture due.
+(def play_asked ((e Env) (p Play) (now int)) Play
+  (let (r (.record (.clip e)) due (min (play_due e p now) (sub (.count r) 1)))
+    (if (or (not (is_empty (.why p))) (not (play_can_ask p (.count r)))) p
+        (let k (if (lt (.shown p) 0) (first_ready (.notice p) 0) (frame_ready (.notice p) (.shown p) due))
+          (match (display_stack_numbered (.d e) (.note e) (cons (picture_layer e k) (nil StackedFine)) false)
+            ((Err why) (.why p (append "the display refused frame " (append (digits k) (append ": " why)))))
+            ((Ok t) (play_asked e (play_accepted p t k due) now)))))))
+
+; The first frame from k on that notice n says may be shown.
+(def first_ready ((n ClipNotice) (k int)) int
+  (if (or (ge k (.done n)) (eq (frame_ready n (sub k 1) k) k)) k (first_ready n (add k 1))))
+
+; p with a screen of frame k accepted as ticket t, while due was due.
+(def play_accepted ((p Play) (t StackAccepted) (k int) (due int)) Play
+  (let (new (not (eq k (.shown p)))
+        p2 (.finished (.accepted p (.ticket t)) (max (.finished p) (.through t)))
+        p3 (if (lt k due) (.late p2 (add (.late p2) 1)) p2))
+    (if new (.shown (.pictures p3 (add (.pictures p3) 1)) k) p3)))
+
+; Frame k of e's clip, the whole of its window, in its place.
+(def picture_layer ((e Env) (k int)) StackedFine
+  (let r (.record (.clip e))
+    (StackedFine (Stacked (add (.first e) k) (.x e) (.y e) (.shown_w r) (.shown_h r) 4095 0 0 (.shown_w r) (.shown_h r)) -1 -1 0 0)))
+
+; Message m of the display's taken in at now: how the clip is, or a
+; screen shown.
+(def play_told ((e Env) (p Play) (m Message) (now int)) Play
+  (match (display_clip_of m)
+    ((Some n)
+      (if (and (eq (.pid n) (.pid e)) (eq (.clip n) (.number e))) (play_noticed p n) p))
+    ((None)
+      (let t (display_stack_done_of m (.pid e))
+        (if (gt t (.timed p)) (play_refreshed p t now) p)))))
+
+; Notice n of the clip taken in: there may be room for a frame again.
+(def play_noticed ((p Play) (n ClipNotice)) Play
+  (let (failed (add (.failed p) (newly_failed n (.done (.notice p))))
+        p2 (.failed (.full (.notice p n) false) failed))
+    (if (eq (.state n) 2) (.why p2 "the decoder stopped, and was given up until the board restarts") p2)))
+
+; Ticket t finished at now. The first starts the clip's time.
+(def play_refreshed ((p Play) (t int) (now int)) Play
+  (let (gap (if (lt (.told p) 0) 0 (sub now (.told p)))
+        p2 (.told (.gap (.timed (.finished p (max t (.finished p))) t) (max gap (.gap p))) now))
+    (if (lt (.start p2) 0) (.start p2 now) p2)))
+
+; The clip played to its end, or until it cannot go on.
+(def play_on ((e Env) (p0 Play)) Play
+  (let (count (.count (.record (.clip e)))
+        now (clock_ns))
+    (if (or (not (is_empty (.why p0))) (play_over p0 count (play_due e p0 now))) p0
+        (let p (play_queued e (play_asked e p0 now))
+          (if (is_empty (.why p)) (play_on e (play_waited e p)) p)))))
+
+; A message waited for and taken in, for told_ns at most.
+(def play_waited ((e Env) (p Play)) Play
+  (let (until (add (clock_ns) (told_ns)) a (alarm_at (.note e) until)) (play_wait e p until)))
+(def play_wait ((e Env) (p Play) (until int)) Play
+  (let (m (port_receive (.note e)) now (clock_ns))
+    (match m
+      ((RecvFailed) (.why p "its port is gone"))
+      ((Message from b)
+        (if (eq from (display_pid (.d e))) (play_told e p (Message from b) now)
+            (ge now until) (.why p "the display said nothing for 3 seconds")
+            (play_wait e p until))))))
+
+; The clip closed, and waited for until the decoder is done with it and
+; every screen asked for was told, so that the next clip hears nothing of
+; this one; or why it could not be closed. Why it could not go on, if it
+; could not, stays why.
+(def play_closed ((e Env) (p Play)) Play
+  (let (why (.why p)
+        no (display_clipclose (.d e) (.number e))
+        q (if (is_empty no) (play_drained e (.why p "")) (.why p (append "it could not be closed: " no))))
+    (if (is_empty why) q (.why q why))))
+(def play_drained ((e Env) (p Play)) Play
+  (if (or (not (is_empty (.why p))) (and (gt (.state (.notice p)) 0) (ge (.finished p) (.accepted p)))) p
+      (play_drained e (play_waited e p))))
+
+; ------------------------------------------------------------- the lines
+
+; ns nanoseconds in milliseconds, to a tenth.
+(def ms_text ((ns int)) (list int)
+  (let t (div ns 100000) (append (digits (div t 10)) (append "." (append (digits (mod t 10)) " ms")))))
+
+; num frames in den seconds, to a hundredth.
+(def rate_text ((num int) (den int)) (list int)
+  (let h (div (mul num 100) (max den 1))
+    (append (digits (div h 100)) (append "." (pad_left_with 48 (digits (mod h 100)) 2)))))
+
+; How clip c went, p, opened being when it was asked for and taking open
+; ns: its line.
+(def clip_line ((c Clip) (p Play) (opened int) (open int)) (list int)
+  (let r (.record c)
+    (concat
+      (cons (.name c) (cons ": " (cons (digits (.shown_w r)) (cons "x" (cons (digits (.shown_h r)) (cons ", " (cons (digits (.count r))
+      (cons " frames at " (cons (rate_text (.fps_num r) (.fps_den r))
+      (cons ": shown " (cons (digits (.pictures p))
+      (cons ", passed over " (cons (digits (max 0 (sub (sub (.done (.notice p)) (.failed p)) (.pictures p))))
+      (cons ", without a picture " (cons (digits (.failed p))
+      (cons "; late at " (cons (digits (.late p))
+      (cons " refreshes, the longest gap between two " (cons (ms_text (.gap p))
+      (cons "; opened in " (cons (ms_text open)
+      (cons (if (lt (.start p) 0) ", never shown" (append ", shown " (append (ms_text (sub (.start p) opened)) " after it was asked for")))
+      (nil (list int)))))))))))))))))))))))))))
+
+; --------------------------------------------------------------- the program
+
+; playclip with the arguments bases: its exit status.
+(def playclip ((bases (list (list int)))) int
+  (if (is_empty bases)
+      (complain "usage: playclip BASE...")
+      (match (display_info (display_open))
+        ((NoInfo why) (complain why))
+        ((Info d i)
+          (match (display_abilities d)
+            ((None) (complain "the display does not say what it can do"))
+            ((Some a)
+              (if (and (can_do a "clip") (can_do a "stackdone"))
+                  (clips_played (display_at_scale d 1) i (port_new) bases 1 1 0)
+                  (complain "this display plays no clips"))))))))
+
+; The clips of bases played, the next numbered number, its first picture
+; buffer first: st, or 1 if one failed.
+(def clips_played ((d Display) (i DisplayInfo) (note int) (bases (list (list int))) (number int) (first int) (st int)) int
+  (if (is_empty bases) st
+      (match (clip_read (head bases))
+        ((Err why) (let w (complain (append (head bases) (append ": " why))) (clips_played d i note (tail bases) number first 1)))
+        ((Ok c)
+          (let one (clip_played d i note c number first)
+            (clips_played d i note (tail bases) (add number 1) (add first (.count (.record c))) (max st one)))))))
+
+; Clip c played: 0, or 1 if it could not be or a frame had no picture.
+(def clip_played ((d Display) (i DisplayInfo) (note int) (c Clip) (number int) (first int)) int
+  (let (r (.record c)
+        len (longest_unit c 0 0)
+        slots (area_slots len)
+        pages (pages_for (mul len slots)))
+    (if (or (gt (.shown_w r) (.w i)) (gt (.shown_h r) (.h i))) (clip_failed c "it is larger than the screen")
+        (lt slots 1) (clip_failed c "a frame of it is larger than an input area")
+        (match (shm_region pages "a clip's input area")
+          ((NoShmRegion why) (clip_failed c why))
+          ((ShmRegion va q)
+            (let (e (Env d note (l0s_pid) c number first q slots len (div (sub (.w i) (.shown_w r)) 2) (div (sub (.h i) (.shown_h r)) 2))
+                  st (clip_shown e va pages)
+                  f (shm_region_free va pages q))
+              st))))))
+
+; Why clip c was not played, said: 1.
+(def clip_failed ((c Clip) (why (list int))) int (complain (append (.name c) (append ": " why))))
+
+; e's clip opened, its input area the n pages at va, played and closed,
+; and its line said.
+(def clip_shown ((e Env) (va int) (n int)) int
+  (let (t0 (clock_ns) why (clip_asked e va n) open (sub (clock_ns) t0) c (.clip e))
+    (if (not (is_empty why)) (clip_failed c why)
+        (let (p (play_closed e (play_on e (play_new (.pid e) (.number e))))
+              s (say (append (clip_line c p t0 open) "\n")))
+          (if (not (is_empty (.why p))) (clip_failed c (.why p))
+              (gt (.failed p) 0) 1
+              0)))))
+
+; e's clip asked for, its record in pages of its own that are given up
+; again once the driver has copied it: empty, or why it was refused.
+(def clip_asked ((e Env) (va int) (n int)) (list int)
+  (let (rec (.rec (.clip e)) len (bytes_len rec))
+    (match (shm_region (pages_for len) "a clip's record")
+      ((NoShmRegion why) why)
+      ((ShmRegion rva q)
+        (let (w (put_bytes_range q 0 rec 0 len)
+              why (display_clipopen (.d e) (ClipOpening (.number e) (.note e) rva len va n))
+              f (shm_region_free rva (pages_for len) q))
+          why)))))

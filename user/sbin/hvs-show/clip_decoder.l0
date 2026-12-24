@@ -1,0 +1,199 @@
+; clip_decoder.l0 -- the Raspberry Pi 5's HEVC decoder as hvs-show holds
+; it: started, or none; and everything the clips ask of it and of the
+; kernel, each in one function that a bench can answer in its place. What
+; is asked, and when, is clip_pool.l0's and clips.l0's.
+
+; ------------------------------------------------------------ the decoder
+
+; The decoder: none, so that the driver lists no clip; up (hevc_hw.l0); or
+; what stands in for it under the tests.
+(data Decoder (NoDecoder) (DecoderUp HevcHw) (DecoderBench ClipBench))
+
+; What stands in for the decoder, and for the pages clients share with it:
+;
+;   shared   the bytes a client shared, by where the driver sees them
+;   room     how many pages the kernel has left to give
+;   next     where the next it gives are seen
+;   flushes  whether the decoder's IOMMU takes its tables
+;   cleans   whether bytes copied for the decoder leave the caches
+;   answer   what the kernel says of each notice sent
+;   writes   the registers' writes of the phase last started
+;   told     what was done, oldest first: a phase started, a notice sent,
+;            pages taken and given up, each as text
+(data ClipBench
+  (ClipBench (shared (Map int bytes)) (room int) (next int) (flushes bool) (cleans bool) (answer Sending)
+             (writes (list HevcEntry)) (told (list (list int)))))
+
+; The decoder started, on layout g and with ends of frame if ends, sharing
+; cache, the cache of the HVS's IOMMU: only on D0, whose planes show its
+; pictures, and only with ends of frame, by which they are released. What
+; came of it is said, but for a board that has none.
+(def decoder_started ((g HvsGen) (ends bool) (cache IoRegion)) Decoder
+  (match g
+    ((HvsC0) (NoDecoder))
+    ((HvsD0)
+      (if (not ends)
+          (NoDecoder)
+          (match (hevc_start cache)
+            ((HevcAbsent) (NoDecoder))
+            ((HevcDown why) (let w (warn_as "hvs-show" (append "no clips, as the HEVC decoder did not start: " why)) (NoDecoder)))
+            ((HevcUp hw) (let n (info_as "hvs-show" (decoder_line (.rate hw))) (DecoderUp hw))))))))
+
+; What is said of the decoder started, its clock at rate Hz.
+(def decoder_line ((rate int)) (list int)
+  (append "the HEVC decoder at 0x1000800000, irq 130, its clock at " (append (digits (div rate 1000000)) " MHz, for clips")))
+
+; Whether there is one.
+(def decoder_there ((d Decoder)) bool
+  (match d ((NoDecoder) false) ((DecoderUp hw) true) ((DecoderBench b) true)))
+
+; The port its interrupt and its alarm come to, or -1 if there is none.
+(def decoder_port ((d Decoder)) int
+  (match d ((NoDecoder) -1) ((DecoderUp hw) (.port hw)) ((DecoderBench b) -1)))
+
+; Whether the n pages at va and its IOMMU's tables share one.
+(def decoder_tables_meet ((d Decoder) (va int) (n int)) bool
+  (match d ((DecoderUp hw) (pages_meet va n (.tables_va hw) (table_pages))) ((NoDecoder) false) ((DecoderBench b) false)))
+
+; d with what was done noted, if it is a bench.
+(def decoder_noted ((d Decoder) (what (list int))) Decoder
+  (match d
+    ((NoDecoder) d)
+    ((DecoderUp hw) d)
+    ((DecoderBench b) (DecoderBench (.told b (append (.told b) (cons what (nil (list int)))))))))
+
+; ----------------------------------------------------------- shared pages
+
+; A clip's input area: where the driver sees it, its pages, and they
+; opened; of no pages if there is none.
+(data ClipArea (ClipArea (va int) (n int) (mem IoRegion)))
+(def clip_area_none () ClipArea (ClipArea 0 0 (IoRegion 0)))
+
+; The bytes the bench has shared at va, or none.
+(def bench_shared ((b ClipBench) (va int)) bytes
+  (match (map_get (.shared b) va) ((None) (bytes_from_list "")) ((Some s) s)))
+
+; Whether the n pages at va are shared with the driver.
+(def decoder_shared ((d Decoder) (va int) (n int)) bool
+  (match d
+    ((DecoderBench b) (ge (pages_for (bytes_len (bench_shared b va))) n))
+    ((NoDecoder) (pages_are_shared va n))
+    ((DecoderUp hw) (pages_are_shared va n))))
+(def pages_are_shared ((va int) (n int)) bool
+  (match (page_addresses va n) ((None) false) ((Some addrs) true)))
+
+; The n bytes at va, in pages shared with the driver, copied; none if they
+; cannot be read.
+(def decoder_record ((d Decoder) (va int) (n int)) (Option bytes)
+  (match d
+    ((DecoderBench b) (Some (bytes_slice (bench_shared b va) 0 n)))
+    ((NoDecoder) ((None bytes)))
+    ((DecoderUp hw)
+      (match (dma_open va (pages_for n))
+        ((IoRegionFailed fault why) ((None bytes)))
+        ((IoRegionOpened mem) (let (b (get_bytes_in mem 0 n) z (close_region mem)) (Some b)))))))
+
+; The n pages at va opened as an input area; none if they cannot be.
+(def decoder_area ((d Decoder) (va int) (n int)) (Option ClipArea)
+  (match d
+    ((DecoderBench b) (Some (ClipArea va n (IoRegion 0))))
+    ((NoDecoder) ((None ClipArea)))
+    ((DecoderUp hw)
+      (match (dma_open va n)
+        ((IoRegionFailed fault why) ((None ClipArea)))
+        ((IoRegionOpened mem) (Some (ClipArea va n mem)))))))
+
+; The n bytes of area a from off, copied.
+(def decoder_area_bytes ((d Decoder) (a ClipArea) (off int) (n int)) bytes
+  (match d
+    ((DecoderBench b) (bytes_slice (bench_shared b (.va a)) off (add off n)))
+    ((NoDecoder) (bytes_from_list ""))
+    ((DecoderUp hw) (get_bytes_in (.mem a) off n))))
+
+; Memory mem closed, as nothing here touches it again: 0.
+(def decoder_closed ((d Decoder) (mem IoRegion)) int
+  (match d ((DecoderUp hw) (let z (close_region mem) 0)) ((NoDecoder) 0) ((DecoderBench b) 0)))
+
+; ------------------------------------------------------------- its memory
+
+; Pages asked of the kernel, or why there are none, and the decoder after.
+(data DecoderPages (DecoderPages (d Decoder) (pages HevcPages)))
+
+; n DMA pages for the decoder, out of the caches.
+(def decoder_pages ((d Decoder) (n int)) DecoderPages
+  (match d
+    ((NoDecoder) (DecoderPages d (HevcNoPages "there is no decoder")))
+    ((DecoderUp hw) (DecoderPages d (hevc_pages n)))
+    ((DecoderBench b)
+      (let (va (.next b) room (.room b))
+        (if (gt n room)
+            (DecoderPages d (HevcNoPages "the kernel has no room"))
+            (DecoderPages (DecoderBench (.room (.next b (add va (mul n (page_size)))) (sub room n)))
+                          (HevcPages va (IoRegion 0) (array_from (nil int) 0))))))))
+
+; The n pages at va, which are the driver's own, given back to the kernel.
+(def decoder_pages_back ((d Decoder) (va int) (n int)) Decoder
+  (match d
+    ((NoDecoder) d)
+    ((DecoderUp hw) (let u (shm_unmap va n) d))
+    ((DecoderBench b)
+      (let room (.room b)
+        (decoder_noted (DecoderBench (.room b (add room n))) (append "back " (append (digits va) (append " " (digits n)))))))))
+
+; The entries of the decoder's IOMMU for the pages at addrs written, from
+; page first of its aperture; and those of n pages from first cleared: 0.
+; Neither counts until the IOMMU is told (decoder_told).
+(def decoder_mapped ((d Decoder) (first int) (addrs (array int))) int
+  (match d ((DecoderUp hw) (hevc_ptes_written (.tables hw) first addrs 0)) ((NoDecoder) 0) ((DecoderBench b) 0)))
+(def decoder_unmapped ((d Decoder) (first int) (n int)) int
+  (match d ((DecoderUp hw) (hevc_ptes_cleared (.tables hw) first n)) ((NoDecoder) 0) ((DecoderBench b) 0)))
+
+; Whether the decoder's IOMMU now goes by its tables as they are.
+(def decoder_told ((d Decoder)) bool
+  (match d ((DecoderUp hw) (hevc_mmu_told hw)) ((NoDecoder) false) ((DecoderBench b) (.flushes b))))
+
+; Whether bytes b were put at the start of the decoder's pages at va,
+; opened as mem, and are out of the caches for it to read.
+(def decoder_given ((d Decoder) (va int) (mem IoRegion) (b bytes)) bool
+  (match d
+    ((NoDecoder) false)
+    ((DecoderBench k) (.cleans k))
+    ((DecoderUp hw)
+      (let p (put_bytes_range mem 0 b 0 (bytes_len b)) (hevc_synced va (pages_for (bytes_len b)) (dma_to_device))))))
+
+; ------------------------------------------------------- a phase, a notice
+
+; The writes ws made, which start a phase, what as text.
+(def decoder_phase ((d Decoder) (what (list int)) (ws (list HevcEntry))) Decoder
+  (match d
+    ((NoDecoder) d)
+    ((DecoderUp hw) (let w (hevc_written (.regs hw) ws) d))
+    ((DecoderBench b) (decoder_noted (DecoderBench (.writes b ws)) what))))
+
+; What the decoder's latches say has ended, and its interrupt acknowledged
+; if it is what came. The bench has none: a test says what ended.
+(def decoder_ended ((d Decoder) (irq bool)) HevcSeen
+  (match d
+    ((DecoderUp hw) (if irq (hevc_ended hw) (hevc_looked hw)))
+    ((NoDecoder) (HevcSeen ((None HevcP1End)) false))
+    ((DecoderBench b) (HevcSeen ((None HevcP1End)) false))))
+
+; The alarm on the decoder's port set to time t, in place of any there: 0.
+(def decoder_alarm ((d Decoder) (t int)) int
+  (match d ((DecoderUp hw) (alarm_at (.port hw) t)) ((NoDecoder) 0) ((DecoderBench b) 0)))
+
+; What the kernel said of a notice sent, and the decoder after.
+(data ClipSent (ClipSent (d Decoder) (answer Sending)))
+
+; A clip's notice sent to port.
+(def decoder_sent ((d Decoder) (port int) (notice (list int))) ClipSent
+  (match d
+    ((NoDecoder) (ClipSent d (SendNoPort)))
+    ((DecoderUp hw) (ClipSent d (port_send port notice)))
+    ((DecoderBench b)
+      (let answer (.answer b) (ClipSent (decoder_noted d (append "to " (append (digits port) (clip_notice_text notice)))) answer)))))
+
+; A clip's notice as text: its six numbers, each after a space.
+(def clip_notice_text ((notice (list int))) (list int) (clip_u32s_text (bytes_from_list notice) 3))
+(def clip_u32s_text ((b bytes) (i int)) (list int)
+  (if (ge i (bytes_len b)) "" (append " " (append (digits (le_u32 b i)) (clip_u32s_text b (add i 4))))))

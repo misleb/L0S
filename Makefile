@@ -43,7 +43,8 @@
 #                    and what l0 card writes for its SD card's boot
 #                    partition. PI5_RAM_GB=N for a board of more than
 #                    2 GB, here and for pi5-netboot; PI5_ETC=pi5/show
-#                    for one that plays a slideshow (spec/pi5.md)
+#                    for one that plays a slideshow, and HEVC_CLIP=PATH
+#                    for a clip hevc-check decodes (spec/pi5.md)
 #   make pi5-release-card  build/pi5-release-card: the same, but its
 #                    initramfs only the first stage, what mounts the
 #                    system volume (make pi5-stage1), as the release has
@@ -356,6 +357,18 @@ PARTS   := $(UUIDLIB) $(CRC32) $(GPTLIB) $(MBRLIB)
 # the JSON that says which are shown, for how long, and how.
 RAWIMAGE   := $(CRC32) user/lib/format/rawimage.l0
 SHOWBUNDLE := $(JSON) user/lib/format/showbundle.l0 user/lib/format/showextras.l0
+# The Raspberry Pi 5's HEVC decoder, its pure parts (roadmap 0083): a
+# slice's CABAC state, a clip's settings as its registers' words, its two
+# phases scheduled, a clip's record, a frame's command list, who holds
+# each output buffer, and a frame's job, as the registers that start it.
+HEVC       := $(addprefix user/lib/media/,hevc_cabac.l0 hevc_setup.l0 hevc_sched.l0 hevc_record.l0 hevc_list.l0 hevc_hold.l0 hevc_job.l0)
+# The clips a driver that lists clip keeps for its clients: their requests
+# and notice, and the clips themselves, for that decoder. Linked with
+# $(DISPLAY_SERVER) and $(HEVC).
+CLIPS      := user/lib/proto/display_clip.l0 user/lib/media/hevc_clip.l0
+# The decoder's device, with the words of iommu4's registers and tables,
+# which its own IOMMU's are alike.
+HEVCHW     := user/sbin/hvs/iommu.l0 user/lib/media/hevc_hw.l0
 
 # SHA-256, which the Pi 5's bootloader checks its updates by.
 
@@ -400,9 +413,11 @@ PNGREAD    := $(INFLATE) user/lib/format/png_read.l0
 LIBS_virtio-gpu := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER)
 LIBS_hvs        := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER) $(MAILBOX)
 # hvs-show's front end over hvs's files: every one but the desktop's front
-# end, hvs.l0 and capture.l0, and main.l0.
+# end, hvs.l0 and capture.l0, and main.l0; and the HEVC decoder's, for its
+# clips ($(HEVCHW)'s iommu.l0 is one of hvs's).
 HVS_HW          := $(filter-out %_test.l0 %/hvs.l0 %/capture.l0 %/main.l0,$(sort $(wildcard user/sbin/hvs/*.l0)))
-LIBS_hvs-show   := $(LIBS_hvs) $(HVS_HW)
+LIBS_hvs-show   := $(LIBS_hvs) $(HVS_HW) $(HEVC) $(CLIPS) user/lib/media/hevc_hw.l0
+LIBS_hevc-check := $(CRC32) $(MAILBOX) $(HEVC) $(HEVCHW)
 LIBS_virtio-input := $(VIRTIO) $(KEYMAP)
 LIBS_pcie       := $(PCILIB)
 LIBS_xhci       := $(USBLIB) $(PCILIB) $(RP1)
@@ -432,6 +447,7 @@ LIBS_rtc        := $(CLOCK) $(MAILBOX)
 LIBS_eeprom     := $(CLOCK) $(SHA256) $(BOOTLOADER)
 LIBS_hdmi-audio := $(AUDIODEV) $(MAILBOX)
 LIBS_play       := $(AUDIOLIB) $(WAV)
+LIBS_playclip   := $(RECT) $(DISPLAY) $(HEVC)
 LIBS_rec        := $(AUDIOLIB) $(WAV)
 LIBS_listen     := $(TRANSCRIBE)
 LIBS_speak      := $(AUDIOLIB) $(WAV) $(PIPER) user/lib/speech/phonemes.l0
@@ -551,8 +567,9 @@ endef
 l0_check = $(eval $(call L0_CHECK,$(1)))
 
 # The files host tests read beside their sources: fonts, the apps'
-# bundles, the slideshows showoff's open, and the sample archive.
-TEST_DATA := $(wildcard fonts/*) $(wildcard user/apps/*/*.app/*) $(wildcard tests/showoff/two-shows/*.json tests/showoff/two-shows/*/*/*.json)
+# bundles, the slideshows showoff's open, the HEVC clips, and the sample archive.
+TEST_DATA := $(wildcard fonts/*) $(wildcard user/apps/*/*.app/*) $(wildcard tests/showoff/two-shows/*.json tests/showoff/two-shows/*/*/*.json) \
+             $(wildcard user/lib/media/testdata/*)
 
 # $(call l0_test,FILES): l0 test of FILES, the last a test file.
 define L0_TEST
@@ -658,6 +675,7 @@ $(call l0_test,$(ULIB) $(RENDER) user/lib/gfx/render_test.l0)
 $(call l0_test,$(ULIB) $(CLOCK) user/lib/proto/clock_test.l0)
 $(call l0_test,$(ULIB) $(RECT) $(DISPLAY) user/lib/proto/display_test.l0)
 $(call l0_test,$(ULIB) $(RENDER) $(DISPLAY_SERVER) user/lib/proto/display_server_test.l0)
+$(call l0_test,$(ULIB) $(RENDER) $(DISPLAY_SERVER) $(HEVC) $(CLIPS) user/lib/proto/display_clip_test.l0)
 $(call l0_test,$(ULIB) $(RECT) $(WMLIB) user/lib/proto/wm_test.l0)
 $(call l0_test,$(ULIB) $(DISKLIB) user/lib/proto/disk_test.l0)
 $(call l0_test,$(ULIB) $(FONTLIB) user/lib/proto/font_test.l0)
@@ -740,6 +758,11 @@ $(call l0_test,$(BASE) $(NTPLIB) user/lib/format/ntp_test.l0)
 $(call l0_test,$(BASE) $(RAWIMAGE) user/lib/format/rawimage_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showbundle_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showextras_test.l0)
+$(foreach t,cabac setup sched record hold job,$(call l0_test,$(BASE) $(HEVC) user/lib/media/hevc_$(t)_test.l0))
+$(call l0_test,$(ULIB) $(RENDER) $(DISPLAY_SERVER) $(HEVC) $(CLIPS) user/lib/media/hevc_clip_test.l0)
+$(call l0_test,$(ULIB) $(MAILBOX) $(HEVC) $(HEVCHW) user/lib/media/hevc_hw_test.l0)
+$(call l0_test,$(BASE) $(CLI) $(HEVC) user/lib/media/hevc_list_test.l0)
+$(call l0_test,$(BASE) $(CLI) $(CRC32) $(HEVC) user/lib/media/hevc_fixtures_test.l0)
 $(call l0_test,$(BASE) $(SSE) user/lib/format/sse_test.l0)
 $(call l0_test,$(BASE) $(HTTPMSG) user/lib/format/http_test.l0)
 $(foreach t,$(UI_TESTS),$(call l0_test,$(ULIB) $(RENDER) $(UI_CORE) $(UI_TESTING) user/lib/ui/$(t)_test.l0))
@@ -775,6 +798,12 @@ $(BUILD)/test/graphify-l0.ok: $(wildcard tools/graphify-l0/*.py) tools/graphify-
 	@mkdir -p $(@D)
 	@$(call logged,{ python3 tools/graphify-l0/test_l0_graph.py && python3 tools/graphify-l0/test_graph_usage.py; },tools/graphify-l0's tests)
 
+# The tests of what made the HEVC libraries' test data: the facts worked
+# out, and the command lists, each of which they make again.
+$(BUILD)/test/hevc-testdata.ok: $(wildcard tools/hevc-testdata/*.py) $(wildcard user/lib/media/testdata/*)
+	@mkdir -p $(@D)
+	@$(call logged,{ python3 tools/hevc-testdata/test_facts.py && python3 tools/hevc-testdata/test_oracle.py; },tools/hevc-testdata's tests)
+
 # The API proxy's tests, against its stand-in, with the venv's Python,
 # which has aiohttp: the first after a clean needs the network, for pip.
 PROXY_VENV := $(BUILD)/proxy/venv
@@ -789,7 +818,7 @@ test:
 	cat $(TESTS:.ok=.log) 2> /dev/null | awk '/^# [0-9]+ passed, [0-9]+ failed$$/ { p += $$2; f += $$4 } \
 	  END { print "make test: " p " passed, " f " failed, of $(words $(TESTS)) files" }'; exit $$st
 
-test-each: $(TESTS) $(BUILD)/test/l0s-mcp.ok $(BUILD)/test/graphify-l0.ok $(BUILD)/test/api-proxy.ok
+test-each: $(TESTS) $(BUILD)/test/l0s-mcp.ok $(BUILD)/test/graphify-l0.ok $(BUILD)/test/hevc-testdata.ok $(BUILD)/test/api-proxy.ok
 
 test-virt: test-virt-heap
 	L0_QEMU_ARGS="-smp 1" $(L0) test --target virt $(KERNEL_LAYOUT) $(KERNEL) kernel/asm.l0 kernel/kernel_virt_test.l0
@@ -1348,6 +1377,9 @@ PI5_ETC             ?= pi5/etc
 # Programs of its inittab's and system's start lines left out, as
 # PI5_NO="/sbin/hvs /sbin/gem".
 PI5_NO              ?=
+# A clip put in /etc/hevc for hevc-check to decode, by its files' path
+# without an extension: user/lib/media/testdata/hevc-pattern.
+HEVC_CLIP           ?=
 PI5_RAM_GB          ?= 2
 PI5_KERNEL_HEAP_MB  ?= $(shell r=$$(( 64 + 72 * $(PI5_RAM_GB) )); [ $$r -gt 1008 ] && r=1008; echo $$r)
 PI5_KERNEL_STACK_MB ?= 16
@@ -1407,6 +1439,7 @@ pi5-initramfs: images root $(ETC_DEPS) $(CHIME) $(BUILD)/kernel-pi5.img $(PI5_DT
 	$(call stage_etc,$(BUILD)/pi5-etc)
 	@$(call stage_agent,$(BUILD)/pi5-etc)
 	@$(call stage_ssh,$(BUILD)/pi5-etc)
+	$(if $(HEVC_CLIP),mkdir -p $(BUILD)/pi5-etc/hevc && cp $(foreach e,hevc record crcs,$(HEVC_CLIP).$(e)) $(BUILD)/pi5-etc/hevc/)
 	rm -rf $(BUILD)/pi5-root && mkdir -p $(BUILD)/pi5-root/boot && cp -Rp $(ROOT)/. $(BUILD)/pi5-root/
 	cp $(PI5_DTBS) $(BUILD)/pi5-root/boot/
 	printf x | $(L0) card $(BUILD)/kernel-pi5.img $(BUILD)/pi5-root/boot

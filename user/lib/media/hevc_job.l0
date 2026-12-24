@@ -1,0 +1,161 @@
+; hevc_job.l0 -- a frame's job for the Raspberry Pi 5's HEVC decoder: how
+; large the buffers of a clip are, and the registers written to start
+; each of the decoder's two phases on a frame, as a list of writes whose
+; last starts it. Phase 1 runs the frame's command list (hevc_list) and
+; leaves blocks and coefficients in two work buffers; phase 2 reads those
+; and the pictures the frame refers to, and writes the picture, NV12 in
+; columns 128 bytes wide. Every address is one the decoder reaches
+; memory at, a multiple of 64. Pure.
+
+; ---------------------------------------------------------------- sizes
+
+; A clip's sizes: its coded picture's columns, and the rows in each; the
+; rows of CTBs in it; and in bytes, a picture's luma, a whole picture,
+; its chroma after its luma, and the two work buffers, the coefficients'
+; and the prediction units'.
+(data HevcSizes
+  (HevcSizes (cols int) (rows int) (ctb_rows int) (luma int) (picture int) (coeffs int) (units int)))
+
+; The sizes of a clip whose coded picture is w by h.
+;
+; What phase 1 writes in the work buffers is not known, only that it
+; fails a frame that fills one, and that each row of CTBs has an even
+; share, so that one busy row can overflow its own with the rest empty.
+; At a sixth to a quarter of these sizes every frame of some clips
+; failed; at two thirds and more none has. So each is twice what its
+; contents would take written out in full. A picture has 3 coefficients
+; for every 2 pixels, of 16 bits: 3 bytes a pixel. The smallest
+; prediction unit is 8 by 4 pixels, and 24 bytes allowed for each is 3
+; bytes for 4 pixels.
+(def hevc_sizes ((w int) (h int)) HevcSizes
+  (let (cols (div (add w 127) 128)
+        rows (mul (div (add h 7) 8) 8)
+        luma (mul (mul cols rows) 128))
+    (HevcSizes cols rows (hevc_ctbs h) luma (add luma (div luma 2)) (mul luma 6) (div (mul luma 3) 2))))
+
+; A row of CTBs' share of a work buffer of n bytes, in units of 64 bytes,
+; as the decoder is told it.
+(def hevc_row_share ((z HevcSizes) (n int)) int (div (div n (.ctb_rows z)) 64))
+
+; The most bytes of slice data a frame of frames 0 up to count of the
+; record in b has: what the buffer they are copied to one at a time
+; holds.
+(def hevc_longest_slice ((b bytes) (count int)) int (hevc_longest_from b 0 count 0))
+(def hevc_longest_from ((b bytes) (n int) (count int) (most int)) int
+  (if (ge n count) most (hevc_longest_from b (add n 1) count (max most (.slice_len (hevc_record_frame b n))))))
+
+; -------------------------------------------------------------- phase 1
+
+; Phase 1's registers: the prediction units' buffer and a CTB row's
+; share of it, the coefficients' and a row's share, where the command
+; list is, which starts the phase, how many commands it has, and how many
+; have run.
+(def hevc_r_units () int 80)          ; 0x50
+(def hevc_r_units_row () int 84)      ; 0x54
+(def hevc_r_coeffs () int 88)         ; 0x58
+(def hevc_r_coeffs_row () int 92)     ; 0x5C
+(def hevc_r_list () int 108)          ; 0x6C
+(def hevc_r_commands () int 112)      ; 0x70
+(def hevc_r_run () int 116)           ; 0x74
+
+; Where one frame's work is: its command list and the two work buffers.
+(data HevcWork (HevcWork (list_at int) (coeffs_at int) (units_at int)))
+
+; An address as a register takes it, in units of 64 bytes.
+(def hevc_64s ((at int)) int (bit_shr at 6))
+
+; The writes that start phase 1 on a list of n commands.
+(def hevc_phase1 ((z HevcSizes) (k HevcWork) (n int)) (list HevcEntry)
+  (cons (HevcEntry (hevc_r_commands) n)
+  (cons (HevcEntry (hevc_r_coeffs) (hevc_64s (.coeffs_at k)))
+  (cons (HevcEntry (hevc_r_coeffs_row) (hevc_row_share z (.coeffs z)))
+  (cons (HevcEntry (hevc_r_units) (hevc_64s (.units_at k)))
+  (cons (HevcEntry (hevc_r_units_row) (hevc_row_share z (.units z)))
+  (cons (HevcEntry (hevc_r_list) (hevc_64s (.list_at k)))
+    (nil HevcEntry))))))))
+
+; How phase 1 ended, from the commands that ran, the commands there were,
+; and STATUS, whose bits 3 and 4 say that a work buffer was full.
+(def hevc_p1_end ((run int) (commands int) (status int)) HevcP1End
+  (if (and (gt commands 0) (eq run commands)) (HevcP1Ok)
+      (not (eq (bit_and status 24) 0)) (HevcP1Exhausted)
+      (HevcP1Stopped run)))
+
+; -------------------------------------------------------------- phase 2
+
+; Phase 2's registers, by address: the work buffers and a row's share of
+; each, as phase 1 had them; the rows of CTBs, which starts the phase;
+; the clip's settings; the picture's luma and chroma and the bytes of a
+; column of each; the coded size; the motion vectors kept and those of
+; the co-located picture, each with its row's share; and the frame's
+; order count. From hevc_r2_refs, 16 bytes for each of 16 slots: a
+; picture's luma, its column, its chroma and its column.
+(def hevc_r2_units () int 32768)      ; 0x8000
+(def hevc_r2_units_row () int 32772)  ; 0x8004
+(def hevc_r2_coeffs () int 32776)     ; 0x8008
+(def hevc_r2_coeffs_row () int 32780) ; 0x800C
+(def hevc_r2_rows () int 32784)       ; 0x8010
+(def hevc_r2_settings () int 32788)   ; 0x8014
+(def hevc_r2_luma () int 32792)       ; 0x8018
+(def hevc_r2_luma_col () int 32796)   ; 0x801C
+(def hevc_r2_chroma () int 32800)     ; 0x8020
+(def hevc_r2_chroma_col () int 32804) ; 0x8024
+(def hevc_r2_size () int 32812)       ; 0x802C
+(def hevc_r2_mv () int 32816)         ; 0x8030
+(def hevc_r2_mv_row () int 32820)     ; 0x8034
+(def hevc_r2_col_mv () int 32824)     ; 0x8038
+(def hevc_r2_col_mv_row () int 32828) ; 0x803C
+(def hevc_r2_order () int 32832)      ; 0x8040
+(def hevc_r2_refs () int 36864)       ; 0x9000
+
+; Where the picture held in a slot is.
+(data HevcAt (HevcAt (slot int) (at int)))
+
+; The writes that start phase 2 on the frame of order count poc of a clip
+; of words w, the picture written at out, refs the pictures it refers to:
+; the registers in the order of their addresses, but the one that starts
+; it last. No clip keeps motion vectors for a later picture, so theirs
+; are 0.
+(def hevc_phase2 ((z HevcSizes) (k HevcWork) (w HevcWords) (poc int) (out int) (refs (list HevcAt))) (list HevcEntry)
+  (append
+    (cons (HevcEntry (hevc_r2_units) (hevc_64s (.units_at k)))
+    (cons (HevcEntry (hevc_r2_units_row) (hevc_row_share z (.units z)))
+    (cons (HevcEntry (hevc_r2_coeffs) (hevc_64s (.coeffs_at k)))
+    (cons (HevcEntry (hevc_r2_coeffs_row) (hevc_row_share z (.coeffs z)))
+    (cons (HevcEntry (hevc_r2_settings) (.config2 w))
+      (nil HevcEntry))))))
+    (append (hevc_picture_writes z (hevc_r2_luma) out)
+      (append
+        (cons (HevcEntry (hevc_r2_size) (.framesize w))
+        (cons (HevcEntry (hevc_r2_mv) 0)
+        (cons (HevcEntry (hevc_r2_mv_row) 0)
+        (cons (HevcEntry (hevc_r2_col_mv) 0)
+        (cons (HevcEntry (hevc_r2_col_mv_row) 0)
+        (cons (HevcEntry (hevc_r2_order) poc)
+          (nil HevcEntry)))))))
+        (hevc_ref_writes z (if (is_empty refs) out (.at (head refs))) refs 0
+                         (cons (HevcEntry (hevc_r2_rows) (.numrows w)) (nil HevcEntry)))))))
+
+; The four registers from r that say where a picture is: its luma at at,
+; the bytes of a column of it, and the same of its chroma, which follows
+; its luma, half as many rows.
+(def hevc_picture_writes ((z HevcSizes) (r int) (at int)) (list HevcEntry)
+  (cons (HevcEntry r (hevc_64s at))
+  (cons (HevcEntry (add r 4) (mul (.rows z) 2))
+  (cons (HevcEntry (add r 8) (hevc_64s (add at (.luma z))))
+  (cons (HevcEntry (add r 12) (.rows z))
+    (nil HevcEntry))))))
+
+; Slots n to 15, then the writes last. Each slot must name memory the
+; decoder may read, so one that refs leaves out is given spare.
+(def hevc_ref_writes ((z HevcSizes) (spare int) (refs (list HevcAt)) (n int) (last (list HevcEntry))) (list HevcEntry)
+  (if (ge n 16)
+      last
+      (append (hevc_picture_writes z (add (hevc_r2_refs) (mul n 16)) (hevc_slot_at refs n spare))
+              (hevc_ref_writes z spare refs (add n 1) last))))
+
+; Where slot n's picture is among refs, or spare if it is none of them.
+(def hevc_slot_at ((refs (list HevcAt)) (n int) (spare int)) int
+  (if (is_empty refs) spare
+      (eq (.slot (head refs)) n) (.at (head refs))
+      (hevc_slot_at (tail refs) n spare)))

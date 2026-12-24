@@ -1,0 +1,125 @@
+; playclip_test.l0 -- tests of playclip.l0: when each frame is due, which
+; picture is shown, and what is said of a clip. The clip is testdata's
+; hevc-pattern, 12 frames at 4 a second.
+
+; The pattern clip read, or its reason for not being in its name.
+(def pattern () (Result Clip (list int)) (clip_read "user/lib/media/testdata/hevc-pattern"))
+
+; A notice of clip 1 of process 7.
+(def noticed ((done int) (failed int) (live int) (state int)) ClipNotice (ClipNotice 7 1 done failed live state))
+
+; A clip going, n its newest notice.
+(def going ((n ClipNotice)) Play (.notice (play_new 7 1) n))
+
+; Refresh k, in ns after the first.
+(def at_refresh ((k int)) int (mul k (refresh_ns)))
+
+(def test_usage () int (check_int "none" (playclip (nil (list int))) 1))
+
+; Under an operating system there is no display.
+(def test_no_display () int (check_int "fails" (playclip (cons "x" (nil (list int)))) 1))
+
+(def test_no_file () int
+  (match (clip_read "/no/such") ((Err why) (check_str "why" why "no such file")) ((Ok c) (fail_because "read" "it is not there"))))
+
+(def test_clip () int
+  (match (pattern)
+    ((Err why) (fail_because "read" why))
+    ((Ok c)
+      (add (check_int "frames" (.count (.record c)) 12)
+           (check_bool "longest" (and (gt (longest_unit c 0 0) 0) (le (longest_unit c 0 0) (bytes_len (.stream c)))) true)))))
+
+; A stream cut short is not the record's.
+(def test_short_stream () int
+  (match (pattern)
+    ((Err why) (fail_because "read" why))
+    ((Ok c)
+      (match (clip_of "x" (.rec c) (bytes_slice (.stream c) 0 100))
+        ((Err why) (check_bool "refused" (is_empty why) false))
+        ((Ok d) (fail_because "refused" "it was taken"))))))
+
+; 8 MB is four frames of 2 MB, two of 3 MB, and none of 9.
+(def test_slots () int
+  (add (check_int "2 MB" (area_slots 2097152) 4)
+    (add (check_int "3 MB" (area_slots 3145728) 2)
+      (add (check_int "9 MB" (area_slots 9437184) 0) (check_int "none" (area_slots 0) 4)))))
+
+; At 30 a second each frame is due for two refreshes, told a little early
+; or late or not; at 29.97, a clip is a frame behind by refresh 1000. The
+; highest rate a record may give does not wrap.
+(def test_due () int
+  (add (check_int "0" (frame_due 0 30 1) 0)
+    (add (check_int "early" (frame_due (sub (at_refresh 2) 3000000) 30 1) 1)
+         (check_int "late" (frame_due (add (at_refresh 1) 3000000) 30 1) 0))))
+(def test_due_rates () int
+  (add (check_int "30" (frame_due (at_refresh 1000) 30 1) 500)
+    (add (check_int "29.97" (frame_due (at_refresh 1000) 30000 1001) 499)
+         (check_bool "wraps" (ge (frame_due 10000000000 1000000000 33333333) 300) true))))
+
+; Of serials 1 to 5 ended, 4 not live: frame 4 is due and there; if 3 is
+; due it is not, so 2 is shown; and nothing before the one shown.
+(def test_ready () int
+  (let n (noticed 5 0 29 0)
+    (add (check_int "the newest" (frame_ready n -1 9) 4)
+      (add (check_int "one before" (frame_ready n -1 3) 2)
+        (add (check_int "kept" (frame_ready n 2 3) 2) (check_int "none" (frame_ready (noticed 0 0 0 0) -1 9) -1))))))
+
+; The first shown is the first live one, past a failed one.
+(def test_first () int
+  (add (check_int "0" (first_ready (noticed 4 0 15 0) 0) 0) (check_int "1" (first_ready (noticed 4 8 7 0) 0) 1)))
+
+; Bits 0 and 2 of five ended, of which three are new.
+(def test_failed () int
+  (add (check_int "new" (newly_failed (noticed 5 21 0 0) 2) 2)
+    (add (check_int "none" (newly_failed (noticed 5 21 0 0) 5) 0)
+         (check_int "all" (newly_failed (noticed 40 4294967295 0 0) 0) 32))))
+
+; Nothing is shown before four are decoded, or all of a shorter clip; then
+; two screens at most are on their way.
+(def test_can_ask () int
+  (let p (going (noticed 4 0 15 0))
+    (add (check_bool "three" (play_can_ask (going (noticed 3 0 7 0)) 12) false)
+      (add (check_bool "three of three" (play_can_ask (going (noticed 3 0 7 0)) 3) true)
+        (add (check_bool "four" (play_can_ask p 12) true)
+             (check_bool "two on their way" (play_can_ask (.shown (.accepted p 2) 0) 12) false))))))
+
+; A clip is over once its last frame had its time, or none has a picture.
+(def test_over () int
+  (let p (.start (.shown (going (noticed 12 0 1 0)) 11) 5)
+    (add (check_bool "the last on" (play_over p 12 11) false)
+      (add (check_bool "over" (play_over p 12 12) true)
+        (add (check_bool "decoding" (play_over (.start (going (noticed 11 0 0 0)) 5) 12 12) false)
+             (check_bool "no picture" (play_over (going (noticed 12 4095 0 0)) 12 0) true))))))
+
+; The first screen told starts the time, and the longest gap is kept.
+(def test_refreshed () int
+  (let p (play_refreshed (play_refreshed (play_refreshed (going (noticed 4 0 15 0)) 1 100) 2 117) 3 130)
+    (add (check_int "start" (.start p) 100) (add (check_int "gap" (.gap p) 17) (check_int "finished" (.finished p) 3)))))
+
+; A ticket a reply said was finished is still timed when its notice comes,
+; so two refreshes are not one gap.
+(def test_reply_first () int
+  (let (p (play_refreshed (going (noticed 4 0 15 0)) 1 100)
+        q (play_accepted p (StackAccepted 3 2) 0 0)
+        e (Env (NoDisplay "") 0 7 (Clip "" (hevc_record_of (bytes_from_list (repeat 192 0))) (bytes_from_list "") (bytes_from_list "")) 1 1 (IoRegion 0) 4 1 0 0)
+        m (message_new 0 (append "stk" (append (u32_le 7) (u32_le 2))))
+        r (play_told e q m 117))
+    (add (check_int "finished" (.finished q) 2) (add (check_int "timed" (.told r) 117) (check_int "gap" (.gap r) 17)))))
+
+; A frame shown again is not another picture; one not there is late.
+(def test_accepted () int
+  (let p (play_accepted (play_accepted (going (noticed 4 0 15 0)) (StackAccepted 5 4) 0 0) (StackAccepted 6 5) 0 1)
+    (add (check_int "pictures" (.pictures p) 1) (add (check_int "late" (.late p) 1) (check_int "finished" (.finished p) 5)))))
+
+; A notice makes room; one that the decoder stopped ends the clip.
+(def test_noticed () int
+  (add (check_bool "room" (.full (play_noticed (.full (play_new 7 1) true) (noticed 1 0 1 0))) false)
+       (check_str "stopped" (.why (play_noticed (play_new 7 1) (noticed 1 1 0 2))) "the decoder stopped, and was given up until the board restarts")))
+
+(def test_line () int
+  (match (pattern)
+    ((Err why) (fail_because "read" why))
+    ((Ok c)
+      (check_str "line"
+        (clip_line (.name c "p") (.late (.gap (.start (.pictures (.failed (going (noticed 12 1 0 1)) 1) 10) 62000000) 16700000) 3) 2000000 8150000)
+        "p: 130x90, 12 frames at 4.00: shown 10, passed over 1, without a picture 1; late at 3 refreshes, the longest gap between two 16.7 ms; opened in 8.1 ms, shown 60.0 ms after it was asked for"))))

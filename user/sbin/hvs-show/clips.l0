@@ -1,0 +1,294 @@
+; clips.l0 -- hvs-show's clips: clipopen, clipframe and clipclose served,
+; the decoder's interrupt and alarm, and what hevc_clip.l0 then asks for
+; done: a phase started on a frame, an input area let go, a notice sent.
+; Which frame may be queued, what is decoded when, and who holds each
+; picture, are that library's to say; how a picture is shown is
+; clip_shown.l0's.
+;
+; The pages of a clip's record are given back once it is copied, whether
+; the clip is opened or refused, and those of its input area once it is
+; over, or refused: its client shares them again to ask again.
+
+; --------------------------------------------------------------- requests
+
+; Whether ws, a request's words, are one of the clips'.
+(def is_clip_request ((ws (list (list int)))) bool
+  (and (not (is_empty ws)) (any_eq (head ws) (split_spaces "clipopen clipframe clipclose"))))
+
+; A clip's request from the client from, ws its words. With no decoder it
+; is an unknown request.
+(def show_clip_asked ((v Show) (from int) (ws (list (list int)))) (Served Show)
+  (if (eq (head ws) "clipopen")
+      (match (if (show_can v "clip") (clipopen_of (tail ws)) ((Err ClipOpen (list int)) "no request clipopen"))
+        ((Err why) (show_refused (clip_words_given_back v (tail ws)) why))
+        ((Ok o) (clip_opened v from o)))
+      (not (show_can v "clip")) (show_refused v (append "no request " (head ws)))
+      (eq (head ws) "clipframe")
+      (match (clipframe_of (tail ws))
+        ((Err why) (show_refused v why))
+        ((Ok f) (clip_answered v (hevc_clips_framed (.known (.clips v)) from f (map_has (.bufs v) (.id f)) (clock_ns)))))
+      (match (clipclose_of (tail ws))
+        ((Err why) (show_refused v why))
+        ((Ok clip) (clip_answered v (hevc_clips_closed (.known (.clips v)) from clip (clock_ns)))))))
+
+; Clip o opened for the client from. Its record is copied before anything
+; is read of it, so that what is checked is what is used.
+(def clip_opened ((v Show) (from int) (o ClipOpen)) (Served Show)
+  (let (d (.decoder (.clips v))
+        n (pages_for (.rlen o))
+        why (clip_pages_why v o n))
+    (if (not (is_empty why))
+        (clip_refused (clip_given_back v (.rva o) n) o why)
+        (match (decoder_record d (.rva o) (.rlen o))
+          ((None) (clip_refused (clip_given_back v (.rva o) n) o "a clip's record could not be read"))
+          ((Some record) (clip_opened_of (clip_given_back v (.rva o) n) from o record))))))
+
+; Why clip o's pages, n of them its record's, cannot be used, or empty:
+; not shared, or in each other's, a buffer's, a clip's or the driver's own.
+(def clip_pages_why ((v Show) (o ClipOpen) (n int)) (list int)
+  (let (d (.decoder (.clips v))
+        bufs (map_values (.bufs v)))
+    (if (or (pages_meet (.rva o) n (.iva o) (.ipages o))
+            (or (or (buffers_meet bufs (.rva o) n) (buffers_meet bufs (.iva o) (.ipages o)))
+                (or (show_own_meet v (.rva o) n) (show_own_meet v (.iva o) (.ipages o)))))
+        "a clip's pages are in use, by each other, a buffer, a clip or the display"
+        (not (and (decoder_shared d (.rva o) n) (decoder_shared d (.iva o) (.ipages o))))
+        "a clip's record or input area is not shared with the display"
+        "")))
+
+; Clip o opened for the client from, record its record's bytes: checked,
+; its client watched, so that its exit closes it, a pool readied, and its
+; input area opened.
+(def clip_opened_of ((v Show) (from int) (o ClipOpen) (record bytes)) (Served Show)
+  (match (hevc_clips_opening (.known (.clips v)) from (.clip o) record)
+    ((Err why) (clip_refused v o why))
+    ((Ok rec)
+      (match (show_watching v from)
+        ((NotWatching v2 why) (clip_refused v2 o why))
+        ((Watching v2)
+          (match (clip_pool_ready v2 (clip_need rec record))
+            ((NotPooled v3 why) (clip_refused v3 o why))
+            ((Pooled v3)
+              (match (decoder_area (.decoder (.clips v3)) (.iva o) (.ipages o))
+                ((None) (clip_refused v3 o "a clip's input area could not be opened"))
+                ((Some area)
+                  (let vas (clip_vas (.pictures (.pool (.clips v3))))
+                    (clip_opened_on v3 o area (hevc_clips_opened_on (.known (.clips v3)) from o rec record vas))))))))))))
+
+; Clip o, its input area opened as area, as step st has it: opened, or
+; refused after all.
+(def clip_opened_on ((v Show) (o ClipOpen) (area ClipArea) (st HevcClipStep)) (Served Show)
+  (if (clip_step_refused st)
+      (let z (decoder_closed (.decoder (.clips v)) (.mem area)) (clip_refused v o (clip_step_why st)))
+      (clip_answered (.clips v (.area (.clips v) area)) st)))
+
+; Clip o refused for why, its input area's pages given back.
+(def clip_refused ((v Show) (o ClipOpen) (why (list int))) (Served Show)
+  (show_refused (clip_given_back v (.iva o) (.ipages o)) why))
+
+; The driver without the pages that ws, the words of a clipopen refused
+; for what they say, name, if they are its numbers and count pages.
+(def clip_words_given_back ((v Show) (ws (list (list int)))) Show
+  (match (clip_numbers ws 6 "")
+    ((Err why) v)
+    ((Ok ns)
+      (let v2 (clip_counted_back v (nth ns 2) (pages_for (nth ns 3)))
+        (clip_counted_back v2 (nth ns 4) (nth ns 5))))))
+(def clip_counted_back ((v Show) (va int) (n int)) Show
+  (if (and (clip_page_ok va) (pages_counted n)) (clip_given_back v va n) v))
+
+; The driver without the n pages at va mapped in it, if nothing else of
+; its needs them (buffers.l0's show_pages_ended).
+(def clip_given_back ((v Show) (va int) (n int)) Show
+  (match (show_pages_ended v va n)
+    ((Ended v2 back) (if back (.clips v2 (clips_noted (.clips v2) (append "unshared " (digits va)))) v2))))
+
+; c with what was done noted, if its decoder is a bench.
+(def clips_noted ((c Clips) (what (list int))) Clips (.decoder c (decoder_noted (.decoder c) what)))
+
+; ----------------------------------------------------------------- a step
+
+; Whether step st refuses, and why.
+(def clip_step_refused ((st HevcClipStep)) bool
+  (match st ((HevcClipStep s reply acts) (starts_with reply "error: "))))
+(def clip_step_why ((st HevcClipStep)) (list int)
+  (match st ((HevcClipStep s reply acts) (drop reply 7))))
+
+; Step st taken, and its reply.
+(def clip_answered ((v Show) (st HevcClipStep)) (Served Show)
+  (if (clip_step_refused st)
+      (show_refused v (clip_step_why st))
+      (match st ((HevcClipStep s reply acts) (Served (clip_stepped v st) reply)))))
+
+; The driver after step st: the clips as it has them, and what it asks
+; done.
+(def clip_stepped ((v Show) (st HevcClipStep)) Show
+  (match st ((HevcClipStep s reply acts) (clip_acted (.clips v (.known (.clips v) s)) acts))))
+
+; Each of acts done, in order, then the alarm set. A notice whose port is
+; gone is its client's exit, as far as the clips go: what that asks for is
+; done after the rest, which are notices too.
+(def clip_acted ((v Show) (acts (list HevcClipAct))) Show
+  (if (is_empty acts)
+      (clip_alarmed v)
+      (match (head acts)
+        ((HevcClipSched a) (clip_acted (clip_scheduled v a) (tail acts)))
+        ((HevcClipUnmap) (clip_acted (clip_area_left v) (tail acts)))
+        ((HevcClipSend pid clip port notice)
+          (match (decoder_sent (.decoder (.clips v)) port notice)
+            ((ClipSent d answer)
+              (let (c (.decoder (.clips v) d)
+                    s (.known c))
+                (match answer
+                  ((Sent) (clip_acted (.clips v (.known c (hevc_clips_sent s pid clip))) (tail acts)))
+                  ((SendFull) (clip_acted (.clips v (.known c (hevc_clips_full s pid clip))) (tail acts)))
+                  ((SendTooBig) (clip_acted (.clips v (.known c (hevc_clips_full s pid clip))) (tail acts)))
+                  ((SendNoPort)
+                    (match (hevc_clips_gone s pid (clock_ns))
+                      ((HevcClipStep s2 reply more) (clip_acted (.clips v (.known c s2)) (append (tail acts) more)))))))))))))
+
+; The open clip's input area let go, as no frame of it is read any more.
+(def clip_area_left ((v Show)) Show
+  (let a (.area (.clips v))
+    (if (le (.n a) 0)
+        v
+        (let z (decoder_closed (.decoder (.clips v)) (.mem a))
+          (clip_given_back (.clips v (.area (.clips v) (clip_area_none))) (.va a) (.n a))))))
+
+; The alarm set for when a phase that runs must have ended, if one does
+; and it is not set for then.
+(def clip_alarmed ((v Show)) Show
+  (let (c (.clips v)
+        due (hevc_due (.sched (.flow (.known c)))))
+    (if (or (lt due 0) (eq due (.alarm c)))
+        v
+        (let a (decoder_alarm (.decoder c) due) (.clips v (.alarm c due))))))
+
+; --------------------------------------------------------------- a phase
+
+; What the scheduler asks, a, done: a phase started. The rest is said, a
+; frame lost as debug, as a broken clip may lose every one.
+(def clip_scheduled ((v Show) (a HevcAct)) Show
+  (match a
+    ((HevcStartP1 k f) (match (clip_frame_of (.clips (.known (.clips v))) f) ((None) v) ((Some x) (clip_phase1 v k x))))
+    ((HevcStartP2 k f) (match (clip_frame_of (.clips (.known (.clips v))) f) ((None) v) ((Some x) (clip_phase2 v k x))))
+    ((HevcFailed f why) (let n (debug_as "hvs-show" (append "a clip's frame has no picture: " why)) v))
+    ((HevcStuck) (let n (warn_as "hvs-show" "the HEVC decoder did not end a phase in time and is given up: no clip plays until the board restarts") v))
+    ((HevcStray p) (let n (debug_as "hvs-show" (append "the HEVC decoder ended a phase not started, phase " (digits p))) v))
+    ((HevcDecoded f) v) ((HevcFull f) v) ((HevcDropped f) v) ((HevcDrained) v)))
+
+; The frame the driver numbered f, among clips cs, and its clip.
+(def clip_frame_of ((cs (list HevcClip)) (f int)) (Option HevcFound)
+  (if (is_empty cs)
+      ((None HevcFound))
+      (match (clip_item_of (.items (head cs)) f)
+        ((None) (clip_frame_of (tail cs) f))
+        ((Some it) (Some (HevcFound (head cs) it))))))
+(def clip_item_of ((items (list HevcItem)) (f int)) (Option HevcItem)
+  (if (is_empty items) ((None HevcItem))
+      (eq (.driver (head items)) f) (Some (head items))
+      (clip_item_of (tail items) f)))
+
+; Where a set's work is, as the decoder reaches it.
+(def clip_work ((s ClipSet)) HevcWork (HevcWork (.at (.commands s)) (.at (.coeffs s)) (.at (.units s))))
+
+; The sizes of clip c's pictures.
+(def clip_sizes ((c HevcClip)) HevcSizes (hevc_sizes (.coded_w (.rec c)) (.coded_h (.rec c))))
+
+; Phase 1 started on frame x with set k: its slice data copied out of the
+; input area, so that nothing its client does then reaches the decoder,
+; and its commands written. If they cannot be given to the decoder the
+; phase is not started, and the scheduler gives the decoder up once its
+; time is over.
+(def clip_phase1 ((v Show) (k int) (x HevcFound)) Show
+  (let (c (.clips v)
+        d (.decoder c)
+        it (.item x)
+        s (nth (.sets (.pool c)) k)
+        r (hevc_record_frame (.bytes (.clip x)) (.frame it))
+        slice (clip_slice c it r)
+        es (hevc_list (.stream (.rec (.clip x))) r (.at (.slice s)))
+        n (length es))
+    (if (not (and (clip_buf_given d (.slice s) slice) (clip_buf_given d (.commands s) (hevc_list_bytes es))))
+        (let w (warn_as "hvs-show" "a clip's frame could not be given to the decoder") v)
+        (.clips v (.decoder c (decoder_phase d (clip_phase_text "p1" k (.driver it) (bytes_len slice)) (hevc_phase1 (clip_sizes (.clip x)) (clip_work s) n)))))))
+
+; The slice data of frame it, r in its record, from the open clip's input
+; area, where its access unit is.
+(def clip_slice ((c Clips) (it HevcItem) (r HevcRecFrame)) bytes
+  (decoder_area_bytes (.decoder c) (.area c) (add (.off it) (sub (.slice_at r) (.au r))) (.slice_len r)))
+
+; Whether bytes b fit in buf and are there for the decoder to read.
+(def clip_buf_given ((d Decoder) (buf ClipBuf) (b bytes)) bool
+  (and (le (bytes_len b) (mul (.n buf) (page_size)))
+       (match (.mem buf) ((None) false) ((Some mem) (decoder_given d (.va buf) mem b)))))
+
+; Phase 2 started on frame x with set k: its picture written in the buffer
+; it was given, from those of the frames it refers to, each known by its
+; number since it was queued, as another may have its slot by now
+; (hevc_hold.l0's HevcFlow).
+(def clip_phase2 ((v Show) (k int) (x HevcFound)) Show
+  (let (c (.clips v)
+        h (.hold (.flow (.known c)))
+        f (.driver (.item x))
+        rec (.rec (.clip x))
+        r (hevc_record_frame (.bytes (.clip x)) (.frame (.item x)))
+        refs (clip_refs_at c (.refs r) (clip_refs_of (.users h) f))
+        out (clip_picture_at c f))
+    (.clips v (.decoder c (decoder_phase (.decoder c) (clip_phase_text "p2" k f out)
+                                         (hevc_phase2 (clip_sizes (.clip x)) (clip_work (nth (.sets (.pool c)) k)) (hevc_words (.stream rec)) (.poc r) out refs))))))
+
+; The numbers of the frames that frame f, one of us, refers to.
+(def clip_refs_of ((us (list HevcFrame)) (f int)) (list int)
+  (if (is_empty us) (nil int)
+      (eq (.id (head us)) f) (.refs (head us))
+      (clip_refs_of (tail us) f)))
+
+; Where the decoder reaches each reference of refs, by its slot, fs being
+; their frames' numbers.
+(def clip_refs_at ((c Clips) (refs (list HevcRef)) (fs (list int))) (list HevcAt)
+  (if (or (is_empty refs) (is_empty fs))
+      (nil HevcAt)
+      (cons (HevcAt (.slot (head refs)) (clip_picture_at c (head fs))) (clip_refs_at c (tail refs) (tail fs)))))
+
+; The buffer of the picture of the driver's frame f, if it has one.
+(def clip_picture ((c Clips) (f int)) (Option ClipBuf)
+  (let (h (.hold (.flow (.known c)))
+        k (hevc_hold_out h f))
+    (if (lt k 0) ((None ClipBuf)) (clip_buf_at (.pictures (.pool c)) (.pages (nth (.outs h) k))))))
+
+; Where the decoder reaches it. A frame that starts phase 2, and each it
+; refers to, has one.
+(def clip_picture_at ((c Clips) (f int)) int
+  (match (clip_picture c f) ((None) (aperture_base)) ((Some b) (.at b))))
+
+; A phase started, as the bench notes it: which, its set, its frame, and
+; one number more.
+(def clip_phase_text ((which (list int)) (k int) (f int) (n int)) (list int)
+  (append which (append " " (unwords (numbers_words (cons k (cons f (cons n (nil int)))))))))
+
+; ----------------------------------------------------------------- events
+
+; Message m on the decoder's port: its interrupt, or its alarm; anything
+; else, nothing. The time is read before the latches.
+(def show_decoder_told ((v Show) (m Message)) Show
+  (let (irq (is_irq_notice m (hevc_irq))
+        now (clock_ns))
+    (if irq (clip_woken v (decoder_ended (.decoder (.clips v)) true) now)
+        (is_alarm_notice m) (clip_woken (.clips v (.alarm (.clips v) -1)) (decoder_ended (.decoder (.clips v)) false) now)
+        v)))
+
+; The driver woken at time now, the decoder's latches as seen.
+(def clip_woken ((v Show) (seen HevcSeen) (now int)) Show
+  (clip_stepped v (hevc_clips_woken (.known (.clips v)) seen now)))
+
+; Whether the driver has no clip to think of.
+(def clips_idle ((v Show)) bool (is_empty (.clips (.known (.clips v)))))
+
+; An end of frame: the notices whose port was full sent again.
+(def clips_eof ((v Show)) Show
+  (if (clips_idle v) v (clip_stepped v (hevc_clips_eof (.known (.clips v))))))
+
+; The client pid gone: its clips told no one, and its open one closed.
+(def clips_client_gone ((v Show) (pid int)) Show
+  (if (clips_idle v) v (clip_stepped v (hevc_clips_gone (.known (.clips v)) pid (clock_ns)))))

@@ -10,7 +10,7 @@
 ; bytes of luma, at 0xA001FA400, rows 1920 apart, UPM unit 16, handle 1;
 ; line buffer from 0; the kernel at word 4085.
 (def photo () Nv12Plane
-  (Nv12Plane 0 0 1920 1080 42949672960 1920 0 0 42951746560 1920 16 1 0 4085 false false 4095 false 0 0 1920 1080 (scale_none) (scale_none)))
+  (Nv12Plane 0 0 1920 1080 42949672960 1920 0 0 42951746560 1920 16 1 0 4085 false false 4095 false 0 0 1920 1080 (scale_none) (scale_none) (InRows)))
 
 ; Its part sw by sh, shown at its 1920 by 1080.
 (def photo_part ((sw int) (sh int)) (list int) (nv12_words (.down (.across (.sh (.sw (photo) sw) sh) (Scale sw 1920)) (Scale sh 1080))))
@@ -20,7 +20,7 @@
 ; half seen, 0x800 << 4.
 (def test_nv12_ctl () int
   (check_str "CTL0, CTL2, half"
-    (words_text (cons (nv12_ctl0 false) (cons (nv12_ctl2 4095) (cons (nv12_ctl2 2048) (nil int)))))
+    (words_text (cons (nv12_ctl0 false (InRows)) (cons (nv12_ctl2 4095) (cons (nv12_ctl2 2048) (nil int)))))
     "540c8009 0048fff0 00488000 "))
 
 ; The photograph's twenty words. POS2 1079 << 16 | 1919; the chroma's
@@ -41,6 +41,54 @@
 (def test_nv12_filtered () int
   (check_str "twenty-four words" (words_text (nv12_words (.fy (.fx (.filter (photo) true) 32) 16)))
     "580c0009 00000000 0048fff0 0437077f 04380780 c0c0c0c0 0000000a 00000000 00000780 0010040a 001fa400 00000780 00000000 40800000 40800078 c0c0c0c0 41000020 41000010 c0c0c0c0 00000ff5 00000ff5 00000ff5 00000ff5 80000000 "))
+
+; ------------------------------------------------------------- columns
+
+; A 1080p frame as the H.265 decoder writes it, from its pixel x across:
+; 1,088 rows a column of luma, 544 one of chroma. Its places are only
+; carried, so they are the photograph's.
+(def frame_from ((x int)) Nv12Plane
+  (let w (sub 1920 x)
+    (.memory (.xodd (.sw (.w (.cs (.ys (photo) 1088) 544) w) w) (eq (mod x 2) 1)) (InColumns x 1920))))
+
+; The photograph's words, but for CTL0's ADDR_MODE, 1 << 20, and the two
+; PTR2s: 60 fetches a row less one, 0x3b << 16, and 1,088 rows, or 544.
+(def test_nv12_columns () int
+  (check_str "twenty words" (words_text (nv12_words (frame_from 0)))
+    "541c8009 00000000 0048fff0 0437077f c0c0c0c0 0000000a 00000000 003b0440 0010040a 001fa400 003b0220 00000000 40800070 40800070 c0c0c0c0 00000ff5 00000ff5 00000ff5 00000ff5 80000000 "))
+
+; The PTR2s of frames from x on.
+(def frame_ptr2s ((xs (list int))) (list int)
+  (if (is_empty xs) ""
+      (let ws (nv12_words (frame_from (head xs)))
+        (append (words_text (cons (nth ws 7) (cons (nth ws 10) (nil int)))) (frame_ptr2s (tail xs))))))
+
+; From either side of a fetch's edge and of a column's: 60 fetches to
+; pixel 31, 59 from 32, 57 from 127, and 56 from 128 and 129. Worked out
+; in Python by counting them.
+(def test_nv12_column_cuts () int
+  (check_str "PTR2s" (frame_ptr2s (cons 1 (cons 31 (cons 32 (cons 127 (cons 128 (cons 129 (nil int))))))))
+    "003b0440 003b0220 003b0440 003b0220 003a0440 003a0220 00380440 00380220 00370440 00370220 00370440 00370220 "))
+
+; How many of the pixels from x up to end start a fetch, the first always
+; one, onto k: nv12_fetches, a pixel at a time.
+(def fetches_counted ((x int) (end int) (k int)) int
+  (if (ge x end) k (fetches_counted (add x 1) end (if (eq (mod x 32) 0) (add k 1) k))))
+
+; How many runs of n pixels from x, both 1 to 100, nv12_fetches counts
+; otherwise, onto bad.
+(def fetches_wrong ((x int) (n int) (bad int)) int
+  (if (gt x 100) bad
+      (gt n 100) (fetches_wrong (add x 1) 1 bad)
+      (fetches_wrong x (add n 1) (if (eq (nv12_fetches x n) (fetches_counted (add x 1) (add x n) 1)) bad (add bad 1)))))
+(def test_nv12_fetches () int (check_int "wrong" (fetches_wrong 1 1 0) 0))
+
+; What a plane's UPM is sized for: a pitch, or the columns' whole width.
+(def test_nv12_row () int
+  (add (check_int "rows" (nv12_row (InRows) 2048) 2048)
+       (check_int "columns" (nv12_row (InColumns 5 1920) 1088) 1920)))
+
+; ------------------------------------------------------------ filtered
 
 ; Filtered from a whole pixel, it fetches no more than it shows.
 (def test_nv12_filtered_whole () int

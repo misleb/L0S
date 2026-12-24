@@ -34,13 +34,21 @@
 ; The luma's first byte for a cut at o, the stand-in from base: the pixel
 ; itself, ox bytes along row oy.
 (def yuv_luma_at ((b Nv12) (base int) (o Origin)) int
-  (add base (add (mul (.oy o) (.ys b)) (.ox o))))
+  (add base (yuv_byte b (.ys b) (.ox o) (.oy o))))
+
+; How far byte x of row y is into the luma or the chroma of photograph b:
+; its rows n bytes apart; or in columns of n rows, 128 bytes a row, past
+; the whole columns before it and the rows above it in its own.
+(def yuv_byte ((b Nv12) (n int) (x int) (y int)) int
+  (if (.cols b)
+      (add (mul 128 (add (mul (div x 128) n) y)) (mod x 128))
+      (add (mul y n) x)))
 
 ; The chroma's first byte for a cut at o, the stand-in from base: the pair
 ; the first pixel is in, pair ox / 2 of chroma row oy / 2, each of two
 ; bytes.
 (def yuv_chroma_at ((b Nv12) (base int) (o Origin)) int
-  (add base (add (.coff b) (add (mul (div (.oy o) 2) (.cs b)) (mul 2 (div (.ox o) 2))))))
+  (add base (add (.coff b) (yuv_byte b (.cs b) (mul 2 (div (.ox o) 2)) (div (.oy o) 2)))))
 
 ; Whether n is odd.
 (def odd ((n int)) bool (eq (mod n 2) 1))
@@ -86,7 +94,13 @@
         ((Alloc ck cu cm ch)
           (Nv12Plane (.x r) (.y r) (.w r) (.h r) (yuv_luma_at n base o) (.ys n) yu yh (yuv_chroma_at n base o) (.cs n) cu ch
                      lbm (yuv_kernel_at) (odd (.ox o)) (odd (.oy o)) a
-                     (.filter c) (.fx c) (.fy c) (.sw c) (.sh c) (.across c) (.down c)))))))
+                     (.filter c) (.fx c) (.fy c) (.sw c) (.sh c) (.across c) (.down c) (yuv_memory n (.ox o))))))))
+
+; How photograph n lies in memory, for a plane of it that starts at its
+; pixel x across. One in columns has its UPM sized for its whole width, in
+; whole columns, as one in rows has for its pitch.
+(def yuv_memory ((n Nv12) (x int)) Nv12Memory
+  (if (.cols n) (InColumns x (nv12col_row n)) (InRows)))
 
 ; ------------------------------------------------------------ the kernel
 
@@ -112,20 +126,35 @@
 
 ; The pages of photograph b that its rows y up to y + n are in: those of
 ; its luma rows, then those of its chroma rows, half as many, from row
-; y / 2 up to (y + n) / 2 rounded up; none for rows it has none of.
+; y / 2 up to (y + n) / 2 rounded up; none for rows it has none of. One
+; in columns has those rows in each column, a range of pages for each.
 (def yuv_rows_pages ((b Nv12) (y int) (n int)) (list RowPages)
   (let (y0 (max y 0)
         y1 (min (add y n) (.h b)))
     (if (le y1 y0)
         (nil RowPages)
+        (.cols b)
+        (columns_pages b 0 (.ys b) y0 y1 0
+          (columns_pages b (.coff b) (.cs b) (div y0 2) (ceil_div y1 2) 0 (nil RowPages)))
         (cons (bytes_pages 0 (mul y0 (.ys b)) (mul y1 (.ys b)) (.n b))
           (cons (bytes_pages (.coff b) (mul (div y0 2) (.cs b)) (mul (ceil_div y1 2) (.cs b)) (.n b)) (nil RowPages))))))
+
+; The pages of photograph b, in columns, that rows y0 up to y1 are in of
+; each column from x bytes across on, of n rows each, the first of them
+; from byte at: onto acc, so the last column's first.
+(def columns_pages ((b Nv12) (at int) (n int) (y0 int) (y1 int) (x int) (acc (list RowPages))) (list RowPages)
+  (if (ge x (.w b))
+      acc
+      (columns_pages b at n y0 y1 (add x 128)
+        (cons (bytes_pages at (yuv_byte b n x y0) (yuv_byte b n x y1) (.n b)) acc))))
 
 ; How many of photograph b's pages, from the first, its rows end within:
 ; those the HVS reads. Its client may share more, room for a larger one.
 (def yuv_pages ((b Nv12)) int
   (min (.n b)
-    (ceil_div (max (mul (.h b) (.ys b)) (add (.coff b) (mul (ceil_div (.h b) 2) (.cs b)))) (page_size))))
+    (ceil_div (if (.cols b)
+                  (add (.coff b) (mul (nv12col_row b) (.cs b)))
+                  (max (mul (.h b) (.ys b)) (add (.coff b) (mul (ceil_div (.h b) 2) (.cs b))))) (page_size))))
 
 ; The pages bytes from up to to past at are in, of n pages.
 (def bytes_pages ((at int) (from int) (to int) (n int)) RowPages

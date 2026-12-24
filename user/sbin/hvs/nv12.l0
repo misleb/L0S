@@ -21,21 +21,28 @@
 (def scale_none () Scale (Scale 1 1))
 (def scale_is ((s Scale)) bool (not (eq (.src s) (.dst s))))
 
-; An NV12 plane: its place and size on the screen, x, y, w and h; where
-; its luma's first byte is, as the HVS reaches memory, how many bytes its
-; rows are apart, and its UPM's first unit and handle; the same for its
-; chroma; where its line buffer starts; the word of list memory its
-; filter's kernel starts at; whether its first pixel is an odd one across,
-; xodd, or down, yodd, of its photograph, and so the second its first
-; chroma pair is for; its alpha, 0 to 4095, all of it; whether its luma is
-; filtered though not scaled, and then how far into its first pixel it
-; starts, across, fx, and down, fy, in 64ths of a pixel, 0 to 63, both 0
-; unless it is filtered so or scaled, and then less than 0 too, for one
-; that starts before that pixel's edge (yuv.l0's edge_cut); the size of
-; the part of the photograph it fetches, sw by sh, less the pixel more it
+; How a plane's luma and chroma lie in memory: in rows, one after another;
+; or in columns 128 bytes wide, each column's rows together before the
+; next column's, as the Pi 5's H.265 decoder writes a frame. One in
+; columns says which of the photograph's pixels across it starts at, x, and
+; how many bytes of a row its UPM is sized for, row, as it has no pitch.
+(data Nv12Memory (InRows) (InColumns (x int) (row int)))
+
+; An NV12 plane: its place and size on the screen, x, y, w and h; where its
+; luma's first byte is, as the HVS reaches memory, how many bytes its rows
+; are apart, or in columns how many rows each has, and its UPM's first unit
+; and handle; the same for its chroma; where its line buffer starts; the
+; word of list memory its filter's kernel starts at; whether its first pixel
+; is an odd one across, xodd, or down, yodd, of its photograph, and so the
+; second its first chroma pair is for; its alpha, 0 to 4095, all of it;
+; whether its luma is filtered though not scaled, and then how far into its
+; first pixel it starts, across, fx, and down, fy, in 64ths of a pixel, 0 to
+; 63, both 0 unless it is filtered so or scaled, and then less than 0 too,
+; for one that starts before that pixel's edge (yuv.l0's edge_cut); the size
+; of the part of the photograph it fetches, sw by sh, less the pixel more it
 ; does from past an edge (nv12_more), which is w by h unless it is scaled;
-; and how it is scaled, across and down.
-(data Nv12Plane (Nv12Plane (x int) (y int) (w int) (h int) (yaddr int) (ys int) (yupm int) (yhandle int) (caddr int) (cs int) (cupm int) (chandle int) (lbm int) (kernel int) (xodd bool) (yodd bool) (a int) (filter bool) (fx int) (fy int) (sw int) (sh int) (across Scale) (down Scale)))
+; how it is scaled, across and down; and how it lies in memory.
+(data Nv12Plane (Nv12Plane (x int) (y int) (w int) (h int) (yaddr int) (ys int) (yupm int) (yhandle int) (caddr int) (cs int) (cupm int) (chandle int) (lbm int) (kernel int) (xodd bool) (yodd bool) (a int) (filter bool) (fx int) (fy int) (sw int) (sh int) (across Scale) (down Scale) (memory Nv12Memory)))
 
 ; Whether plane p's luma goes through the filter: asked to, or scaled
 ; either way. Then it does both ways, so a zoom whose frame at its own
@@ -63,32 +70,54 @@
         fetched (plane_pos2 (add (.sw p) (nv12_more (.fx p))) (add (.sh p) (nv12_more (.fy p))))
         sizes (cons fetched (cons (plane_context) (nil int)))
         ends (cons k (cons k (cons k (cons k (cons (dlist_end) (nil int)))))))
-    (cons (nv12_ctl0 f)
+    (cons (nv12_ctl0 f (.memory p))
       (cons (plane_pos0 (.x p) (.y p))
         (cons (nv12_ctl2 (.a p))
           (append (if f (cons (plane_pos2 (.w p) (.h p)) sizes) sizes)
-            (append (plane_ptr_words (.yaddr p) (.ys p) (.yupm p) (.yhandle p))
-              (append (plane_ptr_words (.caddr p) (.cs p) (.cupm p) (.chandle p))
+            (append (plane_ptr_words (.yaddr p) (nv12_ptr2 p (.ys p)) (.yupm p) (.yhandle p))
+              (append (plane_ptr_words (.caddr p) (nv12_ptr2 p (.cs p)) (.cupm p) (.chandle p))
                 (cons (.lbm p) (append chroma (append luma ends)))))))))))
 
 ; How many pixels more a plane fetches that starts f 64ths into one: 1,
 ; or 0 from a whole one.
 (def nv12_more ((f int)) int (if (gt f 0) 1 0))
 
-; The three words of a plane of memory from addr, its rows pitch bytes
-; apart, its UPM from unit upm with handle handle.
-(def plane_ptr_words ((addr int) (pitch int) (upm int) (handle int)) (list int)
+; The three words of a plane of memory from addr, the last of them ptr2,
+; its UPM from unit upm with handle handle.
+(def plane_ptr_words ((addr int) (ptr2 int) (upm int) (handle int)) (list int)
   (cons (plane_ptr0 addr upm handle)
-    (cons (bit_and addr 4294967295) (cons (bit_and pitch 131071) (nil int)))))
+    (cons (bit_and addr 4294967295) (cons ptr2 (nil int)))))
+
+; PTR2 of plane p's luma or chroma, n its .ys or .cs: in rows, the bytes
+; they are apart, bits 16 to 0; in columns, how many rows each has, bits
+; 15 to 0, and how many fetches a row takes less one, bits 26 to 16.
+(def nv12_ptr2 ((p Nv12Plane) (n int)) int
+  (match (.memory p)
+    ((InRows) (bit_and n 131071))
+    ((InColumns x row)
+      (bit_or (bit_and n 65535) (bit_shl (sub (nv12_fetches x (add (.sw p) (nv12_more (.fx p)))) 1) 16)))))
+
+; How many fetches of 32 bytes the n pixels from pixel x take in columns,
+; which a fetch never crosses: those from the one x is in to the one the
+; last is in. The chroma, a pair of bytes for two pixels, takes as many.
+(def nv12_fetches ((x int) (n int)) int
+  (add 1 (sub (div (sub (add x n) 1) 32) (div x 32))))
+
+; How many bytes of a row a plane's UPM is sized for: how far apart its
+; rows are, pitch, or in columns what InColumns says.
+(def nv12_row ((m Nv12Memory) (pitch int)) int
+  (match m ((InRows) pitch) ((InColumns x row) row)))
 
 ; CTL0: VALID, bit 30; NEXT, how many words the plane takes, bits 29 to
-; 24; ALPHA_MASK, bits 19 and 18, 3, its pixels having no alpha; UNITY,
-; bit 15, unless its luma is filtered; and PIXEL_FORMAT 9, luma and Cb and
-; Cr in two planes, a pair for four pixels. Its memory linear, Cb before
-; Cr, and the filter both ways are all 0.
-(def nv12_ctl0 ((filtered bool)) int
-  (bit_or (bit_shl 1 30) (bit_or (bit_shl (nv12_words_n filtered) 24)
-    (bit_or (bit_shl 3 18) (bit_or (if filtered 0 (bit_shl 1 15)) 9)))))
+; 24; ADDR_MODE, bits 22 to 20, 0 for memory in rows and 1 for columns of
+; 128 bytes; ALPHA_MASK, bits 19 and 18, 3, its pixels having no alpha;
+; UNITY, bit 15, unless its luma is filtered; and PIXEL_FORMAT 9, luma and
+; Cb and Cr in two planes, a pair for four pixels. Cb before Cr, and the
+; filter both ways, are 0.
+(def nv12_ctl0 ((filtered bool) (m Nv12Memory)) int
+  (bit_or (bit_or (bit_shl 1 30) (bit_shl (nv12_words_n filtered) 24))
+    (bit_or (match m ((InRows) 0) ((InColumns x row) (bit_shl 1 20)))
+      (bit_or (bit_shl 3 18) (bit_or (if filtered 0 (bit_shl 1 15)) 9)))))
 
 ; CTL2: the matrix that makes its colors RGB, bits 22 to 20, which the
 ; driver must have loaded (matrix.l0); CSC_ENABLE, bit 19, which uses it;
