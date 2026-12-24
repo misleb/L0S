@@ -1,0 +1,125 @@
+; fallback_test.l0 -- tests of fallback.l0: which of the firmware's lists
+; is written, and when, and what is kept while the channel is not seen to
+; take one.
+
+; The channel on the firmware's list at word 672 (b): 32 (a) is written
+; first; on a, b first; on a list of the driver's own, stalled there, b.
+(def test_fw_first () int
+  (add (check_int "on b" (fw_first (fw_list_b)) 32)
+    (add (check_int "on a" (fw_first (fw_list_a)) 672)
+         (check_int "on the driver's" (fw_first 2064) 672))))
+
+; Seen to take the first, the channel has left the other, which is then
+; written too.
+(def test_fw_second_seen () int
+  (add (check_int "after a" (fw_second (fw_list_a) true) 672)
+       (check_int "after b" (fw_second (fw_list_b) true) 32)))
+
+; Not seen to take it, the channel may still be on the other: nothing more
+; is written.
+(def test_fw_second_unseen () int
+  (add (check_int "after a" (fw_second (fw_list_a) false) -1)
+       (check_int "after b" (fw_second (fw_list_b) false) -1)))
+
+; Seen over the firmware's lists is at -1; not seen is never a half.
+(def test_synced_of () int
+  (add (check_bool "seen" (eq (synced_of true -1) (SyncedAt -1)) true)
+       (check_bool "unseen" (eq (synced_of false -1) (Unsynced)) true)))
+
+; ----------------------------------------------------------- the lists
+
+; A list tagged t over the buffers ids, each buffer's pages at its id.
+(def scr ((t int) (ids (list int))) Listed
+  (Listed (cons t (nil int)) (nil Alloc) (layers_at ids) ids 0))
+
+; A layer for each of ids.
+(def layers_at ((ids (list int))) (list Layer)
+  (if (is_empty ids) (nil Layer) (cons (Layer (head ids) 0 0 0) (layers_at (tail ids)))))
+
+; A list's tag, -1 for the list of nothing.
+(def tag_of ((l Listed)) int
+  (let ws (.words l) (if (is_empty ws) -1 (head ws))))
+
+; A step as text: the write, if any, as HALF:TAG, whether a list was
+; taken, the releases and the pages given up.
+(def step_text ((s ListsStep)) (list int)
+  (match s
+    ((ListsStep ls wr took rel free)
+      (append (match wr
+                ((None) "no write")
+                ((Some w) (match w ((ListWrite k l) (append "write " (append (digits k) (append ":" (digits (tag_of l)))))))))
+        (append (if took " took" "")
+          (append " rel" (append (unwords (cons "" (numbers_words rel)))
+            (append " free" (unwords (cons "" (numbers_words free)))))))))))
+
+; A pipeline as text: the half fetched, its list's tag, the list pointed
+; at's and the one wanted's, - for none, and the pages kept forgotten.
+(def lists_text ((ls Lists)) (list int)
+  (match ls
+    ((Lists k live prev upto pend due want dead)
+      (append "half " (append (digits k)
+        (append " live " (append (digits (tag_of live))
+          (append " pend " (append (opt_tag pend)
+            (append " want " (append (opt_tag want)
+              (append " dead" (unwords (cons "" (numbers_words dead)))))))))))))))
+
+; The tag of a list there may be, - for none.
+(def opt_tag ((o (Option Listed))) (list int)
+  (match o ((None) "-") ((Some l) (digits (tag_of l)))))
+
+; The numbers in s, words apart.
+(def nums ((s (list int))) (list int)
+  (match (word_numbers (split_spaces s)) ((Some ns) ns) ((None) (nil int))))
+
+; A pipeline with list 1 fetched over buffer 4, list 2 pointed at over 5,
+; and 4 forgotten, kept for list 1: where the fallback starts from.
+(def fallen () Lists
+  (let (a (.lists (lists_synced (lists_new 0) 0 (scr 1 (nums "4")) (nums "4 5 6")))
+        b (.lists (lists_asked a (scr 2 (nums "5")) false 1 0)))
+    (.lists (lists_forgot b 4 (nums "5 6")))))
+
+; Screen 3 over 6 written over the firmware's lists and not seen taken.
+(def unseen () ListsStep (lists_unsynced (fallen) (scr 3 (nums "6"))))
+
+; Nothing is written, taken, released or given up; lists 1 and 2 are kept,
+; 4's pages with them, and 3 wanted.
+(def test_unsynced_retires_nothing () int
+  (add (check_str "step" (step_text (unseen)) "no write rel free")
+       (check_str "kept" (lists_text (.lists (unseen))) "half -1 live 1 pend 2 want 3 dead 4")))
+
+; The pages every kept list reads stay read: 4 (list 1), 5 (2), 6 (3).
+(def test_unsynced_pages_read () int
+  (check_strs "read" (numbers_words (sort (lists_reading (.lists (unseen))))) (split_spaces "4 5 6")))
+
+; Then 7 over 8 not seen either: 3 was written over the firmware's lists
+; and may be shown, so its page 6 stays read, with 4, 5 and 8; and
+; forgotten, 6 is kept, not given up.
+(def test_unsynced_replaced_kept () int
+  (let u (.lists (lists_unsynced (.lists (unseen)) (scr 7 (nums "8"))))
+    (add (check_strs "read" (numbers_words (sort (lists_reading u))) (split_spaces "4 5 6 8"))
+         (check_str "forgot 6" (step_text (lists_forgot u 6 (nums "5 8"))) "no write rel free"))))
+
+; Tried again and again, the same screen adds nothing after the first: the
+; lists do not grow while a channel stays stalled.
+(def test_unsynced_retried () int
+  (let once (.lists (lists_unsynced (.lists (unseen)) (scr 3 (nums "6"))))
+    (check_bool "the same" (eq (retried once 100) once) true)))
+
+; ls with screen 3 tried n times more.
+(def retried ((ls Lists) (n int)) Lists
+  (if (le n 0) ls (retried (.lists (lists_unsynced ls (scr 3 (nums "6")))) (sub n 1))))
+
+; Seen taken at last, by pending.l0's lists_synced: 4 is given up, and only
+; 3 is read.
+(def test_unsynced_then_seen () int
+  (let s (lists_synced (.lists (unseen)) -1 (scr 3 (nums "6")) (nums "5 6"))
+    (add (check_strs "given up" (numbers_words (.free s)) (split_spaces "4"))
+         (add (check_str "after" (lists_text (.lists s)) "half -1 live 3 pend - want - dead")
+              (check_strs "read" (numbers_words (lists_reading (.lists s))) (split_spaces "6"))))))
+
+; Waiting to be seen only after lists_unsynced, and no longer once seen.
+(def test_unconfirmed () int
+  (let u (.lists (unseen))
+    (add (check_bool "fallen" (lists_unconfirmed (fallen)) false)
+      (add (check_bool "unsynced" (lists_unconfirmed u) true)
+           (check_bool "seen" (lists_unconfirmed (.lists (lists_synced u -1 (scr 3 (nums "6")) (nil int)))) false)))))
