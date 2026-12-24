@@ -1,6 +1,6 @@
 # 0079: One display driver for the Pi 5: the desktop and shows
 
-Track: Display · Status: idea · Needs: 0078 · Spec: display.md, slideshow.md, programs.md, pi5.md
+Track: Display · Status: idea · Needs: 0078 (met) · Spec: display.md, slideshow.md, programs.md, pi5.md
 
 ## Why
 

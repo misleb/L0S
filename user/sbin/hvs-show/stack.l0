@@ -4,7 +4,8 @@
 ; the screen as pieces.l0 cuts a layer, with its opacity, its pixels' own
 ; alpha if its buffer is of premultiplied ones, and how far within a pixel
 ; it starts. The screen cuts whole pixels off, so a cut piece starts as far
-; into its first pixel as the layer does.
+; into its first pixel as the layer does; a scaled photograph is cut where
+; the edge falls between its pixels (yuv.l0's edge_cut).
 ;
 ; A layer hides what is beneath it only where it is wholly opaque: at full
 ; opacity, of a buffer without alpha. A layer wholly hidden is not fetched;
@@ -18,8 +19,8 @@
 ; and premult of premultiplied pixels, as planes beside shown, the UPM and
 ; LBM of every list the channel may still read. Refused for a layer that
 ; can be none (asked.l0's stack_layer_refusal), of a buffer not there or a
-; part not in it, scaled, or filtered and no photograph; or for more than
-; the HVS has room for.
+; part not in it, scaled past what it can be, or scaled or filtered and no
+; photograph; or for more than the HVS has room for.
 (def stack_planned ((w int) (h int) (ls (list StackLayer)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (premult (Map int bool)) (shown (list Alloc))) ScreenPlan
   (match (stack_pieces w h ls bufs yuv premult (nil Shot))
     ((NoStackPieces why) (NoScreenPlan why))
@@ -45,13 +46,25 @@
                       (NoStackPieces no)))))))))
 
 ; Why layer l cannot show its buffer b, a photograph if photo; empty if it
-; can. Only a photograph's plane has the filter's words.
+; can. Only a photograph's plane has the filter's words, and it is scaled
+; from 2/3 to twice its size: the filter takes two pixels for each of the
+; screen's, so one made smaller than that would skip some.
 (def stack_buffer_refusal ((l StackLayer) (b Buffer) (photo bool)) (list int)
   (let why (stack_source_refusal l (.bw b) (.bh b))
     (if (not (is_empty why)) why
-        (or (not (eq (.sw l) (.w l))) (not (eq (.sh l) (.h l)))) "this display does not scale: a layer's part must be as large as the layer"
+        (and (layer_scaled l) (not photo)) "this display scales nv12 buffers alone: any other's part must be as large as the layer"
+        (not (and (scale_shown (.sw l) (.w l)) (scale_shown (.sh l) (.h l)))) "this display scales from 2/3 to twice a part's size"
         (and (fine_filtered (.fine l)) (not photo)) "this display filters nv12 buffers alone: any other starts at -1 -1"
         "")))
+
+; Whether layer l is shown at another size than its part's.
+(def layer_scaled ((l StackLayer)) bool
+  (or (not (eq (.sw l) (.w l))) (not (eq (.sh l) (.h l)))))
+
+; Whether src pixels are shown over dst at 2/3 to twice their size; dst is
+; held to twice src, a buffer's side at most, before it is multiplied.
+(def scale_shown ((src int) (dst int)) bool
+  (and (le dst (mul 2 src)) (ge (mul 3 dst) (mul 2 src))))
 
 ; Layer l of buffer b, whose pixels are premultiplied if pm, onto acc, if
 ; it is seen and any of it is on the screen w by h.
@@ -60,10 +73,29 @@
       acc
       (let (solid (and (not pm) (eq (.a l) (full_opacity)))
             cover (if solid (cons (Rect (.x l) (.y l) (.w l) (.h l)) (nil Rect)) (nil Rect))
-            ps (buffer_pieces w h (stack_part l b) (.x l) (.y l) 0 pm cover (mul 16 (.id l)) (nil Piece)))
-        (if (is_empty ps)
-            acc
-            (cons (Shot (head ps) (Look (if pm (BlendPremult) (BlendOpaque)) (.a l)) (.fine l)) acc)))))
+            look (Look (if pm (BlendPremult) (BlendOpaque)) (.a l)))
+        (if (layer_scaled l) (stack_scaled_onto (rect_clip (Rect (.x l) (.y l) (.w l) (.h l)) (Rect 0 0 w h)) l b look cover acc)
+            (let ps (buffer_pieces w h (stack_part l b) (.x l) (.y l) 0 pm cover (mul 16 (.id l)) (nil Piece))
+              (if (is_empty ps)
+                  acc
+                  (match (head ps)
+                    ((Piece r addr pitch alpha key cov)
+                      (cons (Shot (head ps) look (crop_own (.w r) (.h r) (.fine l))) acc)))))))))
+
+; Layer l of photograph b, scaled, of which r is on the screen, with look
+; and cover, onto acc, unless r is empty: the piece of b's stand-in from
+; the first pixel it fetches.
+(def stack_scaled_onto ((r Rect) (l StackLayer) (b Buffer) (look Look) (cover (list Rect)) (acc (list Shot))) (list Shot)
+  (if (rect_empty r)
+      acc
+      (let (sx (Scale (.sw l) (.w l))
+            sy (Scale (.sh l) (.h l))
+            ex (edge_cut (.sx l) (max 0 (.fx (.fine l))) sx (sub (.x r) (.x l)) (.w r))
+            ey (edge_cut (.sy l) (max 0 (.fy (.fine l))) sy (sub (.y r) (.y l)) (.h r))
+            addr (add (.addr b) (mul 4 (add (mul (.first ey) (.sd b)) (.first ex)))))
+        (cons (Shot (Piece r addr (mul 4 (.sd b)) false (mul 16 (.id l)) cover) look
+                    (Crop (fine_filtered (.fine l)) (.f ex) (.f ey) (.n ex) (.n ey) sx sy))
+              acc))))
 
 ; The part of buffer b that layer l shows, as a buffer of its own in the
 ; same pages, its rows as far apart. A photograph's stand-in is cut the

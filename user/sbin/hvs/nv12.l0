@@ -12,6 +12,15 @@
 ; so even an unscaled plane has a filter's words, its kernel and line
 ; buffer (scaler.l0).
 
+; How one way of a photograph is scaled: src of its pixels over dst of the
+; screen's. A plane cut by the screen's edge has the scale of the whole it
+; is cut from, which its own two sizes, whole pixels, only come near.
+(data Scale (Scale (src int) (dst int)))
+
+; Its own size, and whether s is another.
+(def scale_none () Scale (Scale 1 1))
+(def scale_is ((s Scale)) bool (not (eq (.src s) (.dst s))))
+
 ; An NV12 plane: its place and size on the screen, x, y, w and h; where
 ; its luma's first byte is, as the HVS reaches memory, how many bytes its
 ; rows are apart, and its UPM's first unit and handle; the same for its
@@ -21,16 +30,19 @@
 ; chroma pair is for; its alpha, 0 to 4095, all of it; whether its luma is
 ; filtered though not scaled, and then how far into its first pixel it
 ; starts, across, fx, and down, fy, in 64ths of a pixel, 0 to 63, both 0
-; unless it is filtered so; and the size of the part of the photograph it
-; shows, sw by sh, which is w by h unless it is scaled.
-(data Nv12Plane (Nv12Plane (x int) (y int) (w int) (h int) (yaddr int) (ys int) (yupm int) (yhandle int) (caddr int) (cs int) (cupm int) (chandle int) (lbm int) (kernel int) (xodd bool) (yodd bool) (a int) (filter bool) (fx int) (fy int) (sw int) (sh int)))
+; unless it is filtered so or scaled, and then less than 0 too, for one
+; that starts before that pixel's edge (yuv.l0's edge_cut); the size of
+; the part of the photograph it fetches, sw by sh, less the pixel more it
+; does from past an edge (nv12_more), which is w by h unless it is scaled;
+; and how it is scaled, across and down.
+(data Nv12Plane (Nv12Plane (x int) (y int) (w int) (h int) (yaddr int) (ys int) (yupm int) (yhandle int) (caddr int) (cs int) (cupm int) (chandle int) (lbm int) (kernel int) (xodd bool) (yodd bool) (a int) (filter bool) (fx int) (fy int) (sw int) (sh int) (across Scale) (down Scale)))
 
 ; Whether plane p's luma goes through the filter: asked to, or scaled
 ; either way. Then it does both ways, so a zoom whose frame at its own
 ; size asks for the filter keeps one shape throughout: on a Pi 5 a plane
 ; that changed shape from one frame to the next flashed.
 (def nv12_filtered ((p Nv12Plane)) bool
-  (or (.filter p) (or (not (eq (.sw p) (.w p))) (not (eq (.sh p) (.h p))))))
+  (or (.filter p) (or (scale_is (.across p)) (scale_is (.down p)))))
 
 ; How many words an NV12 plane takes: 20, or 24 with its luma filtered,
 ; which adds POS1 and the luma's three scaling words.
@@ -46,8 +58,8 @@
 (def nv12_words ((p Nv12Plane)) (list int)
   (let (f (nv12_filtered p)
         k (bit_and (.kernel p) 16383)
-        luma (if f (nv12_scaling (nv12_luma_word (.sw p) (.w p) (.fx p)) (nv12_luma_word (.sh p) (.h p) (.fy p))) (nil int))
-        chroma (nv12_scaling (nv12_chroma_word (.sw p) (.w p) (.xodd p) (.fx p)) (nv12_chroma_word (.sh p) (.h p) (.yodd p) (.fy p)))
+        luma (if f (nv12_scaling (nv12_luma_word (.across p) (.fx p)) (nv12_luma_word (.down p) (.fy p))) (nil int))
+        chroma (nv12_scaling (nv12_chroma_word (.across p) (.xodd p) (.fx p)) (nv12_chroma_word (.down p) (.yodd p) (.fy p)))
         fetched (plane_pos2 (add (.sw p) (nv12_more (.fx p))) (add (.sh p) (nv12_more (.fy p))))
         sizes (cons fetched (cons (plane_context) (nil int)))
         ends (cons k (cons k (cons k (cons k (cons (dlist_end) (nil int)))))))
@@ -94,35 +106,38 @@
 ; A scaling word: AGC, bit 30; SCALE, bits 24 to 8, how many samples the
 ; fetch steps for each pixel of the screen, in 65,536ths; and IPHASE, bits
 ; 6 to 0, how far the first pixel's middle is past the first sample's, in
-; 64ths of a sample, signed. From a whole pixel, shown at 2/3 to twice
-; its size, it is never past 63; from within one and made smaller it can
-; be, and is held there, which is up to a quarter of a pixel out.
+; 64ths of a sample, signed, -64 to 63. Shown at 2/3 to twice its size
+; from a pixel's edge, or from where edge_cut starts it, it is never past
+; either.
 (def nv12_scale_word ((scale int) (phase int)) int
-  (bit_or (bit_shl 1 30) (bit_or (bit_shl scale 8) (bit_and (min 63 phase) 127))))
+  (bit_or (bit_shl 1 30) (bit_or (bit_shl scale 8) (bit_and phase 127))))
 
 ; How far the first pixel's middle is past the part's edge, in 64ths of
-; the photograph's pixels, for src of them shown over dst: half a pixel of
+; the photograph's pixels, scaled by s, src of them shown over dst: half a pixel of
 ; the screen, which is src / dst of one of them, rounded to the nearest.
-(def nv12_middle ((src int) (dst int)) int
-  (div (add (mul 64 src) dst) (mul 2 dst)))
+(def nv12_middle ((s Scale)) int
+  (div (add (mul 64 (.src s)) (.dst s)) (mul 2 (.dst s))))
 
-; The luma's scaling word for src pixels shown over dst, from f 64ths into
-; the first: the first sample's middle is half a pixel, 32, past its edge.
+; The luma's scaling word for pixels scaled by s, from f 64ths past
+; the first's edge: that sample's middle is half a pixel, 32, past it.
 ; At its own size from a whole pixel, no phase: 0x41000000. That IPHASE is
 ; counted from the sample's middle rests on the chroma's looking right on
 ; a Pi 5; that a plane filtered so lands where an unfiltered one does has
 ; not been measured there.
-(def nv12_luma_word ((src int) (dst int) (f int)) int
-  (nv12_scale_word (div (bit_shl src 16) dst) (sub (add f (nv12_middle src dst)) 32)))
+(def nv12_luma_word ((s Scale) (f int)) int
+  (nv12_scale_word (div (bit_shl (.src s) 16) (.dst s)) (nv12_luma_phase s f)))
+
+; That word's IPHASE.
+(def nv12_luma_phase ((s Scale) (f int)) int (sub (add f (nv12_middle s)) 32))
 
 ; The chroma's for the same: a sample for two pixels, its middle between
 ; them, a whole pixel, 64, past the pair's edge; from an odd pixel the
 ; plane starts a pixel past that edge. In 64ths of a sample, two pixels
 ; wide, rounded down. At its own size a quarter of a sample before the
 ; first, 0x40800070, or from an odd pixel a quarter past, 0x40800010.
-(def nv12_chroma_word ((src int) (dst int) (odd bool) (f int)) int
-  (nv12_scale_word (div (bit_shl src 16) (mul 2 dst))
-    (sub (div (add (if odd 64 0) (add f (nv12_middle src dst))) 2) 32)))
+(def nv12_chroma_word ((s Scale) (odd bool) (f int)) int
+  (nv12_scale_word (div (bit_shl (.src s) 16) (mul 2 (.dst s)))
+    (sub (div (add (if odd 64 0) (add f (nv12_middle s))) 2) 32)))
 
 ; --------------------------------------------------------------- lists
 
