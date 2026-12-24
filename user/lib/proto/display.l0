@@ -59,9 +59,9 @@
 ; A driver that can place, fade and scale says so in info, after the
 ; scale: hz MHZ, the mode's rate in millihertz, 0 if it does not know it,
 ; then can and a word for each thing it can do: stack, alpha, resize,
-; fine, zoom, stackdone, background, yuv, columns. A driver that says nothing
-; of them refuses their requests, as any it does not know. hvs-show says
-; them on a Pi 5 of stepping D0; no other driver here says any.
+; fine, zoom, stackdone, background, yuv, columns, clip. A driver that says
+; nothing of them refuses their requests, as any it does not know. hvs-show
+; says all but clip on a Pi 5 of stepping D0; no other driver here says any.
 ; spec/display.md has what each must refuse.
 ;
 ;   stack ID X Y W H A SX SY SW SH ...
@@ -110,10 +110,39 @@
 ;                           column of its luma YR rows, one of its chroma
 ;                           CR, each column's rows together and after the
 ;                           column before. For a driver that lists columns
+;   clipopen CLIP PORT RVA RLEN IVA IPAGES
+;                           an H.265 clip opened, for a driver that lists
+;                           clip, as are the two below: CLIP a number
+;                           above any this client opened before; its
+;                           notices to PORT; its record, RLEN bytes at
+;                           RVA, which the driver has copied by its reply;
+;                           and its input area, IPAGES pages at IVA, where
+;                           the client puts frames' bytes. Both are shared
+;                           with the driver, as a buffer is
+;   clipframe CLIP FRAME ID OFF
+;                           frame FRAME of the record, from 0, queued, its
+;                           access unit at byte OFF of the input area, its
+;                           picture to be buffer ID, for a stack to show
+;                           once decoded. The reply is ok SERIAL, which
+;                           counts the clip's frames from 1, or full, to
+;                           be asked again after a notice
+;   clipclose CLIP          no more frames of it, and those not decoded
+;                           dropped; a picture on the screen stays
+;
+; An open clip's port is told clp PID CLIP DONE FAILED LIVE STATE, the tag
+; and six u32s, when any of the last four changes: serials 1 to DONE have
+; ended, decoded or not; bit i of FAILED says that serial DONE - i has no
+; picture, and bit i of LIVE that its picture may be shown or read, so its
+; ID is not free; and STATE is 0 while the clip may still have frames in
+; the decoder, 1 once it has none and is closed, 2 if the decoder stopped
+; and was given up. An ID, and a frame's bytes in the input area, are the
+; client's again once DONE has reached its serial, the ID only when not
+; LIVE.
 ;
 ; Each is a request (l0s.l0), its words separated by spaces; the reply is
 ; ok, or display W H cursor scale S for info, or stack N DONE for a
-; numbered stack, or error: WHY. A rectangle
+; numbered stack, or ok SERIAL or full for a clip's frame, or error: WHY.
+; A rectangle
 ; is rect.l0's Rect. Linked into the programs that talk to a display, by
 ; the Makefile's LIBS_ lists, with rect.l0.
 ;
@@ -488,3 +517,64 @@
   (match (shm_share_to (.va b) (.n b) (display_pid d) "the display")
     ((Err why) why)
     ((Ok there) (match (display_ask d (nv12_request b there)) ((Reply d2 r) (reply_error r))))))
+
+; ----------------------------------------------------------------- clips
+
+; A clip as a client opens it: its number, the port its notices go to, the
+; pages of this process its record of rlen bytes starts at, and the ipages
+; pages at iva that are its input area.
+(data ClipOpening (ClipOpening (clip int) (port int) (rva int) (rlen int) (iva int) (ipages int)))
+
+; The clipopen request for o, its record at rthere and its input area at
+; ithere in the driver.
+(def clipopen_request ((o ClipOpening) (rthere int) (ithere int)) (list int)
+  (request_of "clipopen" (cons (.clip o) (cons (.port o) (cons rthere (cons (.rlen o) (cons ithere (cons (.ipages o) (nil int)))))))))
+
+; Clip o's pages shared with the driver and o opened: empty, or why not.
+; For a driver that lists clip. What was shared stays so if the clip is
+; refused, or if only its record could be.
+(def display_clipopen ((d Display) (o ClipOpening)) (list int)
+  (match (shm_share_to (.rva o) (pages_for (.rlen o)) (display_pid d) "the display")
+    ((Err why) why)
+    ((Ok rthere)
+      (match (shm_share_to (.iva o) (.ipages o) (display_pid d) "the display")
+        ((Err why) why)
+        ((Ok ithere) (match (display_ask d (clipopen_request o rthere ithere)) ((Reply d2 r) (reply_error r))))))))
+
+; What a clipframe was answered: queued, as this serial; not now, as the
+; clip or the decoder has all it can hold; or refused, why.
+(data ClipQueued (ClipQueued (serial int)) (ClipFull) (ClipRefused (why (list int))))
+
+; Frame frame of clip clip queued, its picture to be buffer id, its bytes
+; at off in the input area.
+(def display_clipframe ((d Display) (clip int) (frame int) (id int) (off int)) ClipQueued
+  (match (display_ask d (clipframe_request clip frame id off)) ((Reply d2 r) (clip_queued_of r))))
+
+; display_clipframe's request.
+(def clipframe_request ((clip int) (frame int) (id int) (off int)) (list int)
+  (request_of "clipframe" (cons clip (cons frame (cons id (cons off (nil int)))))))
+
+; clipframe's reply read: ok SERIAL, full, or an error.
+(def clip_queued_of ((r (list int))) ClipQueued
+  (let (ws (split_spaces r)
+        n (if (and (eq (length ws) 2) (eq (head ws) "ok")) (word_number (nth ws 1)) ((None int)))
+        why (reply_error r))
+    (match n
+      ((Some serial) (ClipQueued serial))
+      ((None)
+        (if (eq r "full") (ClipFull)
+            (ClipRefused (if (is_empty why) "the display gave no serial" why)))))))
+
+; Clip clip closed: empty, or why not.
+(def display_clipclose ((d Display) (clip int)) (list int)
+  (match (display_ask d (request_of "clipclose" (cons clip (nil int)))) ((Reply d2 r) (reply_error r))))
+
+; A clip's notice: the client's pid, CLIP, DONE, FAILED, LIVE and STATE.
+(data ClipNotice (ClipNotice (pid int) (clip int) (done int) (failed int) (live int) (state int)))
+
+; The clip's notice m, a message from the display, is, or none if it is
+; not one (display_clip.l0's clip_notice).
+(def display_clip_of ((m Message)) (Option ClipNotice)
+  (match (tagged_u32s m "clp" 6)
+    ((None) ((None ClipNotice)))
+    ((Some ns) (Some (ClipNotice (nth ns 0) (nth ns 1) (nth ns 2) (nth ns 3) (nth ns 4) (nth ns 5))))))

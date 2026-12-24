@@ -362,6 +362,10 @@ SHOWBUNDLE := $(JSON) user/lib/format/showbundle.l0 user/lib/format/showextras.l
 # phases scheduled, a clip's record, a frame's command list, who holds
 # each output buffer, and a frame's job, as the registers that start it.
 HEVC       := $(addprefix user/lib/media/,hevc_cabac.l0 hevc_setup.l0 hevc_sched.l0 hevc_record.l0 hevc_list.l0 hevc_hold.l0 hevc_job.l0)
+# The clips a driver that lists clip keeps for its clients: their requests
+# and notice, and the clips themselves, for that decoder. Linked with
+# $(DISPLAY_SERVER) and $(HEVC).
+CLIPS      := user/lib/proto/display_clip.l0 user/lib/media/hevc_clip.l0
 # The decoder's device, with the words of iommu4's registers and tables,
 # which its own IOMMU's are alike.
 HEVCHW     := user/sbin/hvs/iommu.l0 user/lib/media/hevc_hw.l0
@@ -669,6 +673,7 @@ $(call l0_test,$(ULIB) $(RENDER) user/lib/gfx/render_test.l0)
 $(call l0_test,$(ULIB) $(CLOCK) user/lib/proto/clock_test.l0)
 $(call l0_test,$(ULIB) $(RECT) $(DISPLAY) user/lib/proto/display_test.l0)
 $(call l0_test,$(ULIB) $(RENDER) $(DISPLAY_SERVER) user/lib/proto/display_server_test.l0)
+$(call l0_test,$(ULIB) $(RENDER) $(DISPLAY_SERVER) $(HEVC) $(CLIPS) user/lib/proto/display_clip_test.l0)
 $(call l0_test,$(ULIB) $(RECT) $(WMLIB) user/lib/proto/wm_test.l0)
 $(call l0_test,$(ULIB) $(DISKLIB) user/lib/proto/disk_test.l0)
 $(call l0_test,$(ULIB) $(FONTLIB) user/lib/proto/font_test.l0)
@@ -752,6 +757,7 @@ $(call l0_test,$(BASE) $(RAWIMAGE) user/lib/format/rawimage_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showbundle_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showextras_test.l0)
 $(foreach t,cabac setup sched record hold job,$(call l0_test,$(BASE) $(HEVC) user/lib/media/hevc_$(t)_test.l0))
+$(call l0_test,$(ULIB) $(RENDER) $(DISPLAY_SERVER) $(HEVC) $(CLIPS) user/lib/media/hevc_clip_test.l0)
 $(call l0_test,$(ULIB) $(MAILBOX) $(HEVC) $(HEVCHW) user/lib/media/hevc_hw_test.l0)
 $(call l0_test,$(BASE) $(CLI) $(HEVC) user/lib/media/hevc_list_test.l0)
 $(call l0_test,$(BASE) $(CLI) $(CRC32) $(HEVC) user/lib/media/hevc_fixtures_test.l0)

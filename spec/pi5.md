@@ -399,14 +399,16 @@ the board flashes it as it boots.
 
 ## Limits
 
-- **The HEVC decoder has been tried with one clip alone**, the pattern
-  clip, 136 by 96: on a Pi 5 all 12 frames came out as `ffmpeg` decodes
-  them, in each of six runs, with its clock at 910 MHz. No larger clip
-  has been decoded.
+- **The HEVC decoder has been tried with eight clips alone**, on one Pi 5
+  with its clock at 910 MHz: the pattern clip, 136 by 96, and seven of a
+  camera's, 608, 816, 1440 and 1920 by 1080, of 59 to 150 frames and up
+  to 38 Mb/s. Every frame came out as `ffmpeg` decodes it. They were
+  decoded a frame at a time, compared and not shown.
 - **How large the decoder's work buffers must be is not known.** They are
   some 8 bytes for each pixel of the picture, which every clip tried so
-  far fits. `hevc-check` says how much of them a clip uses: the pattern
-  clip's fullest rows wrote 11% of their share of each.
+  far fits. `hevc-check` says how much of them a clip uses: of those
+  eight, the fullest row wrote 22% of its share of the coefficients and
+  15% of its share of the prediction units.
 - **A clip's picture may have at most some 11 million pixels**, which
   3840 by 2160 is within: past that a work buffer is more than the 64 MB
   a driver is given at once, and `hevc-check` refuses the clip.

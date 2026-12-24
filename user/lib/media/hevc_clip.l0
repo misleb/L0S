@@ -1,0 +1,463 @@
+; hevc_clip.l0 -- the clips a display driver keeps for its clients, purely:
+; the one open, and those closed whose pictures or last notice are not
+; done with. Each event, a request, the decoder's wake, a screen, a
+; release, an end of frame or a client's exit, gives the clips after it,
+; the reply, and what the driver is then to do, in order, before the next
+; event. A refusal changes nothing. What only the driver can know, that
+; pages are shared or that there is room to map them, it checks before it
+; asks here.
+;
+; A frame is known to its client by its clip's number and its serial, and
+; to the scheduler and the holds (hevc_hold.l0) by a number of the
+; driver's own, over every clip. Its picture is a buffer ID of the
+; client's choosing, which is in use from the frame's queuing until the
+; client is told that it has ended and that its picture is not live.
+;
+; A notice is a snapshot of its clip, so only the newest matters. One is
+; sent when it differs from the last, and stays pending until the driver
+; says that it went. If the port was full it is sent again, as it then
+; is, at the next end of frame. A clip is forgotten once it is over, has
+; no live picture and its last notice went. One whose client has gone
+; sends none. Linked with hevc_hold.l0, hevc_job.l0 and display_clip.l0.
+
+; ----------------------------------------------------------------- state
+
+; A frame of a clip: its serial, from 1; its driver's number; its buffer
+; ID; the bytes of the input area it takes, from off; whether it has
+; ended; whether it ended with no picture; and whether its picture is
+; live, waiting to be shown or read by the HVS.
+(data HevcItem
+  (HevcItem (serial int) (driver int) (id int) (off int) (len int) (ended bool) (failed bool) (live bool)))
+
+; What a clip's notice says: DONE, FAILED, LIVE and STATE (display.l0).
+(data HevcSnap (HevcSnap (done int) (failed int) (live int) (state int)))
+
+; A clip: its client's pid, its number and its notices' port; its record,
+; read, and the record's bytes; the bytes of its input area; the last
+; frame and serial queued; its frames, oldest first; the pictures the
+; next frame may refer to; whether it is open, and so its input area
+; mapped; its STATE; the newest snapshot, and the last that went, which is
+; what its client knows; whether the newest is still to be sent; whether
+; its port was full; and whether its client has gone.
+(data HevcClip
+  (HevcClip (pid int) (clip int) (port int) (rec HevcRecord) (bytes bytes) (area int) (frame int) (serial int)
+            (items (list HevcItem)) (held (list HevcHeld)) (open bool) (state int) (snap HevcSnap) (told HevcSnap) (pending bool)
+            (full bool) (silent bool)))
+
+; Every clip: the client that opened the last one, and its number, all
+; that is kept of numbers once their clips are forgotten; the
+; clips, newest first; the pool's holds and the scheduler; and the next
+; frame's driver number.
+(data HevcClips (HevcClips (pid int) (last int) (clips (list HevcClip)) (flow HevcFlow) (next int)))
+
+; What the driver is to do: what the scheduler asks; unmap the open clip's
+; input area; or send a notice to a port, then say of that client's clip
+; that it went (hevc_clips_sent), that the port was full
+; (hevc_clips_full), or that it is gone, as its client then is
+; (hevc_clips_gone).
+(data HevcClipAct
+  (HevcClipSched (act HevcAct))
+  (HevcClipUnmap)
+  (HevcClipSend (pid int) (clip int) (port int) (notice (list int))))
+
+; The clips after an event, the reply to a request, and what to do.
+(data HevcClipStep (HevcClipStep (s HevcClips) (reply (list int)) (acts (list HevcClipAct))))
+
+; No clips and no pool.
+(def hevc_clips_new () HevcClips
+  (HevcClips 0 0 (nil HevcClip)
+             (HevcFlow (hevc_sched_new) (HevcHold (nil HevcOut) (nil HevcSlot) (nil HevcFrame) (nil int) (nil int) 0 false false)) 0))
+
+; A request refused: the same clips, and why.
+(def hevc_clips_no ((s HevcClips) (why (list int))) HevcClipStep
+  (HevcClipStep s (append "error: " why) (nil HevcClipAct)))
+
+; ----------------------------------------------------------------- finding
+
+; The open clip, if there is one: the newest, as a clip is opened only
+; once those before it are over.
+(def hevc_clips_open ((s HevcClips)) (Option HevcClip)
+  (if (and (not (is_empty (.clips s))) (.open (head (.clips s)))) (Some (head (.clips s))) ((None HevcClip))))
+
+; Client pid's clip of cs of that number, but one whose client has gone:
+; another process may have its pid.
+(def hevc_clip_of ((cs (list HevcClip)) (pid int) (clip int)) (Option HevcClip)
+  (if (is_empty cs) ((None HevcClip))
+      (hevc_clip_is (head cs) pid clip) (Some (head cs))
+      (hevc_clip_of (tail cs) pid clip)))
+
+; Whether c is client pid's clip of that number.
+(def hevc_clip_is ((c HevcClip) (pid int) (clip int)) bool
+  (and (and (eq (.pid c) pid) (eq (.clip c) clip)) (not (.silent c))))
+
+; A frame found, and its clip.
+(data HevcFound (HevcFound (clip HevcClip) (item HevcItem)))
+
+; The frame of cs whose ID is in use as id, if there is one.
+(def hevc_clips_find ((cs (list HevcClip)) (id int)) (Option HevcFound)
+  (if (is_empty cs) ((None HevcFound))
+      (match (hevc_item_using (.items (head cs)) (.told (head cs)) id)
+        ((Some it) (Some (HevcFound (head cs) it)))
+        ((None) (hevc_clips_find (tail cs) id)))))
+
+; The one of items, of a clip whose client was last told told, that uses
+; id.
+(def hevc_item_using ((items (list HevcItem)) (told HevcSnap) (id int)) (Option HevcItem)
+  (if (is_empty items) ((None HevcItem))
+      (and (eq (.id (head items)) id) (hevc_item_used (head items) told)) (Some (head items))
+      (hevc_item_using (tail items) told id)))
+
+; Whether a frame's ID is in use, of a clip whose client was last told
+; told: until that says that the frame has ended and is not live, its
+; client can't know.
+(def hevc_item_used ((it HevcItem) (told HevcSnap)) bool
+  (or (.live it)
+      (or (gt (.serial it) (.done told)) (eq (bit_and (bit_shr (.live told) (sub (.done told) (.serial it))) 1) 1))))
+
+; Whether id is a clip's frame's, so no buffer may take it.
+(def hevc_clips_uses ((s HevcClips) (id int)) bool
+  (match (hevc_clips_find (.clips s) id) ((None) false) ((Some f) true)))
+
+; How many pictures of cs are live.
+(def hevc_clips_live ((cs (list HevcClip))) int
+  (if (is_empty cs) 0 (add (bit_count (.live (.snap (head cs)))) (hevc_clips_live (tail cs)))))
+
+; Whether one of cs may still have a frame in the decoder.
+(def hevc_clips_undrained ((cs (list HevcClip))) bool
+  (if (is_empty cs) false (if (eq (.state (head cs)) 0) true (hevc_clips_undrained (tail cs)))))
+
+; ------------------------------------------------------------------ open
+
+; Clip o opened for client pid, record its record's bytes, and pages the
+; output buffers', used if there is no pool yet.
+(def hevc_clips_opened ((s HevcClips) (pid int) (o ClipOpen) (record bytes) (pages (list int))) HevcClipStep
+  (let why (hevc_clips_open_why s pid (.clip o))
+    (if (not (is_empty why)) (hevc_clips_no s why)
+        (match (hevc_record_read record)
+          ((Err bad) (hevc_clips_no s bad))
+          ((Ok rec)
+            (let bad (hevc_clip_size_why rec)
+              (if (is_empty bad) (hevc_clips_opened_on s pid o rec record pages) (hevc_clips_no s bad))))))))
+
+; Why client pid can't open a clip of that number now, or empty. Two
+; clips over but not forgotten, or two pictures of such still live, are
+; one too many: a slideshow fades from the last clip to the next.
+(def hevc_clips_open_why ((s HevcClips) (pid int) (clip int)) (list int)
+  (if (.lost (.hold (.flow s))) "the decoder was given up"
+      (le clip (hevc_clips_last (.clips s) pid (if (eq pid (.pid s)) (.last s) 0))) "a clip's number is not above the last"
+      (hevc_clips_undrained (.clips s)) "a clip is not yet drained"
+      (gt (length (.clips s)) 1) "more than one earlier clip is around"
+      (gt (hevc_clips_live (.clips s)) 1) "more than one picture of earlier clips is still held"
+      ""))
+
+; The greater of last and the numbers client pid's clips of cs have.
+(def hevc_clips_last ((cs (list HevcClip)) (pid int) (last int)) int
+  (if (is_empty cs) last
+      (hevc_clips_last (tail cs) pid (if (hevc_clip_is (head cs) pid (.clip (head cs))) (max last (.clip (head cs))) last))))
+
+; Why a clip's picture can't be decoded and shown, or empty: its
+; coefficients, the largest of its buffers, need more pages than one
+; buffer is given (dma_limit), as past some 11 million pixels; or the
+; window shown is not of whole chroma samples, as nv12col's are.
+(def hevc_clip_size_why ((r HevcRecord)) (list int)
+  (if (gt (pages_for (.coeffs (hevc_sizes (.coded_w r) (.coded_h r)))) (dma_limit)) "a clip's picture is too large for the decoder's buffers"
+      (eq (bit_and (bit_or (bit_or (.shown_x r) (.shown_y r)) (bit_or (.shown_w r) (.shown_h r))) 1) 1)
+      "a shown window whose place or size is odd"
+      ""))
+
+; The clip opened on the pool there is, or on one of pages.
+(def hevc_clips_opened_on ((s HevcClips) (pid int) (o ClipOpen) (rec HevcRecord) (record bytes) (pages (list int))) HevcClipStep
+  (let m (.max_dec_pics (.sps (.stream rec)))
+    (match (if (is_empty (.outs (.hold (.flow s)))) (hevc_flow_new m pages) (hevc_flow_again (.flow s) m (.next s)))
+      ((Err why) (hevc_clips_no s why))
+      ((Ok flow)
+        (let c (HevcClip pid (.clip o) (.port o) rec record (mul (.ipages o) (page_size)) -1 0 (nil HevcItem) (nil HevcHeld)
+                         true 0 (HevcSnap 0 0 0 0) (HevcSnap 0 0 0 0) false false false)
+          (HevcClipStep (HevcClips pid (.clip o) (cons c (.clips s)) flow (.next s)) "ok" (nil HevcClipAct)))))))
+
+; The pool given up, its pages to be unmapped, so that the next clip opens
+; on another: the same clips if one is not over, a picture is live, or the
+; decoder was given up, as something may then still reach the pages.
+(def hevc_clips_unpooled ((s HevcClips)) HevcClips
+  (if (or (.lost (.hold (.flow s))) (or (hevc_clips_undrained (.clips s)) (gt (hevc_clips_live (.clips s)) 0))) s
+      (.flow s (.flow (hevc_clips_new)))))
+
+; ----------------------------------------------------------------- frame
+
+; Frame f queued for client pid at time now. taken is whether its ID is a
+; buffer of the driver's already.
+(def hevc_clips_framed ((s HevcClips) (pid int) (f ClipFrame) (taken bool) (now int)) HevcClipStep
+  (match (hevc_clip_of (.clips s) pid (.clip f))
+    ((None) (hevc_clips_no s "a clip that is not this client's open one"))
+    ((Some c)
+      (if (not (.open c)) (hevc_clips_no s "a clip that is not this client's open one")
+          (ge (.frame f) (.count (.rec c))) (hevc_clips_no s "a frame outside the record")
+          (let (r (hevc_record_frame (.bytes c) (.frame f))
+                held (if (hevc_is_idr r) (nil HevcHeld) (.held c))
+                why (hevc_clip_frame_why s c f r held taken))
+            (if (is_empty why) (hevc_clips_frame_queued s c f r held now) (hevc_clips_no s why)))))))
+
+; Why frame f of clip c, r in its record, can't be queued, or empty; held
+; is the pictures it may refer to. It is the frame after the last queued,
+; or an IDR further on, which refers to none before it.
+(def hevc_clip_frame_why ((s HevcClips) (c HevcClip) (f ClipFrame) (r HevcRecFrame) (held (list HevcHeld)) (taken bool)) (list int)
+  (if (not (or (eq (.frame f) (add (.frame c) 1)) (and (hevc_is_idr r) (gt (.frame f) (.frame c))))) "a frame out of order"
+      (let why (hevc_clip_record_why c (.frame f) r held)
+        (if (not (is_empty why)) why
+            (gt (.off f) (sub (.area c) (.au_len r))) "a frame's bytes end past the input area"
+            (hevc_items_overlap (.items c) (.done (.told c)) (.off f) (.au_len r)) "bytes that overlap those of a frame not ended"
+            (or taken (hevc_clips_uses s (.id f))) "an id of a buffer or a live frame"
+            (ge (.serial c) (clip_last)) "a serial past 4294967295"
+            ""))))
+
+; hevc_frame_why of frame n, r, of clip c: its bytes and its order count
+; follow those of the frame before it in the record.
+(def hevc_clip_record_why ((c HevcClip) (n int) (r HevcRecFrame) (held (list HevcHeld))) (list int)
+  (if (eq n 0) (hevc_frame_why (.rec c) r n 0 held 0)
+      (let b (hevc_record_frame (.bytes c) (sub n 1))
+        (hevc_frame_why (.rec c) r n (add (.au b) (.au_len b)) held (.poc b)))))
+
+; Whether len bytes at off are among those of one of items past done.
+(def hevc_items_overlap ((items (list HevcItem)) (done int) (off int) (len int)) bool
+  (if (is_empty items) false
+      (let it (head items)
+        (if (and (gt (.serial it) done) (and (lt off (add (.off it) (.len it))) (lt (.off it) (add off len)))) true
+            (hevc_items_overlap (tail items) done off len)))))
+
+; Frame f given to the scheduler; or full, with nothing changed, if it
+; has all it can hold, or if the client is still to be told of a frame 32
+; serials back, that it ended or is not live, as a notice's bits go no
+; further back.
+(def hevc_clips_frame_queued ((s HevcClips) (c HevcClip) (f ClipFrame) (r HevcRecFrame) (held (list HevcHeld)) (now int)) HevcClipStep
+  (let (driver (.next s)
+        serial (add (.serial c) 1)
+        oldest (hevc_items_oldest (.items c) (.told c) serial))
+    (if (ge (sub serial oldest) 32) (HevcClipStep s "full" (nil HevcClipAct))
+        (match (hevc_flow_queued (.flow s) (HevcFrame driver (hevc_is_idr r) (hevc_ref_ids (.refs r) held)) (.slot r) now)
+          ((HevcFlowed flow acts)
+            (if (hevc_is_full acts) (HevcClipStep s "full" (nil HevcClipAct))
+                (let (items (append (.items c) (cons (HevcItem serial driver (.id f) (.off f) (.au_len r) false false false) (nil HevcItem)))
+                      c2 (.held (.items (.serial (.frame c (.frame f)) serial) items) (hevc_hold held (HevcHeld (.slot r) (.poc r) driver))))
+                  (hevc_clips_after (.next (.clips s (cons c2 (tail (.clips s)))) (add driver 1))
+                                    (append "ok " (digits serial)) (HevcFlowed flow acts)))))))))
+
+; The serial of the first of items whose ID is in use, or else else.
+(def hevc_items_oldest ((items (list HevcItem)) (told HevcSnap) (else int)) int
+  (if (is_empty items) else
+      (hevc_item_used (head items) told) (.serial (head items))
+      (hevc_items_oldest (tail items) told else)))
+
+; ---------------------------------------------------------- other events
+
+; Client pid's clip closed at time now.
+(def hevc_clips_closed ((s HevcClips) (pid int) (clip int) (now int)) HevcClipStep
+  (match (hevc_clip_of (.clips s) pid clip)
+    ((None) (hevc_clips_no s "a clip that is not this client's"))
+    ((Some c) (if (.open c) (hevc_clips_after s "ok" (hevc_flow_closed (.flow s) now)) (hevc_clips_no s "a clip closed already")))))
+
+; The driver woken, time now read and then the latches, as seen
+; (hevc_flow_woken).
+(def hevc_clips_woken ((s HevcClips) (seen HevcSeen) (now int)) HevcClipStep
+  (hevc_clips_after s "" (hevc_flow_woken (.flow s) seen now)))
+
+; The release of the output buffer at pages told, at time now.
+(def hevc_clips_released ((s HevcClips) (pages int) (now int)) HevcClipStep
+  (hevc_clips_after s "" (hevc_flow_released (.flow s) pages now)))
+
+; The driver's numbers of the frames a screen of client pid shows, whose
+; layers' IDs but those of buffers are ids, or why it may not show them.
+; Each is decoded and live; one the last screen let go is not, once its
+; clip is closed (hevc_hold_shows). At most one is the open clip's and
+; one a closed clip's; one on two layers counts once.
+(def hevc_clips_screen ((s HevcClips) (pid int) (ids (list int))) (Result (list int) (list int))
+  (hevc_screen_from s pid ids (nil int) false false))
+
+; The same of the rest of a screen's ids, after frames: open and closed
+; are whether one of them is the open clip's, and a closed one's.
+(def hevc_screen_from ((s HevcClips) (pid int) (ids (list int)) (frames (list int)) (open bool) (closed bool)) (Result (list int) (list int))
+  (if (is_empty ids) ((Ok (list int) (list int)) (rev frames))
+      (match (hevc_clips_find (.clips s) (head ids))
+        ((None) ((Err (list int) (list int)) "a frame not decoded, failed or no longer live"))
+        ((Some f)
+          (let (c (.clip f)
+                it (.item f))
+            (if (or (.silent c) (not (eq (.pid c) pid))) ((Err (list int) (list int)) "another client's frame")
+                (not (and (.live it) (hevc_hold_shows (.hold (.flow s)) (.driver it))))
+                ((Err (list int) (list int)) "a frame not decoded, failed or no longer live")
+                (any_eq (.driver it) frames) (hevc_screen_from s pid (tail ids) frames open closed)
+                (and (.open c) open) ((Err (list int) (list int)) "more than one frame of the open clip")
+                (and (not (.open c)) closed) ((Err (list int) (list int)) "more than one frame of closed clips")
+                (hevc_screen_from s pid (tail ids) (cons (.driver it) frames) (or open (.open c)) (or closed (not (.open c))))))))))
+
+; A screen of client pid accepted at time now, ids as hevc_clips_screen
+; takes them: none for one that shows no clip.
+(def hevc_clips_accepted ((s HevcClips) (pid int) (ids (list int)) (now int)) HevcClipStep
+  (match (hevc_clips_screen s pid ids)
+    ((Err why) (hevc_clips_no s why))
+    ((Ok frames) (hevc_clips_after s "ok" (hevc_flow_accepted (.flow s) frames now)))))
+
+; An end of frame: each notice whose port was full sent again.
+(def hevc_clips_eof ((s HevcClips)) HevcClipStep
+  (hevc_clips_settled (.clips s (hevc_clips_emptied (.clips s))) "" (nil HevcClipAct)))
+
+; cs with no port full.
+(def hevc_clips_emptied ((cs (list HevcClip))) (list HevcClip)
+  (if (is_empty cs) cs (cons (.full (head cs) false) (hevc_clips_emptied (tail cs)))))
+
+; The notice of client pid's clip went; and its port was full.
+(def hevc_clips_sent ((s HevcClips) (pid int) (clip int)) HevcClips
+  (.clips s (hevc_clips_kept (hevc_clips_told (.clips s) pid clip false))))
+(def hevc_clips_full ((s HevcClips) (pid int) (clip int)) HevcClips
+  (.clips s (hevc_clips_told (.clips s) pid clip true)))
+
+; cs with that clip's notice gone, or waiting if full.
+(def hevc_clips_told ((cs (list HevcClip)) (pid int) (clip int) (full bool)) (list HevcClip)
+  (if (is_empty cs) cs
+      (hevc_clip_is (head cs) pid clip)
+      (let c (head cs) (cons (if full (.full c true) (.pending (.told c (.snap c)) false)) (tail cs)))
+      (cons (head cs) (hevc_clips_told (tail cs) pid clip full))))
+
+; Client pid gone at time now: its open clip is closed, and none of its
+; clips sends another notice.
+(def hevc_clips_gone ((s HevcClips) (pid int) (now int)) HevcClipStep
+  (let (open (match (hevc_clips_open s) ((None) false) ((Some c) (eq (.pid c) pid)))
+        s2 (.clips s (hevc_clips_silent (.clips s) pid))
+        s3 (if (eq (.pid s2) pid) (.last (.pid s2 0) 0) s2))
+    (if open (hevc_clips_after s3 "" (hevc_flow_closed (.flow s3) now)) (hevc_clips_settled s3 "" (nil HevcClipAct)))))
+
+; cs with client pid's silent.
+(def hevc_clips_silent ((cs (list HevcClip)) (pid int)) (list HevcClip)
+  (if (is_empty cs) cs
+      (cons (if (eq (.pid (head cs)) pid) (.silent (head cs) true) (head cs)) (hevc_clips_silent (tail cs) pid))))
+
+; ------------------------------------------------------- after an event
+
+; s after its flow became that of st, with reply: each action applied to
+; the frames, then each clip told (hevc_clips_settled). The open clip is
+; no longer so once the flow is closed, or the decoder given up, which
+; closes it: its frame on the screen may stay, but not come back. Its
+; input area is unmapped before a notice says so.
+(def hevc_clips_after ((s HevcClips) (reply (list int)) (st HevcFlowed)) HevcClipStep
+  (match st
+    ((HevcFlowed flow acts)
+      (let (open (match (hevc_clips_open s) ((None) false) ((Some c) true))
+            hold (if (and open (.lost (.hold flow))) (hevc_hold_closed (.hold flow)) (.hold flow))
+            over (and open (.closed hold))
+            cs (hevc_clips_acted (if over (cons (.open (head (.clips s)) false) (tail (.clips s))) (.clips s)) acts))
+        (hevc_clips_settled (.clips (.flow s (.hold flow hold)) cs) reply
+                            (append (hevc_clip_acts acts) (if over (cons (HevcClipUnmap) (nil HevcClipAct)) (nil HevcClipAct))))))))
+
+; The scheduler's actions as the driver's.
+(def hevc_clip_acts ((acts (list HevcAct))) (list HevcClipAct)
+  (if (is_empty acts) (nil HevcClipAct) (cons (HevcClipSched (head acts)) (hevc_clip_acts (tail acts)))))
+
+; cs after each of acts.
+(def hevc_clips_acted ((cs (list HevcClip)) (acts (list HevcAct))) (list HevcClip)
+  (if (is_empty acts) cs
+      (hevc_clips_acted
+        (match (head acts)
+          ((HevcDecoded f) (hevc_clips_ended cs f false))
+          ((HevcFailed f why) (hevc_clips_ended cs f true))
+          ((HevcDropped f) (hevc_clips_ended cs f true))
+          ((HevcDrained) (hevc_clips_over cs 1))
+          ((HevcStuck) (hevc_clips_over cs 2))
+          ((HevcStartP1 k f) cs) ((HevcStartP2 k f) cs) ((HevcFull f) cs) ((HevcStray p) cs))
+        (tail acts))))
+
+; cs with STATE state for each that was at 0.
+(def hevc_clips_over ((cs (list HevcClip)) (state int)) (list HevcClip)
+  (if (is_empty cs) cs
+      (cons (if (eq (.state (head cs)) 0) (.state (head cs) state) (head cs)) (hevc_clips_over (tail cs) state))))
+
+; cs with the driver's frame f ended, with a picture unless failed.
+(def hevc_clips_ended ((cs (list HevcClip)) (f int) (failed bool)) (list HevcClip)
+  (if (is_empty cs) cs
+      (cons (.items (head cs) (hevc_items_ended (.items (head cs)) f failed)) (hevc_clips_ended (tail cs) f failed))))
+
+; items with the driver's frame f ended.
+(def hevc_items_ended ((items (list HevcItem)) (f int) (failed bool)) (list HevcItem)
+  (if (is_empty items) items
+      (eq (.driver (head items)) f) (cons (.failed (.ended (head items) true) failed) (tail items))
+      (cons (head items) (hevc_items_ended (tail items) f failed))))
+
+; s with each clip's pictures live as the holds now have them and its
+; snapshot made again, then acts, then a send of each notice pending, the
+; oldest clip's first; and the clips done with forgotten.
+(def hevc_clips_settled ((s HevcClips) (reply (list int)) (acts (list HevcClipAct))) HevcClipStep
+  (let cs (hevc_clips_synced (.clips s) (.hold (.flow s)))
+    (HevcClipStep (.clips s (hevc_clips_kept cs)) reply (append acts (hevc_clips_sends cs (nil HevcClipAct))))))
+
+; Each of cs brought up to date with holds h.
+(def hevc_clips_synced ((cs (list HevcClip)) (h HevcHold)) (list HevcClip)
+  (if (is_empty cs) cs (cons (hevc_clip_synced (head cs) h) (hevc_clips_synced (tail cs) h))))
+
+; Clip c with its pictures live as h has them, its snapshot made again,
+; pending if it changed, and without the frames no notice can name again.
+; A client gone knows as much as it ever will, so its frames wait for no
+; notice.
+(def hevc_clip_synced ((c HevcClip) (h HevcHold)) HevcClip
+  (let (items (hevc_items_synced (.items c) h)
+        done (hevc_items_done items (.done (.snap c)))
+        snap (HevcSnap done (hevc_items_bits hevc_item_failed items done 0) (hevc_items_bits hevc_item_live items done 0) (.state c))
+        told (if (.silent c) snap (.told c))
+        pending (or (.pending c) (not (eq snap (.snap c)))))
+    (.pending (.told (.snap (.items c (hevc_items_trimmed items (.done told))) snap) told) pending)))
+
+; items, each with a picture live if its buffer waits to be shown or is
+; the HVS's.
+(def hevc_items_synced ((items (list HevcItem)) (h HevcHold)) (list HevcItem)
+  (if (is_empty items) items
+      (let (it (head items)
+            k (hevc_hold_out h (.driver it))
+            live (if (or (lt k 0) (or (.failed it) (not (.ended it)))) false
+                     (or (.queue (nth (.outs h) k)) (.hvs (nth (.outs h) k)))))
+        (cons (.live it live) (hevc_items_synced (tail items) h)))))
+
+; DONE: the last serial with every one up to it ended, done or later.
+(def hevc_items_done ((items (list HevcItem)) (done int)) int
+  (if (is_empty items) done
+      (le (.serial (head items)) done) (hevc_items_done (tail items) done)
+      (.ended (head items)) (hevc_items_done (tail items) (.serial (head items)))
+      done))
+
+; Bits with bit i set if is is so of serial done - i, 32 of them.
+(def hevc_items_bits ((is (fn (HevcItem) bool)) (items (list HevcItem)) (done int) (bits int)) int
+  (if (is_empty items) bits
+      (let i (sub done (.serial (head items)))
+        (hevc_items_bits is (tail items) done (if (and (and (ge i 0) (lt i 32)) (is (head items))) (bit_or bits (bit_shl 1 i)) bits)))))
+
+; Whether a frame ended with no picture, and whether its picture is live,
+; as hevc_items_bits takes them.
+(def hevc_item_failed ((it HevcItem)) bool (.failed it))
+(def hevc_item_live ((it HevcItem)) bool (.live it))
+
+; items without those 32 or more serials before done, the DONE last told,
+; past every bit. None of them is in use, as no frame is queued 32 past
+; one that is.
+(def hevc_items_trimmed ((items (list HevcItem)) (done int)) (list HevcItem)
+  (if (is_empty items) items
+      (le (.serial (head items)) (sub done 32)) (hevc_items_trimmed (tail items) done)
+      items))
+
+; A send of each notice of cs that waits for no port, the last of them
+; first, before acc.
+(def hevc_clips_sends ((cs (list HevcClip)) (acc (list HevcClipAct))) (list HevcClipAct)
+  (if (is_empty cs) acc
+      (let c (head cs)
+        (hevc_clips_sends (tail cs)
+          (if (and (.pending c) (not (or (.full c) (.silent c))))
+              (cons (HevcClipSend (.pid c) (.clip c) (.port c) (hevc_clip_notice c)) acc)
+              acc)))))
+
+; Clip c's notice, as its snapshot is.
+(def hevc_clip_notice ((c HevcClip)) (list int)
+  (let n (.snap c) (clip_notice (.pid c) (.clip c) (.done n) (.failed n) (.live n) (.state n))))
+
+; cs without those done with: over, no picture live, and the last notice
+; gone or its client.
+(def hevc_clips_kept ((cs (list HevcClip))) (list HevcClip)
+  (if (is_empty cs) cs
+      (let c (head cs)
+        (if (and (and (not (eq (.state c) 0)) (eq (.live (.snap c)) 0)) (or (.silent c) (not (.pending c))))
+            (hevc_clips_kept (tail cs))
+            (cons c (hevc_clips_kept (tail cs)))))))

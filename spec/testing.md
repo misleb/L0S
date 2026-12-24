@@ -200,6 +200,19 @@ and pins how much of a work buffer is said to be used. The decoder itself
 is a board's to try, with `hevc-check` ([The HEVC
 decoder](pi5.md#the-hevc-decoder)).
 
+`display_clip_test.l0` pins what each of a clip's requests is read as and
+refused for, at the bounds, and its notice's bytes, which
+`display_test.l0` reads. `hevc_clip_test.l0` writes the events of the
+clips a driver keeps as a line of words, and pins the reply to each and
+what the driver is to do: every refusal, which changes nothing; a full
+port's notice sent again; a clip closed, given up, or its client gone,
+with frames in each phase; and two clips, and two clients, at once. A
+player that knows only replies and notices plays three clips with ports
+full and frames failing; a clip of 2,000 frames and 200 clips keep the
+lists bounded; and 300 random runs are checked at every step against a
+model that keeps every frame: no buffer given while in use, no ID called
+free that is not, and nothing left at the end.
+
 `user/sbin/fs/turns_test.l0` pins the order `fs` serves what waits on
 its port in: notices before every request, and an exited pid's
 requests dropped; a `stat` behind another pid's run of 64 KB writes

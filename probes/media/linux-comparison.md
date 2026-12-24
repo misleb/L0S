@@ -6,9 +6,9 @@ written again before it moves, and, as each part moves, what was.
 
 **Steps 3's and 5's parts are written again**: a test and a comment, then
 the buffers' sizes and the order of the writes. The six pure libraries,
-`hevc_job.l0` and `hevc_hw.l0` are in `user/lib/media/`; `hevc_clip.l0`
-and the decoder's part of `hvs-show` are still in the project they come
-from. The table under "To write again" says
+`hevc_job.l0`, `hevc_hw.l0` and, since step 6, `hevc_clip.l0` are in
+`user/lib/media/`; the decoder's part of `hvs-show` is still in the
+project it comes from. The table under "To write again" says
 what is owed and at which step.
 
 ## The rule
@@ -51,7 +51,7 @@ Three ways:
 
 | What | Where it is | Why | Step | Written again |
 |---|---|---|---|---|
-| How large the bitstream's buffer is | `hevc_job.l0`, and again in `hevc_clip.l0` | Linux's `bit_buf_size`: the same fractions of the picture and the same two limits. The hardware asks for none of them. A record gives each slice's length, so the largest can size it. | 5 | Yes: the longest slice data in the clip's record, and 64 bytes. `hevc_clip.l0` is to ask the same when it moves. |
+| How large the bitstream's buffer is | `hevc_job.l0`, and again in `hevc_clip.l0` | Linux's `bit_buf_size`: the same fractions of the picture and the same two limits. The hardware asks for none of them. A record gives each slice's length, so the largest can size it. | 5 | Yes: the longest slice data in the clip's record, and 64 bytes. `hevc_clip.l0` works out no size of it. |
 | Rounding a size up to a power of two or half as much again | the same two files | Linux's `hevc_d_round_up_size`, worked out another way but giving the same sizes. Nothing in the hardware needs it. | 5 | Yes: nothing is rounded but to whole columns and rows of 8. |
 | The least size of the two work buffers | `hevc_job.l0` | The picture's area, and a quarter of it, are where Linux starts. Ours are then four times that, which is our own. To be given a reason of their own, and to be no smaller until 0083's open question about them is settled. | 5 | Yes: twice what the coefficients take written out, and twice 24 bytes for each smallest prediction unit. A test checks that neither is smaller than before at any size. |
 | The order phase 2's registers are written in | `hevc_hw.l0`, and what goes by it in `hevc_job.l0`, the probe and the tests | The same 79 writes in the order of Linux's `phase2_claimed`. Linux's own header says the order does not matter, but for the last, which starts the phase. By address, say. | 5 | Yes: by address, the last still last. |
@@ -59,8 +59,9 @@ Three ways:
 | A test that works out a CABAC byte "as the Linux driver works it out" | `hevc_cabac_test.l0` | It restates the arithmetic of Linux's `write_prob`. The code it tests follows H.265 9.3.2.2 and is not in question. Known values, or the standard's formula written apart, do instead. | 3 | Yes: each byte is read back as the state it stands for, and compared with H.265 9.3.2.2's, worked out by division. |
 | The name `PROB_BACKUP` | a comment in `hevc_list.l0` | Linux's name for a value. Say what the write does. | 3 | Yes: the comment says what the write does. |
 
-`hevc_clip.l0`'s sizes were listed for step 3 as well. It moves with the
-protocol, at step 6, and takes `hevc_job.l0`'s then.
+`hevc_clip.l0`'s sizes were listed for step 3 as well. It moved with the
+protocol, at step 6, without them: it asks `hevc_job.l0` how large the
+coefficients are, and leaves the rest to the driver.
 
 The order of writes and the buffers' sizes are what a board run
 checks, so both are new to the Pi 5 when they move: the pattern clip is
@@ -76,7 +77,7 @@ frame was right.
 | `hevc_list.l0` | `write_bitstream`, `write_prob`, `program_slicecmds`, `pre_slice_decode`, `new_slice_segment`, `new_entry_point`, `write_slice` | The nearest of all: see "The command list's order". The code is unlike: a list built from a record, with no state. |
 | `hevc_sched.l0` | `hevc_d_hw.c`'s claims and threads | Unlike. Ours is one pure state machine. Three sets of buffers, as Linux has: one in each phase and one between. Its own. |
 | `hevc_record.l0`, `hevc_hold.l0` | none | Nothing of the kind in Linux's. Their own. |
-| `hevc_clip.l0` | none, but for the sizes | Its own, but for the sizes above. |
+| `hevc_clip.l0` | none | Its own. The sizes it had are gone. |
 | `hevc_job.l0` | `hevc_d_h265_start`, `phase1_claimed`, `phase2_claimed`, `find_slot` | The sizes and orders above. A row's bytes rounded down to 64, and the output's columns, are the hardware's. Its checks of every address before a start are its own. |
 | `hevc_hw.l0` | `hevc_d_hw.c`, `hevc_d_hw.h`, `bcm2712-iommu.c` | Addresses, bits and register offsets, which are facts. The clock is asked of the firmware directly, where Linux goes through its clock framework. The phase 2 order above. For the IOMMU see below. |
 | `hvs-show`'s `decoder.l0` | `phase1_thread`, `check_status` | The same status bits read. Linux grows a full buffer and tries again; ours fails the frame. Its own. |
