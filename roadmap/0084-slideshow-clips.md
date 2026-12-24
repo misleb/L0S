@@ -88,3 +88,7 @@ Settled:
   second. A slide came 33 ms after its time, but for one at 166 ms as the
   kernel's log was printed. Esc during a clip, twice, gave everything
   back. It looked right to the person watching.
+- 2026-12-24: an independent review of the whole. Mended, with tests: a
+  clip's first frame refused no longer ends the show, a clip begun as its
+  slide's time runs out has that time from there, and one paused behind its
+  time stays at its frame.

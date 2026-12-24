@@ -298,6 +298,9 @@ pictures.
 - **No start on a screen 4096 wide by 2160** where the driver has no
   `yuv`: a photograph's buffer there would be past the 64 MiB a process
   can share at once, and the player says so and ends.
+- **A clip of more than 65,534 frames**, 36 minutes at 30 a second, is left
+  out as it comes to be opened: its record is past the 4 MiB the display
+  protocol takes.
 - **A read the file server never answers** is waited for without end, so
   the show goes no further than what it has read.
 - **A clip stands still** as the next slide fades or is pushed in over it,
