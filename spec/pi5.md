@@ -271,7 +271,9 @@ boot should check these, on the debug UART (`dmesg` repeats them):
   again (the server's path on a board is the goal's last step, roadmap
   0069)
 - `sdhci`'s lines: `sdio1`'s registers as the firmware left them, then
-  the card, its size and its interrupt; and `fs`'s, a line for each
+  the card, its size, its interrupt, its data lines and clock and how it
+  is read, `4 lines, 50000 kHz, High Speed, ADMA2 64-bit`, with why for
+  any mode it passed over; and `fs`'s, a line for each
   volume it mounts
 - `gem`'s line, its link line once a cable is in, and `inet`'s lease
   (see [The network on the Raspberry Pi 5](network.md#the-network-on-the-raspberry-pi-5))

@@ -1,7 +1,7 @@
 ; sdhci_test.l0 -- the driver's answers that need no card.
 
 ; A card of 256 MB, standard capacity, at address 0x4567.
-(def card () Card (Card 17767 false 524288))
+(def card () Card (Card 17767 false 524288 "cid1"))
 
 (def test_info () int
   (check_str "sectors of 512" (info_of (card)) "disk 524288 512"))
@@ -14,12 +14,12 @@
 
 (def test_card_line () int
   (add (check_str "standard" (card_line (card)) "an SD card of 268.4 MB, 524288 sectors")
-       (check_str "high" (card_line (Card 1 true 8388608)) "an SDHC card of 4.3 GB, 8388608 sectors")))
+       (check_str "high" (card_line (Card 1 true 8388608 "cid2")) "an SDHC card of 4.3 GB, 8388608 sectors")))
 
 ; A request for a disk no slot has is refused, as is one naming none.
 (def test_no_such_disk () int
-  (add (check_str "none named" (answer (nil SdSlot) "info") "error: no disk named")
-       (check_str "another" (answer (nil SdSlot) "disk3 info") "error: no disk disk3")))
+  (add (check_str "none named" (.body (answer (nil SdSlot) "info")) "error: no disk named")
+       (check_str "another" (.body (answer (nil SdSlot) "disk3 info")) "error: no disk disk3")))
 
 ; Under an operating system it is started with no arguments: usage.
 (def test_usage () int
@@ -27,7 +27,7 @@
 
 ; Under an operating system there is no pci server.
 (def test_no_pci () int
-  (check_int "fails" (from_pci) 1))
+  (check_int "fails" (from_pci (default_options)) 1))
 
 ; A slot's line ends with how it waits.
 (def test_wait_text () int
@@ -45,9 +45,139 @@
 
 ; Under an operating system there is no sdio1: said, and no failure.
 (def test_no_sdio1 () int
-  (check_int "no failure" (from_pi5) 0))
+  (check_int "no failure" (from_pi5 (default_options)) 0))
 
 ; sdio1's line: the firmware's words in hex, eight digits each.
 (def test_sdio1_line () int
   (check_str "the controller" (sdio1_line 4098 51200 33488896 0 2)
     "sdio1 at 0x1000fff000, irq 305, version 0x1002, caps 0x0000c800, present 0x01ff0000, cfg ctrl 0x00000000 pins 0x00000002"))
+
+; A malformed sector cannot wrap around the signed request bounds.
+(def test_sector_overflow () int
+  (check_str "too far" (move_refusal (card) 9223372036854775807 2) "past the end of the disk"))
+
+; The board test options may all be combined in any order.
+(def test_test_options () int
+  (let options (read_options (split_spaces "pio slow ro") (default_options))
+    (check_true "independent switches" (eq options (Some (SdOptions false true true))))))
+
+; Each switch changes only its own setting.
+(def test_individual_options () int
+  (let defaults (default_options)
+    (add (check_true "slow" (eq (read_options (split_spaces "slow") defaults) (Some (SdOptions true false true))))
+      (add (check_true "pio" (eq (read_options (split_spaces "pio") defaults) (Some (SdOptions false false false))))
+        (check_true "ro" (eq (read_options (split_spaces "ro") defaults) (Some (SdOptions true true false))))))))
+
+; Unknown words are refused even after a recognized option.
+(def test_unknown_option () int
+  (check_true "unknown" (eq (read_options (split_spaces "slow quick") (default_options)) ((None SdOptions)))))
+
+; A slot for request and fallback tests. Its region handles are placeholders.
+(def sample_slot () SdSlot
+  (SdSlot (IoRegion 0) "disk0" (card) (Polled) 200 (CardBus 4 (HighSpeed) "")
+    (ReadAdma (Adma32) (IoRegion 0) 4096 8192 (IoRegion 0) 8192 (array_new 1 12288)) false true))
+
+; The simulated reset and readback restored four lines at Default Speed.
+(def recovery_wide ((r IoRegion) (mhz int) (c Card) (bus CardBus)) (Result SelectedCard (list int))
+  ((Ok SelectedCard (list int)) (SelectedCard (.rca c 1) (CardBus 4 (DefaultSpeed) "High Speed check failed"))))
+
+; The simulated card needed another reset to restore the default width.
+(def recovery_narrow ((r IoRegion) (mhz int) (c Card) (bus CardBus)) (Result SelectedCard (list int))
+  ((Ok SelectedCard (list int)) (SelectedCard (.rca c 2) (default_bus "four-line recovery failed"))))
+
+; A simulated recovery that fails.
+(def recovery_failed ((r IoRegion) (mhz int) (c Card) (bus CardBus)) (Result SelectedCard (list int))
+  ((Err SelectedCard (list int)) "the card never became ready"))
+
+; A pre-launch failure leaves the slot able to retry by PIO.
+(def test_safe_retry_before_launch () int
+  (let slot (fallback_slot (sample_slot) "cannot sync the ADMA2 pages" false recovery_failed)
+    (add (check_true "still online" (.online slot))
+      (add (check_str "uses PIO" (dma_text (.read_dma slot)) "PIO (cannot sync the ADMA2 pages)")
+        (check_str "no transfer started" (bus_text (.base slot) (.bus slot)) "4 lines, 50000 kHz, High Speed")))))
+
+; A timeout can be retried by PIO once reset and card recovery finish.
+(def test_retry_after_reset () int
+  (let slot (fallback_slot (sample_slot) "ADMA2 completion timed out" true recovery_wide)
+    (add (check_int "reset RCA" (.rca (.card slot)) 1)
+      (add (check_str "uses PIO" (dma_text (.read_dma slot)) "PIO (ADMA2 completion timed out)")
+        (check_str "actual recovered mode" (bus_text (.base slot) (.bus slot))
+          "4 lines, 25000 kHz, Default Speed (High Speed check failed)")))))
+
+; A failed width restoration publishes the card from the final reset.
+(def test_retry_after_second_reset () int
+  (let slot (fallback_slot (sample_slot) "ADMA2 completion timed out" true recovery_narrow)
+    (add (check_true "still online" (.online slot))
+      (add (check_int "final RCA" (.rca (.card slot)) 2)
+        (check_str "actual recovered mode" (bus_text (.base slot) (.bus slot))
+          "1 line, 25000 kHz, Default Speed (four-line recovery failed)")))))
+
+; A PIO transfer error can update the mode for the next request.
+(def test_pio_recovered_slot () int
+  (let (before (sample_slot)
+        after (recovered_slot before (recovery_narrow (.regs before) (.base before) (.card before) (.bus before))))
+    (add (check_true "DMA allocation retained" (eq (.read_dma after) (.read_dma before)))
+      (check_int "now on one line" (.lines (.bus after)) 1))))
+
+; A reset that never completes leaves the private pages owned and the slot offline.
+(def test_unconfirmed_reset () int
+  (let (original (sample_slot)
+        slot (fallback_slot original "ADMA2 completion timed out" true recovery_failed)
+        req (requested slot "read" (cons 0 (cons 1 (cons 0 (nil int))))))
+    (add (check_true "retains DMA allocation" (eq (.read_dma slot) (.read_dma original)))
+      (check_str "refuses further reads" (.reply req) "error: the card could not be recovered"))))
+
+; Read-only is advertised and enforced before the shared buffer is opened.
+(def test_read_only_slot () int
+  (let (slot (.ro (sample_slot) true)
+        info (requested slot "info" (nil int))
+        write (requested slot "write" (cons 0 (cons 1 (cons 0 (nil int))))))
+    (add (check_str "reports ro" (.reply info) (append (info_of (.card slot)) " ro"))
+      (check_str "write refused" (.reply write) "error: the disk is read-only"))))
+
+; The simulated write recovery reset publishes a fresh RCA.
+(def reset_after_write ((r IoRegion) (mhz int) (c Card) (bus CardBus) (dma ReadDma)) (Result SelectedCard (list int))
+  (recovery_narrow r mhz c bus))
+
+; RCV (6 << 9) needs CMD12. PRG (7 << 9) needs time. Only TRAN with
+; READY_FOR_DATA (4 << 9 | 1 << 8) and DAT0 high permits the reset.
+(def test_failed_write_busy_then_free () int
+  (let (action (write_recovery_action 2304 true 3 4)
+        reply (failed_pio_reply (sample_slot) "write failed" (eq action (WriteReady)) reset_after_write))
+    (add (check_true "stop the receive state" (eq (write_recovery_action 3072 false 1 4) (StopWrite)))
+      (add (check_true "wait while programming" (eq (write_recovery_action 3584 false 2 4) (WaitWrite)))
+        (check_int "reset after ready" (.rca (.card (.slot reply))) 2)))))
+
+; The stop's answer after a write: PRG with no error, or with
+; OUT_OF_RANGE, is good; a general error, 19, is not.
+(def test_stop_ok () int
+  (add (check_true "programming" (stop_ok 3584))
+    (add (check_true "past the last block" (stop_ok 2147487232))
+      (check_bool "a write error" (stop_ok 527872) false))))
+
+; After a write the card's status says how it went: TRAN and ready, put
+; down; an error bit, here a general one, 19, lost; PRG, waited for, but
+; not past the deadline.
+(def test_write_outcome () int
+  (add (check_true "kept" (eq (write_outcome 2304 1 4) (WriteKept)))
+    (add (check_true "lost" (eq (write_outcome 526592 1 4) (WriteLost "the card reports that the write failed")))
+      (add (check_true "busy" (eq (write_outcome 3584 1 4) (WriteBusy)))
+        (check_true "too long" (eq (write_outcome 3584 4 4) (WriteLost "the card did not finish the write")))))))
+
+; A ready bit while DAT0 is still low cannot allow a reset. Reaching the
+; deadline takes the slot offline without invoking the reset callback.
+(def test_failed_write_stays_busy () int
+  (let (before (sample_slot)
+        action (write_recovery_action 3584 false 4 4)
+        reply (failed_pio_reply before "write failed" (eq action (WriteReady)) reset_after_write))
+    (add (check_true "low DAT0 still busy" (eq (write_recovery_action 2304 false 3 4) (WaitWrite)))
+      (add (check_bool "offline" (.online (.slot reply)) false)
+        (check_int "no reset" (.rca (.card (.slot reply))) (.rca (.card before)))))))
+
+; A write that failed with the card already idle needs no stop or wait.
+(def test_failed_write_already_free () int
+  (let (action (write_recovery_action 2304 true 1 4)
+        reply (failed_pio_reply (sample_slot) "write failed" (eq action (WriteReady)) reset_after_write))
+    (add (check_true "already ready" (eq action (WriteReady)))
+      (add (check_int "reset" (.rca (.card (.slot reply))) 2)
+        (check_str "original write failure" (.reply reply) "error: write failed")))))

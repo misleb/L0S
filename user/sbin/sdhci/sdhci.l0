@@ -13,12 +13,11 @@
 ; It brings each card up as the specifications say (sd.l0): reset, a
 ; slow clock, CMD0, CMD8, ACMD41 until the card is ready, CMD2, CMD3 for
 ; its address, CMD9 for its size, CMD7 to select it, then the card's
-; default speed. A slot with no card, or a card that does not come up,
-; is said so and served by nothing. Blocks move by the controller's
-; buffer, a word at a time, between the card and the client's pages,
-; which the driver opens as a region for the request and closes after:
-; no DMA, so it needs neither the device's view of memory nor, on a
-; board whose DMA does not see the caches, their cleaning. Serving, it
+; default speed on one line. It probes four lines and High Speed at
+; 3.3 V unless started with slow. When ADMA2
+; is available, reads use the driver's own DMA pages and then copy to
+; the client. Writes move through the controller's buffer a word at a
+; time. The client shares its pages for the request. Serving, it
 ; waits for a command or a block that is not done at once by the
 ; controller's interrupt, an MSI it asks pcie for or else its INTx
 ; line, bound to a port of
@@ -33,28 +32,51 @@
 ; controller, standard with DMA, as QEMU's is: 0x080501.
 (def sdhci_class () int 525569)
 
+; Per-driver controls for comparing reads and protecting a test card.
+(data SdOptions (SdOptions (dma bool) (ro bool) (slow bool)))
+
+; Use ADMA2 when available and serve the cards read-write.
+(def default_options () SdOptions (SdOptions true false false))
+
 ; Where the hosts are, from the arguments, and each card brought up.
 (def sdhci () int
-  (if (eq (args) (cons "pci" (nil (list int))))
-      (from_pci)
-      (eq (args) (cons "pi5" (nil (list int))))
-      (from_pi5)
-      (complain "usage: sdhci pci | pi5")))
+  (let argv (args)
+    (if (is_empty argv)
+        (sd_usage)
+        (match (read_options (tail argv) (default_options))
+          ((None) (sd_usage))
+          ((Some opt)
+            (if (eq (head argv) "pci") (from_pci opt)
+                (eq (head argv) "pi5") (from_pi5 opt)
+                (sd_usage)))))))
+
+; The accepted command line.
+(def sd_usage () int (complain "usage: sdhci pci|pi5 [slow] [pio] [ro]"))
+
+; Parse the remaining argument words.
+(def read_options ((words (list (list int))) (o SdOptions)) (Option SdOptions)
+  (if (is_empty words)
+      (Some o)
+      (let w (head words)
+        (if (eq w "pio") (read_options (tail words) (.dma o false))
+            (eq w "ro") (read_options (tail words) (.ro o true))
+            (eq w "slow") (read_options (tail words) (.slow o true))
+            ((None SdOptions))))))
 
 ; Every SD host controller the pci server knows of, its card brought up
 ; and served; none is no failure.
-(def from_pci () int
+(def from_pci ((opt SdOptions)) int
   (match (pci_find (sdhci_class))
     ((Err why) (complain why))
     ((Ok fs)
       (if (is_empty fs)
           (info_as "sdhci" "no SD host controller on the bus")
-          (slots_up fs (nil SdSlot))))))
+          (slots_up fs opt (nil SdSlot))))))
 
 ; The Pi 5's sdio1 opened, said on the serial line, its card detect
 ; pointed at the slot, and its card brought up and served; no region
 ; there, as on any other board, is no failure.
-(def from_pi5 () int
+(def from_pi5 ((opt SdOptions)) int
   (match (open_region (sdio1_base) (sdio1_bytes))
     ((IoRegionFailed fault why) (info_as "sdhci" (append "no sdio1 on this board: " why)))
     ((IoRegionOpened r)
@@ -63,9 +85,12 @@
                                            (region_get32 r (cfg_pin_sel))))
             p (region_set32 r (cfg_pin_sel) (pin_sel_card (region_get32 r (cfg_pin_sel))))
             s (settled r 100))
-        (match (card_up r (sdio1_base_mhz))
-          ((Err why) (info_as "sdhci" (append why (append ", present 0x" (hex_digits (region_get32 r (reg_present)) 8)))))
-          ((Ok c) (serving (cons (SdSlot r "" c (wait_for (sdio1_irq))) (nil SdSlot)))))))))
+        (match (select_slot r (sdio1_irq) (sdio1_base_mhz) opt)
+          ((Err why)
+            (let (w (info_as "sdhci" (append why (append ", present 0x" (hex_digits (region_get32 r (reg_present)) 8))))
+                  z (close_region r))
+              w))
+          ((Ok slot) (serving (cons slot (nil SdSlot)))))))))
 
 ; Whether Present State says the card detect is stable within tries
 ; milliseconds, as it is once debounced after the pin is chosen.
@@ -89,29 +114,59 @@
 ; ----------------------------------------------------------------- slots
 
 ; A card, as the driver holds it: its relative address, whether it is
-; high-capacity, addressed by block, and its sectors.
-(data Card (Card int bool int))
+; high-capacity, addressed by block, its sectors, and its CID, its own
+; among all cards, in the response's four words.
+(data Card (Card (rca int) (high bool) (sectors int) (cid (list int))))
 
 ; How a slot waits for its controller: by polling; or by interrupt irq,
 ; bound to port.
 (data Wait (Polled) (Waits int int))
 
-; A slot served: its controller's registers, the disk name its card is
-; registered as, the card, and how it waits.
-(data SdSlot (SdSlot IoRegion (list int) Card Wait))
+; A served slot holds the verified bus, the request policy, and whether
+; the controller and card have both been recovered after any error.
+(data SdSlot
+  (SdSlot (regs IoRegion) (name (list int)) (card Card) (wait Wait)
+    (base int) (bus CardBus) (read_dma ReadDma) (ro bool) (online bool)))
+
+; Qualify modes using the same DMA allocation the served slot will use.
+(def select_slot ((r IoRegion) (irq int) (mhz int) (opt SdOptions)) (Result SdSlot (list int))
+  (let (caps (region_get32 r (reg_caps))
+        dma (new_read_dma caps (.dma opt)))
+    (match (select_card r mhz (.slow opt) dma)
+      ((Err why) (let z (reset_release r dma) ((Err SdSlot (list int)) why)))
+      ((Ok s)
+        (match (dma_checked r mhz s dma)
+          ((Ok s2) ((Ok SdSlot (list int)) (slot_of r irq caps mhz opt s2 dma)))
+          ((Err why)
+            (let z (reset_release r dma)
+              (match (reset_bus r mhz (.why (.bus s)))
+                ((Err why2) ((Err SdSlot (list int)) why2))
+                ((Ok s2) ((Ok SdSlot (list int)) (slot_of r irq caps mhz opt s2 (ReadPio why))))))))))))
+
+; The slot that serves card and bus s, reading as dma says.
+(def slot_of ((r IoRegion) (irq int) (caps int) (mhz int) (opt SdOptions) (s SelectedCard) (dma ReadDma)) SdSlot
+  (SdSlot r "" (.card s) (wait_for irq) (base_mhz caps mhz) (.bus s) dma (.ro opt) true))
+
+; The controller reset, and the DMA pages given back once it is; kept if
+; it is not seen to be, as it may still write them.
+(def reset_release ((r IoRegion) (dma ReadDma)) int
+  (match dma
+    ((ReadPio reason) 0)
+    ((ReadAdma mode table va bus buf data_va addrs)
+      (if (was_reset r (reset_all)) (release_read_dma dma) 0))))
 
 ; Each function's controller mapped and its card brought up, after the
 ; reversed acc; then those with cards served.
-(def slots_up ((fs (list PciFunction)) (acc (list SdSlot))) int
+(def slots_up ((fs (list PciFunction)) (opt SdOptions) (acc (list SdSlot))) int
   (if (is_empty fs)
       (serving (rev acc))
       (let f (head fs)
         (match (open_region (pci_bar_base f 0) (pci_bar_size f 0))
-          ((IoRegionFailed fault why) (let w (info_as "sdhci" (append "no controller: " why)) (slots_up (tail fs) acc)))
+          ((IoRegionFailed fault why) (let w (info_as "sdhci" (append "no controller: " why)) (slots_up (tail fs) opt acc)))
           ((IoRegionOpened r)
-            (match (let w (info_as "sdhci" (controller_line f)) (card_up r 0))
-              ((Err why) (let w (info_as "sdhci" why) (slots_up (tail fs) acc)))
-              ((Ok c) (slots_up (tail fs) (cons (SdSlot r "" c (wait_for (pci_interrupt f))) acc)))))))))
+            (match (let w (info_as "sdhci" (controller_line f)) (select_slot r (pci_interrupt f) 0 opt))
+              ((Err why) (let (w (info_as "sdhci" why) z (close_region r)) (slots_up (tail fs) opt acc)))
+              ((Ok slot) (slots_up (tail fs) opt (cons slot acc)))))))))
 
 ; How a slot with interrupt irq waits: by it, bound to a port of its
 ; own, or polled if it has none or it cannot be bound.
@@ -143,11 +198,26 @@
       (match (disk_register port)
         ((Err why) ((Err (list SdSlot) (list int)) (append "cannot register as a disk: " why)))
         ((Ok name)
-          (match (head slots)
-            ((SdSlot r n c wt)
-              (let (w (info_as "sdhci" (append name (append ": " (append (card_line c) (wait_text wt)))))
-                    a (fs_attach_disk name))
-                (registered port (tail slots) (cons (SdSlot r name c wt) acc)))))))))
+          (let (slot (.name (head slots) name)
+                w (info_as "sdhci" (slot_line slot))
+                a (fs_attach_disk name))
+            (registered port (tail slots) (cons slot acc)))))))
+
+; One line identifies the card's selected bus and data path.
+(def slot_line ((s SdSlot)) (list int)
+  (let (header (append (.name s) (append ": " (card_line (.card s))))
+        ro (if (.ro s) ", ro" ""))
+    (append header (append (wait_text (.wait s))
+      (append ", " (append (bus_text (.base s) (.bus s)) (append ", " (append (dma_text (.read_dma s)) ro))))))))
+
+; Report the actual divided clock, timing and why modes were skipped.
+(def bus_text ((base int) (bus CardBus)) (list int)
+  (let (khz (sd_clock_khz base (timing_khz (.timing bus)))
+        clock (if (gt khz 0) (append (digits khz) " kHz") "clock unknown")
+        width (if (eq (.lines bus) 4) "4 lines, " "1 line, ")
+        timing (if (eq (.timing bus) (HighSpeed)) ", High Speed" ", Default Speed")
+        why (if (is_empty (.why bus)) "" (append " (" (append (.why bus) ")"))))
+    (append width (append clock (append timing why)))))
 
 ; A controller, in words: where it is on the bus, and its registers.
 (def controller_line ((f PciFunction)) (list int)
@@ -160,7 +230,7 @@
 ; A card, in words: its size, and whether it is high-capacity.
 (def card_line ((c Card)) (list int)
   (match c
-    ((Card rca high n)
+    ((Card rca high n cid)
       (append (if high "an SDHC card of " "an SD card of ") (append (format_size (mul n 512)) (append ", " (append (digits n) " sectors")))))))
 
 ; --------------------------------------------------------------- bringing up
@@ -171,7 +241,9 @@
 (def card_up ((r IoRegion) (mhz int)) (Result Card (list int))
   (if (not (was_reset r (reset_all)))
       ((Err Card (list int)) "the controller does not come out of reset")
-      (let (p (region_set8 r (reg_power) (power_on))
+      (let (ctrl (region_set8 r (reg_host_control)
+                   (bus_control (region_get8 r (reg_host_control)) 1 (DefaultSpeed)))
+            p (region_set8 r (reg_power) (power_on))
             e (region_set32 r (reg_status_enable) 4294967295)
             g (region_set32 r (reg_signal_enable) 0)
             t (region_set8 r (reg_timeout) (timeout_max)))
@@ -182,9 +254,18 @@
             (match (identified r)
               ((Err why) ((Err Card (list int)) why))
               ((Ok c)
-                (if (clocked r (data_khz) mhz)
-                    ((Ok Card (list int)) c)
-                    ((Err Card (list int)) "the controller's clock is not stable"))))))))
+                (if (not (clocked r (data_khz) mhz))
+                    ((Err Card (list int)) "the controller's clock is not stable")
+                    (not (card_transfer_ready r c))
+                    ((Err Card (list int)) "the card did not enter transfer state after reset")
+                    ((Ok Card (list int)) c))))))))
+
+; Confirm that the selected card can accept a data command after reset.
+(def card_transfer_ready ((r IoRegion) (c Card)) bool
+  (and (free_within r (present_dat_inhibit) 1000)
+    (match (sent r (Polled) (cmd_status (.rca c)))
+      ((CmdFailed why) false)
+      ((CmdDone a b d e) (r1_ready a)))))
 
 ; Whether the reset of bits is done within 100 ms.
 (def was_reset ((r IoRegion) (bits int)) bool
@@ -248,11 +329,11 @@
 (def addressed ((r IoRegion) (high bool)) (Result Card (list int))
   (match (sent r (Polled) (cmd_all_cid))
     ((CmdFailed why) ((Err Card (list int)) (append "CMD2: " why)))
-    ((CmdDone a b c d)
+    ((CmdDone i0 i1 i2 i3)
       (match (sent r (Polled) (cmd_relative_addr))
         ((CmdFailed why) ((Err Card (list int)) (append "CMD3: " why)))
         ((CmdDone r6 f g h)
-          (let rca (rca_of r6)
+          (let (rca (rca_of r6) cid (cons i0 (cons i1 (cons i2 (cons i3 (nil int))))))
             (match (sent r (Polled) (cmd_csd rca))
               ((CmdFailed why) ((Err Card (list int)) (append "CMD9: " why)))
               ((CmdDone c0 c1 c2 c3)
@@ -260,10 +341,10 @@
                   ((CmdFailed why) ((Err Card (list int)) (append "CMD7: " why)))
                   ((CmdDone s0 s1 s2 s3)
                     (if high
-                        ((Ok Card (list int)) (Card rca high (csd_sectors c0 c1 c2 c3)))
+                        ((Ok Card (list int)) (Card rca high (csd_sectors c0 c1 c2 c3) cid))
                         (match (sent r (Polled) (cmd_blocklen))
                           ((CmdFailed why) ((Err Card (list int)) (append "CMD16: " why)))
-                          ((CmdDone b0 b1 b2 b3) ((Ok Card (list int)) (Card rca high (csd_sectors c0 c1 c2 c3))))))))))))))))
+                          ((CmdDone b0 b1 b2 b3) ((Ok Card (list int)) (Card rca high (csd_sectors c0 c1 c2 c3) cid)))))))))))))))
 
 ; --------------------------------------------------------------- commands
 
@@ -273,6 +354,11 @@
 ; c sent, once the lines it uses are free, and its completion waited for
 ; as w says: its response; or, if it failed, why, the lines reset.
 (def sent ((r IoRegion) (w Wait) (c SdCmd)) CmdAnswer
+  (sent_data r w c false))
+
+; After a write command error leave the data circuit and card clock
+; running so recovery can stop the transfer and observe programming.
+(def sent_data ((r IoRegion) (w Wait) (c SdCmd) (writing bool)) CmdAnswer
   (let lines (if (uses_data_lines c) (bit_or (present_cmd_inhibit) (present_dat_inhibit)) (present_cmd_inhibit))
     (if (not (free_within r lines 1000))
         (CmdFailed "the card's lines stay busy")
@@ -281,9 +367,9 @@
             (let (s (region_set32 r (reg_status) 4294967295)
                   a (region_set32 r (reg_argument) arg)
                   cw (region_set16 r (reg_command) (command_word c))
-                  st (status_within r w (status_command) 1000))
+                  st (pio_status r w (status_command)))
               (if (failed st)
-                  (let x (was_reset r (reset_lines)) (CmdFailed (if (eq st -1) "no answer" (status_why st))))
+                  (CmdFailed (pio_failure r writing st "no answer"))
                   (let k (region_set32 r (reg_status) (status_command))
                     (CmdDone (region_get32 r (reg_response)) (region_get32 r (add (reg_response) 4))
                              (region_get32 r (add (reg_response) 8)) (region_get32 r (add (reg_response) 12)))))))))))
@@ -296,17 +382,8 @@
       (le tries 0) false
       (let z (napped tries) (free_within r lines (sub tries 1)))))
 
-; The statuses once bits or an error are set: within tries polls; or,
-; waiting by an interrupt, read a hundred times straight, as a command
-; is done in microseconds, then waited for. -1 if neither is.
-(def status_within ((r IoRegion) (w Wait) (bits int) (tries int)) int
-  (match w
-    ((Polled) (status_polled r bits tries))
-    ((Waits irq port)
-      (let s (status_spun r bits 100)
-        (if (ge s 0) s (status_waited r irq port (bit_or bits (status_errors))))))))
-
-; status_within by polling, tries times.
+; The statuses once bits or an error are set, within tries polls, a
+; millisecond apart once the first hundred have passed; or -1.
 (def status_polled ((r IoRegion) (bits int) (tries int)) int
   (let s (region_get32 r (reg_status))
     (if (not (eq (bit_and s (bit_or bits (status_errors))) 0))
@@ -314,33 +391,14 @@
         (le tries 0) -1
         (let z (napped tries) (status_polled r bits (sub tries 1))))))
 
-; status_within read n times more at most, with no nap.
+; status_polled n times more at most, with no nap, as a command is done
+; in microseconds.
 (def status_spun ((r IoRegion) (bits int) (n int)) int
   (let s (region_get32 r (reg_status))
     (if (not (eq (bit_and s (bit_or bits (status_errors))) 0))
         s
         (le n 0) -1
         (status_spun r bits (sub n 1)))))
-
-; The statuses once one of want is set, waited for by interrupt irq on
-; port: its signals enabled for want, the statuses read again, as they
-; may have been set between; if not, its notice waited for, the signals
-; then off, so that its line falls, and the interrupt ended, before they
-; are read once more. A notice of an interrupt already gone by, from a
-; status set between enabling and reading, is passed over so. A
-; controller that never signals keeps the request waiting: a command
-; with no answer signals its timeout error.
-(def status_waited ((r IoRegion) (irq int) (port int) (want int)) int
-  (let (e (region_set32 r (reg_signal_enable) want)
-        s (region_get32 r (reg_status)))
-    (if (not (eq (bit_and s want) 0))
-        (let off (region_set32 r (reg_signal_enable) 0) s)
-        (let m (port_receive port)
-          (if (not (is_irq_notice m irq))
-              (match m ((RecvFailed) (let off (region_set32 r (reg_signal_enable) 0) -1)) ((Message from p) (status_waited r irq port want)))
-              (let (off (region_set32 r (reg_signal_enable) 0)
-                    a (irq_ack irq))
-                (status_waited r irq port want)))))))
 
 ; Whether statuses st say an error, or that none came.
 (def failed ((st int)) bool (or (lt st 0) (not (eq (bit_and st (status_errors)) 0))))
@@ -356,29 +414,135 @@
 ; says: empty, or why not.
 (def moved ((r IoRegion) (wt Wait) (c Card) (m IoRegion) (sector int) (count int) (read bool)) (list int)
   (match c
-    ((Card rca high n)
-      (let (a (region_set16 r (reg_block_size) 512)
+    ((Card rca high n cid)
+      (let (ctrl (region_set8 r (reg_host_control) (dma_control (region_get8 r (reg_host_control)) ((None AdmaMode))))
+            a (region_set16 r (reg_block_size) 512)
             b (region_set16 r (reg_block_count) count)
             t (region_set16 r (reg_transfer_mode) (transfer_mode count read)))
-        (match (sent r wt (if read (cmd_read (sd_address sector high) count) (cmd_write (sd_address sector high) count)))
+        (match (sent_data r wt (if read (cmd_read (sd_address sector high) count) (cmd_write (sd_address sector high) count)) (not read))
           ((CmdFailed why) why)
-          ((CmdDone x y z w) (blocks_moved r wt m 0 count read)))))))
+          ((CmdDone x y z w)
+            (if (r1_ok x)
+                (let why (blocks_moved r wt m 0 count read)
+                  (if (or read (not (is_empty why))) why
+                      (and (gt count 1) (not (stop_ok (region_get32 r (reg_auto_stop)))))
+                      "the card reports that the write failed"
+                      (write_confirmed r wt c (add (clock_ns) (write_wait_ns)))))
+                "the card refused the PIO transfer")))))))
+
+; Whether the card put down the blocks of a write whose transfer ended:
+; an error while it programs the last is only in the status it gives
+; after, to CMD13. Empty once it is ready again with none, or why not.
+(def write_confirmed ((r IoRegion) (wt Wait) (c Card) (deadline int)) (list int)
+  (match (sent_data r wt (cmd_status (.rca c)) true)
+    ((CmdFailed why) (append "cannot confirm the write: " why))
+    ((CmdDone status x y z)
+      (match (write_outcome status (clock_ns) deadline)
+        ((WriteKept) "")
+        ((WriteLost why) why)
+        ((WriteBusy) (let nap (sleep_ns 1000000) (write_confirmed r wt c deadline)))))))
+
+; What a write came to: put down, lost and why, or not yet known.
+(data WriteOutcome (WriteKept) (WriteLost (list int)) (WriteBusy))
+
+; The outcome a card's status after a write tells, at now of deadline.
+(def write_outcome ((status int) (now int) (deadline int)) WriteOutcome
+  (if (not (r1_ok status)) (WriteLost "the card reports that the write failed")
+      (r1_ready status) (WriteKept)
+      (ge now deadline) (WriteLost "the card did not finish the write")
+      (WriteBusy)))
 
 ; Blocks i on of count, each once the buffer is ready, then the
 ; transfer's end.
 (def blocks_moved ((r IoRegion) (wt Wait) (m IoRegion) (i int) (count int) (read bool)) (list int)
   (if (ge i count)
-      (let st (status_within r wt (status_transfer) 1000)
+      (let st (pio_status r wt (status_transfer))
         (if (failed st)
-            (let x (was_reset r (reset_lines)) (if (eq st -1) "the transfer did not end" (status_why st)))
+            (pio_failure r (not read) st "the transfer did not end")
             (let k (region_set32 r (reg_status) (status_transfer)) "")))
       (let (ready (if read (status_read_ready) (status_write_ready))
-            st (status_within r wt ready 1000))
+            st (pio_status r wt ready))
         (if (failed st)
-            (let x (was_reset r (reset_lines)) (if (eq st -1) "the buffer never became ready" (status_why st)))
+            (pio_failure r (not read) st "the buffer never became ready")
             (let (k (region_set32 r (reg_status) ready)
                   w (words_moved r m (mul i 512) 0 read))
               (blocks_moved r wt m (add i 1) count read))))))
+
+; SD Physical Layer Simplified Specification §4.6.2.2 gives a 500 ms
+; write-busy bound for SDXC. Allow four times that for each wait of a
+; transfer, and again after a failed write for the stop and outstanding
+; programming.
+(def write_wait_ns () int 2000000000)
+
+; Every wait has a deadline of its own, even when no interrupt comes, as
+; from a card taken out.
+(def pio_status ((r IoRegion) (w Wait) (bits int)) int
+  (status_timed r w bits (write_wait_ns)))
+
+; Keep the existing line reset for failed reads and ordinary commands.
+(def pio_failure ((r IoRegion) (writing bool) (status int) (timeout (list int))) (list int)
+  (let reset (if writing false (was_reset r (reset_lines)))
+    (if (eq status -1) timeout (status_why status))))
+
+; No full host reset, data-line reset or CMD0 while the card may program.
+; Clear a stuck host command circuit so CMD13 and CMD12 can get through.
+(def write_quiesced ((r IoRegion) (c Card)) bool
+  (let deadline (add (clock_ns) (write_wait_ns))
+    (and (or (eq (bit_and (region_get32 r (reg_present)) (present_cmd_inhibit)) 0)
+             (was_reset r (reset_cmd)))
+         (wait_write_quiet r c deadline))))
+
+; SD Physical Layer Simplified Specification §4.3.4 and the card state
+; diagram: CMD12 ends a transfer in DATA or RCV. Wait through PRG.
+; Confirm both READY_FOR_DATA in TRAN and release of the DAT0 busy line.
+(data WriteRecovery (WriteReady) (StopWrite) (WaitWrite) (WriteUnconfirmed))
+
+; Decide what is safe from a fresh CMD13 response and Present State.
+(def write_recovery_action ((status int) (dat0_high bool) (now int) (deadline int)) WriteRecovery
+  (let state (bit_and (bit_shr status 9) 15)
+    (if (ge now deadline) (WriteUnconfirmed)
+        (lt status 0) (WaitWrite)
+        (and dat0_high (r1_ready status)) (WriteReady)
+        (or (eq state 5) (eq state 6)) (StopWrite)
+        (WaitWrite))))
+
+; Poll CMD13 while the SD clock is still running. CMD12 is an SDHCI
+; Abort command, so it can be sent with DATA_INHIBIT asserted.
+(def wait_write_quiet ((r IoRegion) (c Card) (deadline int)) bool
+  (if (ge (clock_ns) deadline)
+      false
+      (let (status (write_control r (cmd_status (.rca c)) deadline)
+            present (region_get32 r (reg_present))
+            lines (bit_or (present_card) (present_dat0))
+            dat0_high (eq (bit_and present lines) lines))
+        (match (write_recovery_action status dat0_high (clock_ns) deadline)
+          ((WriteReady) true)
+          ((WriteUnconfirmed) false)
+          ((WaitWrite) (poll_write_quiet r c deadline))
+          ((StopWrite)
+            (let stop (write_control r (cmd_stop) deadline)
+              (poll_write_quiet r c deadline)))))))
+
+; Leave time for the card to change state between status commands.
+(def poll_write_quiet ((r IoRegion) (c Card) (deadline int)) bool
+  (let nap (sleep_ns 1000000) (wait_write_quiet r c deadline)))
+
+; Wait only for command completion. A CMD12 response can be followed
+; by busy. CMD13 and DAT0 confirm the end separately.
+(def write_control ((r IoRegion) (cmd SdCmd) (deadline int)) int
+  (if (or (ge (clock_ns) deadline)
+          (not (eq (bit_and (region_get32 r (reg_present)) (present_cmd_inhibit)) 0)))
+      -1
+      (match cmd
+        ((SdCmd index arg resp dat)
+          (let (clear (region_set32 r (reg_status) 4294967295)
+                a (region_set32 r (reg_argument) arg)
+                send (region_set16 r (reg_command) (command_word cmd))
+                end (min deadline (add (clock_ns) 100000000))
+                errs (status_cmd_errors)
+                status (status_until r (bit_or (status_command) errs) end))
+            (if (or (lt status 0) (not (eq (bit_and status errs) 0)))
+                -1 (region_get32 r (reg_response))))))))
 
 ; A block's 128 words from word j, from the buffer into m from off, or
 ; from m into the buffer.
@@ -398,59 +562,132 @@
   (match (port_receive port)
     ((RecvFailed) (complain "lost its port"))
     ((Message from mb)
-      (let s (msg_answer mb (answer slots (msg_text_from mb 4)))
-        (serve slots port)))))
+      (let (a (answer slots (msg_text_from mb 4))
+            s (msg_answer mb (.body a)))
+        (serve (.slots a) port)))))
+
+; An answer and the resulting set of slots.
+(data SdAnswer (SdAnswer (body (list int)) (slots (list SdSlot))))
+
+; One slot's response. A failed DMA read can change its transfer policy.
+(data SlotAnswer (SlotAnswer (reply (list int)) (slot SdSlot)))
 
 ; The answer to body: ok, disk SECTORS 512, or error: WHY.
-(def answer ((slots (list SdSlot)) (body (list int))) (list int)
+(def answer ((slots (list SdSlot)) (body (list int))) SdAnswer
   (match (disk_asked body)
     ((DiskAsked name rest)
-      (match (slot_named slots name)
-        ((None) (error_reply (append "no disk " (if (is_empty name) "named" name))))
-        ((Some s)
-          (match (request_numbers rest)
-            ((ReqBad why) (error_reply why))
-            ((ReqNums op ns) (requested s op ns))))))))
+      (answer_named slots name rest))))
 
-; The slot whose card is registered as name, or none.
-(def slot_named ((slots (list SdSlot)) (name (list int))) (Option SdSlot)
+; Handle the named slot and keep any updated settings for that slot.
+(def answer_named ((slots (list SdSlot)) (name (list int)) (rest (list int))) SdAnswer
   (if (is_empty slots)
-      ((None SdSlot))
-      (match (head slots) ((SdSlot r n c w) (if (eq n name) (Some (head slots)) (slot_named (tail slots) name))))))
+      (SdAnswer (error_reply (append "no disk " (if (is_empty name) "named" name))) slots)
+      (let s (head slots)
+        (if (eq (.name s) name)
+            (let a (match (request_numbers rest)
+                      ((ReqBad why) (SlotAnswer (error_reply why) s))
+                      ((ReqNums op ns) (requested s op ns)))
+              (SdAnswer (.reply a) (cons (.slot a) (tail slots))))
+            (let more (answer_named (tail slots) name rest)
+              (.slots more (cons s (.slots more))))))))
 
 ; The request op with its numbers ns, of slot s.
-(def requested ((s SdSlot) (op (list int)) (ns (list int))) (list int)
-  (match s
-    ((SdSlot r name c w)
-      (let n (length ns)
-        (if (and (eq op "info") (eq n 0)) (info_of c)
-            (and (eq op "flush") (eq n 0)) "ok"
-            (and (eq op "read") (eq n 3)) (move_reply r w c (nth ns 0) (nth ns 1) (nth ns 2) true)
-            (and (eq op "write") (eq n 3)) (move_reply r w c (nth ns 0) (nth ns 1) (nth ns 2) false)
-            (error_reply (append "no request " op)))))))
+(def requested ((s SdSlot) (op (list int)) (ns (list int))) SlotAnswer
+  (let n (length ns)
+    (if (not (.online s)) (SlotAnswer (error_reply "the card could not be recovered") s)
+        (and (eq op "info") (eq n 0))
+        (SlotAnswer (append (info_of (.card s)) (if (.ro s) " ro" "")) s)
+        (and (eq op "flush") (eq n 0)) (SlotAnswer "ok" s)
+        (and (eq op "read") (eq n 3)) (move_reply s (nth ns 0) (nth ns 1) (nth ns 2) true)
+        (and (eq op "write") (eq n 3))
+        (if (.ro s)
+            (SlotAnswer (error_reply "the disk is read-only") s)
+            (move_reply s (nth ns 0) (nth ns 1) (nth ns 2) false))
+        (SlotAnswer (error_reply (append "no request " op)) s))))
 
 ; info: the card's sectors, of 512 bytes.
 (def info_of ((c Card)) (list int)
-  (match c ((Card rca high n) (append "disk " (append (digits n) " 512")))))
+  (match c ((Card rca high n cid) (append "disk " (append (digits n) " 512")))))
 
 ; read or write SECTOR COUNT VA: refused if it is past the card or too
 ; many, else moved through the client's pages, shared here at va, opened
 ; as a region for it, waiting as w says.
-(def move_reply ((r IoRegion) (w Wait) (c Card) (sector int) (count int) (va int) (read bool)) (list int)
-  (let why (move_refusal c sector count)
+(def move_reply ((s SdSlot) (sector int) (count int) (va int) (read bool)) SlotAnswer
+  (let why (move_refusal (.card s) sector count)
     (if (not (is_empty why))
-        (error_reply why)
+        (SlotAnswer (error_reply why) s)
         (match (dma_open va (pages_for (mul count 512)))
-          ((IoRegionFailed fault why2) (error_reply "the buffer is not shared with the disk"))
+          ((IoRegionFailed fault why2) (SlotAnswer (error_reply "the buffer is not shared with the disk") s))
           ((IoRegionOpened m)
-            (let (moved_why (moved r w c m sector count read)
+            (let (a (transfer_reply s m sector count read)
                   z (close_region m))
-              (if (is_empty moved_why) "ok" (error_reply moved_why))))))))
+              a))))))
+
+; Writes always use PIO. Failed DMA falls back only when no command
+; started or after the controller and card confirm recovery.
+(def transfer_reply ((s SdSlot) (m IoRegion) (sector int) (count int) (read bool)) SlotAnswer
+  (if (not read)
+      (pio_reply s m sector count false)
+      (match (.read_dma s)
+        ((ReadPio why) (pio_reply s m sector count true))
+        ((ReadAdma mode table table_va table_bus buffer data_va addrs)
+          (match (read_adma (.regs s) (.wait s) (.card s) (.read_dma s) m sector count)
+            ((ReadDone) (SlotAnswer "ok" s))
+            ((SafeRetry why) (fallback_read s m sector count why false))
+            ((NeedsRecovery why) (fallback_read s m sector count why true)))))))
+
+; Report the transition once. Release the DMA pages only if PIO is safe.
+(def fallback_read ((s SdSlot) (m IoRegion) (sector int) (count int) (why (list int)) (must_reset bool)) SlotAnswer
+  (let (dma (.read_dma s)
+        next (fallback_slot s why must_reset recover_pio_bus)
+        w (log_recovery next why))
+    (if (.online next)
+        (let released (release_read_dma dma) (pio_reply next m sector count true))
+        (SlotAnswer (error_reply why) next))))
+
+; A safe retry switches to PIO. An unconfirmed reset keeps the buffers
+; owned by the slot and prevents any further I/O on it.
+(def fallback_slot ((s SdSlot) (why (list int)) (must_reset bool)
+                    (recover (fn (IoRegion int Card CardBus) (Result SelectedCard (list int))))) SdSlot
+  (let next (if must_reset (recovered_slot s (recover (.regs s) (.base s) (.card s) (.bus s))) s)
+    (if (.online next) (.read_dma next (ReadPio why)) next)))
+
+; Keep the reset card's address and the mode that recovery verified.
+(def recovered_slot ((s SdSlot) (recovered (Result SelectedCard (list int)))) SdSlot
+  (match recovered
+    ((Err why) (.online s false))
+    ((Ok next) (.bus (.card s (.card next)) (.bus next)))))
+
+; Report the recovered mode or that the controller is no longer serving.
+(def log_recovery ((s SdSlot) (why (list int))) int
+  (let result (if (.online s) (slot_line s) (append (.name s) ": controller offline"))
+    (warn_as "sdhci" (append why (append "; " result)))))
+
+; Recover for the next request, but report the failed transfer as-is.
+(def pio_reply ((s SdSlot) (m IoRegion) (sector int) (count int) (read bool)) SlotAnswer
+  (let why (moved (.regs s) (.wait s) (.card s) m sector count read)
+    (if (is_empty why)
+        (SlotAnswer "ok" s)
+        (failed_pio_reply s why
+          (if read true (write_quiesced (.regs s) (.card s)))
+          recover_bus))))
+
+; The original I/O error is returned regardless of recovery. A failed
+; write can reach the reset only after the old card is ready and idle.
+(def failed_pio_reply ((s SdSlot) (why (list int)) (quiet bool)
+                      (recover (fn (IoRegion int Card CardBus ReadDma) (Result SelectedCard (list int))))) SlotAnswer
+  (if quiet
+      (let (next (recovered_slot s (recover (.regs s) (.base s) (.card s) (.bus s) (.read_dma s)))
+            w (log_recovery next why))
+        (SlotAnswer (error_reply why) next))
+      (let (next (.online s false)
+            w (log_recovery next (append why "; card still busy or not confirmed ready after write recovery")))
+        (SlotAnswer (error_reply why) next))))
 
 ; Why count sectors from sector cannot be moved on c; empty if they can.
 (def move_refusal ((c Card) (sector int) (count int)) (list int)
   (match c
-    ((Card rca high n)
+    ((Card rca high n cid)
       (if (or (lt count 1) (gt count (disk_max_sectors))) "1 to 128 sectors at a time"
-          (or (lt sector 0) (gt (add sector count) n)) "past the end of the disk"
+          (or (lt sector 0) (gt sector (sub n count))) "past the end of the disk"
           ""))))

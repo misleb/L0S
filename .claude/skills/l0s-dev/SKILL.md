@@ -267,9 +267,10 @@ LIBS_wm := $(RENDER) $(DISPLAY) $(UI_CORE) $(CLOCK) $(APPLIB)
   copied (`virtq_page_runs`, `virtq_push_chain`). A virtio driver finds its
   device with `virtio_probe`, takes its queue's memory with `virtq_mem`,
   offers a request with `virtq_offer`, and waits with `virtq_wait`
-  (`user/lib/sys/virtio.l0`). A driver that moves no DMA, as `sdhci`
-  does, opens the client's shared pages as a region for the request
-  (`dma_open` of its VA) and closes it after.
+  (`user/lib/sys/virtio.l0`). A driver that copies, as `sdhci`
+  does from its own DMA pages or by its controller's buffer, opens the
+  client's shared pages as a region for the request (`dma_open` of its
+  VA) and closes it after.
 - **A disk driver** registers each disk with `disk_register`, the first
   `diskN` free, any number on one port; reads each request's disk with
   `disk_asked`, the name its first word; and then tells `fs` with

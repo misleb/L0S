@@ -1,0 +1,253 @@
+; write-bench.l0 -- a test that writes an SD card, for a card that holds
+; nothing of value. Started from the init files with a volume's path, a
+; sector and a number of runs, it waits for sdhci and fs, then:
+;
+; - writes files of many sizes in the volume's directory wtest, replaces
+;   one, adds to one and removes one, reading each back;
+; - writes runs of 1 to 128 sectors from the sector on, which must be
+;   outside every partition, reads each back, and puts back what was there.
+;
+; Started again with wtest there, it writes nothing, and only checks that
+; the files are what the first start left. What each holds is worked out
+; from its number, so another machine can check them too
+; (check_written.py). Every line it writes starts with BENCH. It is linked
+; with read-bench.l0, whose lines and waits it uses.
+
+; ------------------------------------------------------------- what is written
+
+; One file: its number, which its bytes come from, its name and its size.
+(data WrittenFile (WrittenFile (seed int) (name (list int)) (size int)))
+
+; How many bytes a file's bytes repeat after: a prime, so that no two
+; sectors or clusters near each other are the same.
+(def block_len () int 65521)
+
+; The number after x, of the C standard's sample rand.
+(def seed_next ((x int)) int (bit_and (add (mul x 1103515245) 12345) 2147483647))
+
+; The block_len bytes the file of number seed repeats.
+(def seed_block ((seed int)) bytes
+  (bytes_from_list (rev (seed_bytes (seed_next seed) (block_len) (nil int)))))
+
+; n bytes more from x on, before acc, the last first.
+(def seed_bytes ((x int) (n int) (acc (list int))) (list int)
+  (if (le n 0) acc
+      (seed_bytes (seed_next x) (sub n 1) (cons (bit_and (bit_shr x 16) 255) acc))))
+
+; The files the first start leaves. c was replaced, d added to: their
+; bytes are those last written.
+(def files_left () (list WrittenFile)
+  (cons (WrittenFile 1 "a" 1)
+    (cons (WrittenFile 2 "b" 512)
+      (cons (WrittenFile 13 "c" 4097)
+        (cons (WrittenFile 4 "d" 65537)
+          (cons (WrittenFile 5 "e" 1048577)
+            (cons (WrittenFile 6 "f" 9830400) (nil WrittenFile))))))))
+
+; ------------------------------------------------------------------ files
+
+; Bytes at up to size of a file that repeats block b written to f: 0, or
+; the first code that says a write failed.
+(def seed_written ((f IoFile) (b bytes) (at int) (size int)) int
+  (if (ge at size) 0
+      (let (i (mod at (block_len))
+            n (min (sub (block_len) i) (sub size at))
+            code (file_write_bytes f b i (add i n)))
+        (if (lt code 0) code (seed_written f b (add at n) size)))))
+
+; The SHA-256, going on from h, of bytes at up to size of such a file.
+(def seed_hashed ((h Sha256) (b bytes) (at int) (size int)) Sha256
+  (if (ge at size) h
+      (let n (min (block_len) (sub size at))
+        (seed_hashed (sha256_more h b 0 n) b (add at n) size))))
+
+; The SHA-256 of file w, in hexadecimal.
+(def written_sum ((w WrittenFile)) (list int)
+  (sha256_digest_hex (sha256_done (seed_hashed (sha256_new) (seed_block (.seed w)) 0 (.size w)))))
+
+; The bytes of w from byte from to its end written to what opened, and
+; it closed:
+; empty, or why not.
+(def write_opened ((w WrittenFile) (from int) (opened (IoOpened CreateFault))) (list int)
+  (match opened
+    ((IoFailed fault why) why)
+    ((IoOpened f)
+      (let (code (seed_written f (seed_block (.seed w)) from (.size w))
+            closed (file_close f))
+        (if (lt code 0) "a write failed" (is_done closed) "" (done_why closed))))))
+
+; w written in directory dir, a line said of how long it took, and read
+; back: the reasons, with why if it is not the same.
+(def write_file ((dir (list int)) (w WrittenFile) (reasons (list (list int)))) (list (list int))
+  (let (path (file_path dir w)
+        t0 (clock_ns)
+        why (write_opened w 0 (open_out path))
+        ns (sub (clock_ns) t0))
+    (if (not (is_empty why))
+        (cons (append "writing " (append path (append ": " why))) reasons)
+        (let z (bench_line (append "wrote " (append path (append " bytes=" (append (digits (.size w)) (append " ns=" (append (digits ns) (append " MB/s=" (mbps_text (.size w) (max ns 1))))))))))
+          (check_file dir w reasons)))))
+
+; Where w is in dir.
+(def file_path ((dir (list int)) (w WrittenFile)) (list int) (append dir (append "/" (.name w))))
+
+; w read from dir, and a line said of it: the reasons, with why if it is
+; not what was written.
+(def check_file ((dir (list int)) (w WrittenFile) (reasons (list (list int)))) (list (list int))
+  (let path (file_path dir w)
+    (match (open_in path)
+      ((IoFailed fault why) (cons (append "opening " (append path (append ": " why))) reasons))
+      ((IoOpened f)
+        (let (sample (read_sample f (.size w) 0 0 (sha256_new))
+              closed (file_close f))
+          (match sample
+            ((Err why) (cons (append "reading " (append path (append ": " why))) reasons))
+            ((Ok s)
+              (match s
+                ((ReadSample n ns sum)
+                  (let z (bench_line (append "read " (append path (append " bytes=" (append (digits n) (append " sha256=" (append sum (append " ns=" (digits ns)))))))))
+                    (if (and (eq n (.size w)) (eq sum (written_sum w))) reasons
+                        (cons (append path " is not what was written") reasons))))))))))))
+
+; Each of ws checked in dir.
+(def check_files ((dir (list int)) (ws (list WrittenFile)) (reasons (list (list int)))) (list (list int))
+  (if (is_empty ws) reasons (check_files dir (tail ws) (check_file dir (head ws) reasons))))
+
+; Each of ws written in dir.
+(def write_files ((dir (list int)) (ws (list WrittenFile)) (reasons (list (list int)))) (list (list int))
+  (if (is_empty ws) reasons (write_files dir (tail ws) (write_file dir (head ws) reasons))))
+
+; d written in two parts, the second added to the first.
+(def add_file ((dir (list int)) (w WrittenFile) (part int) (reasons (list (list int)))) (list (list int))
+  (let (path (file_path dir w)
+        why (write_opened (.size w part) 0 (open_out path))
+        why2 (if (is_empty why) (write_opened w part (open_appending path)) why))
+    (if (is_empty why2) (check_file dir w reasons)
+        (cons (append "adding to " (append path (append ": " why2))) reasons))))
+
+; A file written and removed: the reasons, with why if it is still there.
+(def remove_one ((dir (list int)) (w WrittenFile) (reasons (list (list int)))) (list (list int))
+  (let (rs (write_file dir w reasons)
+        gone (remove_file (file_path dir w)))
+    (match (open_in (file_path dir w))
+      ((IoFailed fault why) (if (is_done gone) rs (cons "a file could not be removed" rs)))
+      ((IoOpened f) (let z (file_close f) (cons "a removed file is still there" rs))))))
+
+; The first start's files: c first with other, longer contents, then every
+; file as it is left, d in two parts again, and one removed.
+(def write_all ((dir (list int))) (list (list int))
+  (let (r1 (write_file dir (WrittenFile 3 "c" 200000) (nil (list int)))
+        r2 (write_files dir (files_left) r1)
+        r3 (add_file dir (WrittenFile 4 "d" 65537) 1000 r2)
+        r4 (remove_one dir (WrittenFile 7 "g" 300000) r3))
+    (check_files dir (files_left) r4)))
+
+; Why, if there is a file at path, which an earlier start removed.
+(def still_there ((path (list int))) (list (list int))
+  (match (open_in path)
+    ((IoFailed fault why) (nil (list int)))
+    ((IoOpened f) (let z (file_close f) (cons "a removed file is there again" (nil (list int)))))))
+
+; ------------------------------------------------------------------- runs
+
+; The sectors of the runs written first, one of each.
+(def run_counts () (list int)
+  (cons 1 (cons 2 (cons 7 (cons 8 (cons 9 (cons 17 (cons 63 (nil int)))))))))
+
+; Runs of the sectors counts names, from sector on, then more of 128, the
+; time their writes took in ns.
+(def write_runs ((d Disk) (b DiskBuf) (sector int) (counts (list int)) (more int) (ns int) (total int) (reasons (list (list int)))) (list (list int))
+  (if (and (is_empty counts) (le more 0))
+      (let z (bench_line (append "runs bytes=" (append (digits total) (append " ns=" (append (digits ns) (append " MB/s=" (mbps_text total (max ns 1))))))))
+        reasons)
+      (let (few (not (is_empty counts))
+            n (if few (head counts) 128))
+        (match (write_run d b sector n)
+          ((Err why) (cons (append "run " (append (digits sector) (append "+" (append (digits n) (append ": " why))))) reasons))
+          ((Ok took)
+            (write_runs d b (add sector n) (if few (tail counts) counts) (if few more (sub more 1)) (add ns took)
+              (add total (mul n 512)) reasons))))))
+
+; n sectors from sector written, read back, and put back as they were,
+; whatever came of it: how long the first write took, or what went wrong.
+(def write_run ((d Disk) (b DiskBuf) (sector int) (n int)) (Result int (list int))
+  (let why (disk_read d b sector n)
+    (if (not (is_empty why)) ((Err int (list int)) why)
+        (let (old (disk_get_bytes b (mul n 512))
+              t0 (clock_ns)
+              why1 (put_sectors d b sector n (seed_block sector))
+              took (sub (clock_ns) t0)
+              same (sectors_are d b sector n (seed_block sector))
+              why2 (put_sectors d b sector n old)
+              back (sectors_are d b sector n old))
+          (if (not (is_empty why1)) ((Err int (list int)) why1)
+              (not same) ((Err int (list int)) "read back other bytes")
+              (not (is_empty why2)) ((Err int (list int)) (append "putting back: " why2))
+              (not back) ((Err int (list int)) "what was there was not put back")
+              ((Ok int (list int)) took))))))
+
+; The first n sectors of c, over again if it is shorter, written from
+; sector: empty, or why not.
+(def put_sectors ((d Disk) (b DiskBuf) (sector int) (n int) (c bytes)) (list int)
+  (let (len (mul n 512)
+        first (min len (bytes_len c))
+        z (disk_put_range b 0 c 0 first)
+        z2 (disk_put_range b first c 0 (sub len first)))
+    (disk_write d b sector n)))
+
+; Whether n sectors from sector are what put_sectors wrote of c. b still
+; holds those bytes, so it is zeroed first: a read that brought too few
+; would pass otherwise.
+(def sectors_are ((d Disk) (b DiskBuf) (sector int) (n int) (c bytes)) bool
+  (let (len (mul n 512)
+        first (min len (bytes_len c))
+        z (disk_put_range b 0 (bytes_from_list (zeros len)) 0 len))
+    (and (is_empty (disk_read d b sector n))
+         (eq (disk_get_bytes b len) (bytes_concat (cons (bytes_slice c 0 first) (cons (bytes_slice c 0 (sub len first)) (nil bytes))))))))
+
+; ------------------------------------------------------------------- run
+
+; Whether dir was made, tried until deadline, as its volume may not be
+; mounted yet; or was there already.
+(data DirMade (DirNew) (DirThere) (DirNot))
+
+; dir made, or found.
+(def dir_made ((dir (list int)) (deadline int)) DirMade
+  (match (open_in (append dir "/a"))
+    ((IoOpened f) (let z (file_close f) (DirThere)))
+    ((IoFailed fault why)
+      (if (eq (fs_mkdir dir) 0) (DirNew)
+          (ge (clock_ns) deadline) (DirNot)
+          (let s (sleep_ns 100000000) (dir_made dir deadline))))))
+
+; The runs, on the disk named.
+(def runs_on ((name (list int)) (sector int) (more int) (reasons (list (list int)))) (list (list int))
+  (match (disk_open_named name)
+    ((NoDisk why) (cons why reasons))
+    ((Disk n port rp from sectors)
+      (let d (Disk n port rp from sectors)
+        (match (disk_buffer d 128)
+          ((NoDiskBuf why) (cons why reasons))
+          ((DiskBuf va pages there r) (write_runs d (DiskBuf va pages there r) sector (run_counts) more 0 0 reasons)))))))
+
+; The whole test, in volume's wtest, its runs from sector.
+(def write_test ((volume (list int)) (sector int) (more int)) int
+  (match (await_bench (add (clock_ns) 60000000000))
+    ((BenchMissing why) (bench_finish (cons why (nil (list int)))))
+    ((BenchFound disk sdhci fs)
+      (let dir (append volume "/wtest")
+        (match (dir_made dir (add (clock_ns) 60000000000))
+          ((DirNot) (bench_finish (cons (append "cannot make " dir) (nil (list int)))))
+          ((DirThere) (let z (bench_line "checking what an earlier start wrote") (bench_finish (check_files dir (files_left) (still_there (append dir "/g"))))))
+          ((DirNew) (let z (bench_line "writing") (bench_finish (runs_on disk sector more (write_all dir))))))))))
+
+; The arguments: a volume's path, a sector and how many runs of 128.
+(def write_bench () int
+  (let argv (args)
+    (if (not (eq (length argv) 3)) (complain_as "write-bench" "usage: write-bench VOLUME SECTOR RUNS")
+        (match (word_number (nth argv 1))
+          ((None) (complain_as "write-bench" "invalid sector"))
+          ((Some sector)
+            (match (word_number (nth argv 2))
+              ((None) (complain_as "write-bench" "invalid number of runs"))
+              ((Some more) (write_test (head argv) sector more))))))))

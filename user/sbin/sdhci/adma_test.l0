@@ -1,0 +1,58 @@
+; adma_test.l0 -- ADMA2 selection, descriptor words and address limits.
+
+; The reported Pi capability and QEMU's regular capability.
+(def test_adma_modes () int
+  (add (check_true "PIO without ADMA2" (eq (adma_mode 268435456) ((None AdmaMode))))
+    (add (check_true "QEMU" (eq (adma_mode 91763892) (Some (Adma32))))
+      (check_true "BCM2712" (eq (adma_mode 1441712178) (Some (Adma64)))))))
+
+; The last low page fits in 32 bits. A high page keeps the same address
+; in 64-bit mode. An unaligned address cannot describe a page.
+(def test_adma_addresses () int
+  (add (check_true "last low page" (eq (adma_address (Adma32) 4294963200) (Some 4294963200)))
+    (add (check_true "4 GiB is too high" (eq (adma_address (Adma32) 4294967296) ((None int))))
+      (add (check_true "identity above 4 GiB" (eq (adma_address (Adma64) 4294971392) (Some 4294971392)))
+        (check_true "not aligned" (eq (adma_address (Adma64) 4294967297) ((None int))))))))
+
+; The transfer follows the supplied page addresses and ends at the
+; remaining sector without rounding the final descriptor up.
+(def test_adma_rows () int
+  (let (addrs (array_set (array_new 2 8192) 1 4294971392)
+        want (cons (AdmaRow 268435489 8192 0) (cons (AdmaRow 33554467 4096 1) (nil AdmaRow))))
+    (check_true "separate frames with partial last page" (eq (adma_rows addrs 4608 0) want))))
+
+; A maximum request with sixteen frames ends after exactly 64 KiB.
+(def test_adma_max_request () int
+  (let rows (adma_rows (array_new 16 4096) 65536 0)
+    (add (check_int "one descriptor per frame" (length rows) 16)
+      (check_int "full final page with END" (.flags_len (nth rows 15)) 268435491))))
+
+; Width and timing bits survive DMA selection and a return to PIO.
+(def test_adma_host_control () int
+  (let (adma (dma_control 6 (Some (Adma64)))
+        pio (dma_control adma ((None AdmaMode))))
+    (add (check_int "64-bit selector" adma 30)
+      (check_int "writes keep the width and timing" pio 6))))
+
+; The legacy descriptor width follows the selected address width.
+(def test_adma_stride () int
+  (add (check_int "32-bit" (adma_stride (Adma32)) 8)
+    (check_int "64-bit" (adma_stride (Adma64)) 12)))
+
+; Fallback before allocation honors both explicit PIO and missing ADMA2.
+(def test_adma_pio_selection () int
+  (add (check_str "forced PIO" (dma_text (new_read_dma 91763892 false)) "PIO (forced by argument)")
+    (check_str "unavailable" (dma_text (new_read_dma 0 true)) "PIO (no ADMA2 capability)")))
+
+; Under an operating system there is no DMA allocator.
+(def test_adma_allocator_unavailable () int
+  (match (new_read_dma 91763892 true)
+    ((ReadPio why) (check_str "allocation failure selects PIO" why (dma_alloc_why (dma_alloc 17))))
+    ((ReadAdma mode table table_va table_bus buffer data_va addrs)
+      (check_true "unexpected DMA allocation" false))))
+
+; A 32-bit table can use scattered frames only while every one fits.
+(def test_adma_data_address_range () int
+  (let frames (array_set (array_new 2 4096) 1 4294967296)
+    (add (check_true "32-bit rejects high data frame" (not (adma_pages_fit (Adma32) frames 0)))
+      (check_true "64-bit accepts both frames" (adma_pages_fit (Adma64) frames 0)))))

@@ -27,9 +27,9 @@
 ; write's data and its metadata the disk is flushed, so that its cache
 ; cannot put the metadata down first. A handle is
 ; the pid that opened it, which fs watches, dropping its handles when it
-; exits; a reader's keeps the cluster it read last, so that a file read
-; in order reads each cluster once and walks each link of its chain
-; once. The disk is reached through a Store, which in tests is memory
+; exits; a reader's keeps the run it read last, so that a file read
+; in order walks each link of its chain once and, while there is room to
+; keep the runs, reads each cluster once. The disk is reached through a Store, which in tests is memory
 ; instead.
 
 ; why said on standard error, and a failure.
@@ -74,10 +74,13 @@
 (data Got (Got Store bytes) (GotNot Store (list int)))
 
 ; count sectors from sector, at most store_chunk's. A disk's are copied
-; out of its buffer at once.
+; out of its buffer at once. In memory, as in tests, a sector kept as no
+; bytes is a bad one, which fails the read.
 (def store_read ((s Store) (sector int) (count int)) Got
   (match s
-    ((StoreMem m n r fl) (Got (StoreMem m n (add r 1) fl) (bytes_from_list (mem_sectors m sector count (nil int)))))
+    ((StoreMem m n r fl)
+      (let (b (bytes_from_list (mem_sectors m sector count (nil int))) s2 (StoreMem m n (add r 1) fl))
+        (if (eq (bytes_len b) (mul count (vol_sector_size))) (Got s2 b) (GotNot s2 "a bad sector"))))
     ((StoreRam m n p) (Got s (bytes_concat (ram_sectors m sector count (nil bytes)))))
     ((StoreDisk d b)
       (let why (disk_read d b sector count)
@@ -189,32 +192,40 @@
 
 ; An open file: the pid that opened it, its volume and directory entry,
 ; where it has read or written to, its mode, 1 to 3 as open's, and the
-; cluster it read or wrote last.
+; run it read last, or its place in the cluster chain.
 (data Handle (Handle int int VolRef int int Held))
 
-; The cluster a handle read last: its place in the file's chain, and the
-; file's bytes in it, all of them, which the next read takes from
-; memory, finding the cluster after from it. Or only the place, of the
-; cluster a writer wrote last, or a reader read before the file was
-; written to, which is still that cluster's, since a write only adds to
-; the end of a chain; or none, at first and once the file is emptied.
-(data Held (Held VolAt bytes) (HeldPlace VolAt) (HeldNone))
+; A run of consecutive disk clusters: its first and last places in the
+; chain, the next place if already found, and the file's bytes in the run.
+; Or just a place to walk on from (a write only extends the chain), or
+; none, at first and once the file is emptied.
+(data Held (Held VolAt VolAt VolAt bytes) (HeldPlace VolAt) (HeldNone))
 
 ; Where a read or write from what h holds finds the file's clusters from.
 (def held_at ((h Held)) VolAt
-  (match h ((Held a bs) a) ((HeldPlace a) a) ((HeldNone) (vol_at_none))))
+  (match h ((Held first last next bs) last) ((HeldPlace a) a) ((HeldNone) (vol_at_none))))
 
-; Whether h holds cluster a, need bytes of it at least.
-(def holds ((h Held) (a VolAt) (need int)) bool
-  (match h ((Held b bs) (and (eq b a) (ge (bytes_len bs) need))) ((HeldPlace b) false) ((HeldNone) false)))
+; The bytes held by all open handles may total at most 1 MiB.
+(def held_limit () int 1048576)
 
-; The bytes h holds from i up to j, sliced, as bytes.
-(def held_range ((h Held) (i int) (j int)) bytes
-  (match h ((Held a bs) (bytes_slice bs i j)) ((HeldPlace a) (bytes_from_list (nil int))) ((HeldNone) (bytes_from_list (nil int)))))
+; How many bytes h holds.
+(def held_bytes ((h Held)) int
+  (match h ((Held first last next bs) (bytes_len bs)) ((HeldPlace a) 0) ((HeldNone) 0)))
 
-; What h holds once its file is written to: the place, not the bytes.
-(def held_written ((h Held)) Held
-  (match h ((Held a bs) (HeldPlace a)) ((HeldPlace a) h) ((HeldNone) h)))
+; Keep the place of the last byte consumed when dropping a run. If the
+; cursor is inside it, the run's consecutive cluster numbers give it
+; directly, so the next read can walk on from there.
+(def held_written ((h Held) (off int) (cb int)) Held
+  (match h
+    ((Held first last next bs)
+      (match first
+        ((VolAt k c)
+          (let i (sub (div (max 0 (sub off 1)) cb) k)
+            (if (lt i 0) (HeldNone)
+                (ge (mul i cb) (bytes_len bs)) (HeldPlace last)
+                (HeldPlace (VolAt (add k i) (add c i))))))))
+    ((HeldPlace a) h)
+    ((HeldNone) h)))
 
 ; The server: its stores, a disk each, in the order it found them, its
 ; port, its volumes, the open files by handle, the next handle to give,
@@ -410,10 +421,10 @@
 ; f with the handles on entry ei of volume vi holding no bytes of it, its
 ; file having been written to, but their places; or, emptied, nothing.
 (def unheld ((f Fs) (vi int) (ei VolRef) (emptied bool)) Fs
-  (let keys (map_keys (.handles f))
-    (.handles f (unheld_in (.handles f) keys vi ei emptied))))
+  (let (keys (map_keys (.handles f)) cb (fv_csize (fs_vol f vi)))
+    (.handles f (unheld_in (.handles f) keys vi ei emptied cb))))
 
-(def unheld_in ((hs (Map int Handle)) (keys (list int)) (vi int) (ei VolRef) (emptied bool)) (Map int Handle)
+(def unheld_in ((hs (Map int Handle)) (keys (list int)) (vi int) (ei VolRef) (emptied bool) (cb int)) (Map int Handle)
   (if (is_empty keys)
       hs
       (unheld_in (match (map_get hs (head keys))
@@ -421,10 +432,10 @@
                      (match x
                        ((Handle p v e off mode held)
                          (if (and (eq v vi) (eq e ei))
-                             (map_put hs (head keys) (Handle p v e off mode (if emptied (HeldNone) (held_written held))))
+                             (map_put hs (head keys) (Handle p v e off mode (if emptied (HeldNone) (held_written held off cb))))
                              hs))))
                    ((None) hs))
-                 (tail keys) vi ei emptied)))
+                 (tail keys) vi ei emptied cb)))
 
 (def drop_int ((xs (list int)) (x int)) (list int)
   (if (is_empty xs) xs
@@ -723,7 +734,7 @@
         ((Handle p vi ei off mode held)
           (if (not (eq mode 1))
               (word f -5)
-              (read_on f h x n (nil bytes))))))))
+              (read_from_offset f h x off n)))))))
 
 ; ---------------------------------------------------------------- windows
 
@@ -779,49 +790,142 @@
         ((IoRegionOpened r)
           (let (b (get_bytes_in r 0 n) c (close_region r)) (Some b)))))))
 
-; Handle h, x, read on for n bytes more, a cluster's at a time, each
-; piece sliced from the cluster held onto acc, reversed: the bytes,
-; joined once the file or n ends, and x moved past them.
-(def read_on ((f Fs) (h int) (x Handle) (n int) (acc (list bytes))) Answered
+; An offset equal to the handle's cursor continues its stream. The
+; message and window reads use that cursor. A newly opened handle starts
+; at zero, so its first read there can read ahead.
+(def read_from_offset ((f Fs) (h int) (x Handle) (at int) (n int)) Answered
   (match x
     ((Handle p vi ei off mode held)
-      (match (if (le n 0) ((None VolSpan)) (fv_read_span (fs_vol f vi) ei off n (held_at held)))
-        ((None) (read_done f h x acc))
-        ((Some span) (read_piece f h x n acc span))))))
+      (read_on f h (Handle p vi ei at mode held) n (nil bytes) (fv_csize (fs_vol f vi)) (eq at off) -1))))
 
-; The bytes read, acc reversed, and handle h moved to x.
-(def read_done ((f Fs) (h int) (x Handle) (acc (list bytes))) Answered
-  (let d (bytes_concat (rev acc))
-    (AnsweredData (.handles f (map_put (.handles f) h x)) (bytes_len d) d)))
+; The total number of file bytes held by hs, onto n.
+(def held_total ((hs (list Handle)) (n int)) int
+  (if (is_empty hs) n
+      (match (head hs)
+        ((Handle p vi ei off mode held) (held_total (tail hs) (add n (held_bytes held)))))))
 
-; The bytes of span read on from what x holds, or its cluster read and
-; held in its place; -5 if the disk fails before any bytes are read, and
-; those read if after.
-(def read_piece ((f Fs) (h int) (x Handle) (n int) (acc (list bytes)) (span VolSpan)) Answered
-  (match x
-    ((Handle p vi ei off mode held)
-      (match span
-        ((VolSpan c at k)
-          (match (fetch f vi ei (VolAt (div off (fv_csize (fs_vol f vi))) c) held (add at k))
-            ((FetchFailed f2) (if (is_empty acc) (word f2 -5) (read_done f2 h x acc)))
-            ((Fetched f2 held2)
-              (read_on f2 h (Handle p vi ei (add off k) mode held2) (sub n k)
-                       (cons (held_range held2 at (add at k)) acc)))))))))
-
-; What holds cluster a of the file at ei of volume vi, need bytes of it:
-; held, if it holds them, or else the file's bytes in the cluster read
-; from as few sectors as hold them, to be held in its place.
-(data Fetched (Fetched Fs Held) (FetchFailed Fs))
-
-(def fetch ((f Fs) (vi int) (ei VolRef) (a VolAt) (held Held) (need int)) Fetched
-  (if (holds held a need)
-      (Fetched f held)
-      (match a
+; The index of off in the held bytes, or -1 if they do not cover it.
+(def held_index ((held Held) (off int) (cb int)) int
+  (match held
+    ((Held first last next bs)
+      (match first
         ((VolAt k c)
-          (let bytes_in (fv_held (fs_vol f vi) ei k)
-            (match (store_read (vol_store f vi) (fv_cluster_sector (fs_vol f vi) (fs_start f vi) c) (ceil_div bytes_in (vol_sector_size)))
-              ((GotNot s2 why) (FetchFailed (with_vol_store f vi s2)))
-              ((Got s2 bs) (Fetched (with_vol_store f vi s2) (Held a (bytes_slice bs 0 (min bytes_in (bytes_len bs))))))))))))
+          (let i (sub off (mul k cb))
+            (if (and (ge i 0) (lt i (bytes_len bs))) i -1)))))
+    ((HeldPlace a) -1)
+    ((HeldNone) -1)))
+
+; A probe at the end of a run may already have found the next cluster.
+(def read_hint ((held Held) (k int)) VolAt
+  (match held
+    ((Held first last next bs)
+      (match next
+        ((VolAt nk nc) (if (and (gt nc 0) (le nk k)) next last))))
+    ((HeldPlace a) a)
+    ((HeldNone) (vol_at_none))))
+
+; Read n more bytes, taking what is held before walking the chain.
+; Room for a replacement run is counted only on the first miss.
+(def read_on ((f Fs) (h int) (x Handle) (n int) (acc (list bytes)) (cb int) (ahead bool) (room int)) Answered
+  (match x
+    ((Handle p vi ei off mode held)
+      (let i (held_index held off cb)
+        (if (le n 0) (read_done f h x acc cb room)
+            (ge i 0) (read_held f h x n acc cb ahead room i)
+            (read_miss f h x n acc cb ahead room))))))
+
+; Slice as much of this reply as the run holds.
+(def read_held ((f Fs) (h int) (x Handle) (n int) (acc (list bytes)) (cb int) (ahead bool) (room int) (i int)) Answered
+  (match x
+    ((Handle p vi ei off mode held)
+      (match held
+        ((Held first last next bs)
+          (let k (min n (sub (bytes_len bs) i))
+            (read_on f h (Handle p vi ei (add off k) mode held) (sub n k)
+                     (cons (bytes_slice bs i (add i k)) acc) cb ahead room)))
+        ((HeldPlace a) (read_done f h x acc cb room))
+        ((HeldNone) (read_done f h x acc cb room))))))
+
+; On a miss, locate the requested cluster, then fetch a run or a single
+; cluster. A failed fetch returns any bytes already read, or -5.
+(def read_miss ((f Fs) (h int) (x Handle) (n int) (acc (list bytes)) (cb int) (ahead bool) (room int)) Answered
+  (match x
+    ((Handle p vi ei off mode held)
+      (let (v (fs_vol f vi) k (div off cb))
+        (match (fv_read_span v ei off n (read_hint held k))
+          ((None) (read_done f h x acc cb room))
+          ((Some span)
+            (match span
+              ((VolSpan c at count)
+                (let free (if (ge room 0) room
+                              (sub (held_limit) (held_total (map_values (.handles f)) (sub 0 (held_bytes held)))))
+                  (match (fetch f vi ei (VolAt k c) cb ahead free)
+                    ((FetchFailed f2) (if (is_empty acc) (word f2 -5) (read_done f2 h x acc cb room)))
+                    ((Fetched f2 held2 ahead2) (read_on f2 h (Handle p vi ei off mode held2) n acc cb ahead2 free))))))))))))
+
+; Install the last run if it fits. At the limit a read can still use a
+; cluster while forming the reply and keep just its chain position.
+(def read_done ((f Fs) (h int) (x Handle) (acc (list bytes)) (cb int) (room int)) Answered
+  (match x
+    ((Handle p vi ei off mode held)
+      (let (d (bytes_concat (rev acc))
+            kept (if (and (ge room 0) (gt (held_bytes held) room)) (held_written held off cb) held))
+        (AnsweredData (.handles f (map_put (.handles f) h (Handle p vi ei off mode kept))) (bytes_len d) d)))))
+
+; The end of a planned run, a next cluster found at a gap, and the file
+; bytes to read from the run's first sector.
+(data ReadRun (ReadRun (last VolAt) (next VolAt) (count int)))
+
+; Extend through adjacent clusters. Remember the first cluster across a
+; gap so crossing it later does not walk that link again.
+(def read_run ((v Fv) (ei VolRef) (last VolAt) (cb int) (n int) (limit int)) ReadRun
+  (match last
+    ((VolAt k c)
+      (let more (fv_held v ei (add k 1))
+        (if (or (le more 0) (gt (add n more) limit))
+            (ReadRun last (vol_at_none) n)
+            (match (fv_read_span v ei (mul (add k 1) cb) 1 last)
+              ((None) (ReadRun last (vol_at_none) n))
+              ((Some span)
+                (match span
+                  ((VolSpan next at count)
+                    (let a (VolAt (add k 1) next)
+                      (if (eq next (add c 1))
+                          (read_run v ei a cb (add n more) limit)
+                          (ReadRun last a n))))))))))))
+
+; The run fetched, and whether to go on reading ahead, or the store after
+; a failed read. Fetch retries a failed speculative run with just the
+; requested cluster, since later sectors may fail while the requested
+; cluster is still readable, and the rest of that request reads no
+; further ahead: each run up to a bad sector would fail in its turn.
+(data Fetched (Fetched Fs Held bool) (FetchFailed Fs))
+
+(def fetch ((f Fs) (vi int) (ei VolRef) (first VolAt) (cb int) (ahead bool) (room int)) Fetched
+  (match first
+    ((VolAt k c)
+      (let (v (fs_vol f vi) n (fv_held v ei k)
+            sector (fv_cluster_sector v (fs_start f vi) c)
+            single (ReadRun first (vol_at_none) n)
+            limit (min room (mul (store_chunk) (vol_sector_size)))
+            run (if (and ahead (lt n limit)) (read_run v ei first cb n limit) single))
+        (match (fetch_run f vi sector first run ahead)
+          ((Fetched f2 held on) (Fetched f2 held on))
+          ((FetchFailed f2)
+            (match run
+              ((ReadRun last next count)
+                (if (gt count n) (fetch_run f2 vi sector first single false) (FetchFailed f2))))))))))
+
+; Read only the sectors that contain file bytes, discarding end padding;
+; ahead is given back.
+(def fetch_run ((f Fs) (vi int) (sector int) (first VolAt) (run ReadRun) (ahead bool)) Fetched
+  (match run
+    ((ReadRun last next n)
+      (match (store_read (vol_store f vi) sector (ceil_div n (vol_sector_size)))
+        ((GotNot s2 why) (FetchFailed (with_vol_store f vi s2)))
+        ((Got s2 bs)
+          (Fetched (with_vol_store f vi s2)
+                   (Held first last next (if (eq n (bytes_len bs)) bs (bytes_slice bs 0 n))) ahead))))))
 
 ; ----------------------------------------------------------------- write
 

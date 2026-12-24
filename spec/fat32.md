@@ -158,17 +158,17 @@ directory's that holds the entry, every sector of a directory's new
 cluster, those within a cluster of each other in one request:
 on these volumes a write's metadata is one request, and on the largest,
 whose metadata is 33 clusters, at most two rather than 33. A handle
-open to read holds the cluster it read last, the file's bytes in it,
-read whole, and its place in the file's chain: the next read takes
-what it can from there and finds the next cluster from it, so a file
-read in order reads each cluster from the disk once and walks each
-link of its chain once. A handle open to write holds the place of the
-cluster it wrote last, and a write walks on from it only through the
-clusters it touches, so a file written in order walks each link once
-too. A write to the file drops the bytes its readers hold, keeping
-their places, since a write only adds to a chain's end; an `open 2`
-drops both. It reads
-a sector before a write only where the write keeps some of its bytes.
+open to read can hold a run of up to 32 KB of the file's bytes in
+consecutive disk clusters, with its place in the file's chain. The next read
+takes what it can from there and walks on from the run's end. A file read in
+order walks each link of its chain once and, with room to hold each run,
+reads each cluster from the disk once. A handle open to write holds the
+place of the cluster it wrote last, and a write walks on from it only
+through the clusters it touches, so a file written in order walks each link
+once too. A write to the file drops the bytes its readers hold, keeping
+their places, since a write only adds to a chain's end; an `open 2` drops
+both. It reads a sector before a write only where the write keeps some of
+its bytes.
 It watches each process that opens a file, and drops its
 handles when it exits. A `rescan` does the reading again, so a volume
 made or changed on a disk since is served without a reboot.

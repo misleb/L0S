@@ -1,6 +1,6 @@
 # 0084: A slideshow plays its clips
 
-Track: Display · Status: blocked · Needs: 0074 (met), 0082, 0083 · Spec: slideshow.md, programs.md, testing.md
+Track: Display · Status: blocked · Needs: 0074 (met), 0082 (met), 0083 · Spec: slideshow.md, programs.md, testing.md
 
 ## Why
 

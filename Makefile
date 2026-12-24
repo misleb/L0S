@@ -707,6 +707,8 @@ $(call l0_test,$(BASE) $(INFLATE) $(DEFLATE) user/lib/format/deflate_test.l0)
 $(call l0_test,$(BASE) $(CRC32) $(PNG) $(PNGREAD) user/lib/format/png_read_test.l0)
 $(call l0_test,$(BASE64) user/lib/format/base64_test.l0)
 $(call l0_test,$(BASE) $(SHA256) user/lib/format/sha256_test.l0)
+$(call l0_test,$(ULIB) $(SHA256) user/lib/proto/disk.l0 tests/sdhci/read-bench.l0 tests/sdhci/read-bench_test.l0)
+$(call l0_test,$(ULIB) $(SHA256) $(UUIDLIB) $(FSLIB) user/lib/proto/disk.l0 tests/sdhci/read-bench.l0 tests/sdhci/write-bench.l0 tests/sdhci/write-bench_test.l0)
 $(call l0_test,$(BASE) $(SHA512) user/lib/crypto/sha512_test.l0)
 $(call l0_test,$(BASE) $(HKDF) user/lib/crypto/hkdf_test.l0)
 $(call l0_test,$(BASE) $(X25519) user/lib/crypto/x25519_test.l0)
@@ -1255,7 +1257,7 @@ showoff-initramfs: images root
 # the chime, which usbaudio's cases play. The screen tests are listed
 # longest first, so the last to start are short.
 SCREEN_TESTS := vt files launch responsive disks-create resize status-menu screenshot procmon disks launcher launcher-install \
-                installer agent showoff fontview partitions usb fat hidpi widgets keyboard gpu-screen todo
+                installer agent showoff sdhci fontview partitions usb fat hidpi widgets keyboard gpu-screen todo
 
 e2e: images root initramfs screen-initramfs screenshot-initramfs usb-initramfs vt-initramfs disks-initramfs launcher-install-initramfs installer-initramfs agent-screen-initramfs showoff-initramfs $(BUILD)/showoff.img $(BUILD)/mkfs $(CHIME) $(PROXY_VENV)/.installed
 	tests/e2e.sh
