@@ -1,0 +1,212 @@
+; hevc_setup_test.l0 -- tests of a clip's settings, checked and made
+; into the HEVC decoder's words.
+
+; A 1080p clip's sequence settings as the decoder takes them, after
+; x265 with no-wpp=1:ctu=64:bframes=0:no-weightp=1:no-temporal-mvp=1:
+; coded 1920 by 1088; minimum coding block 8 (log2 3), CTBs of 64 (6),
+; transform blocks 4 to 32 (2 to 5); hierarchy depths 1 and 1; strong
+; intra smoothing; up to 4 references and the frame decoded.
+(def sps () HevcSps
+  (HevcSps 1 8 8 3 6 2 5 1 1 1920 1088 false false false false true false false 5))
+
+; Its picture settings: CU QP deltas at depth 1, sign data hiding,
+; merge level 4 (log2 2), no QP offsets.
+(def pps () HevcPps
+  (HevcPps false false false false false true 1 false false true false 2 0 0))
+
+; The clip, and the clip with other sequence or picture settings.
+(def clip () HevcStream (HevcStream (sps) (pps)))
+(def with_sps ((q HevcSps)) HevcStream (HevcStream q (pps)))
+(def with_pps ((p HevcPps)) HevcStream (HevcStream (sps) p))
+
+; The setup's why, or "taken" if it was taken.
+(def why ((s HevcStream)) (list int)
+  (match (hevc_setup s) ((HevcTaken w) "taken") ((HevcRefused y) y)))
+
+; Numbers as text, a space between.
+(def nums_text ((ns (list int))) (list int)
+  (if (is_empty ns) "" (if (is_empty (tail ns)) (digits (head ns)) (append (digits (head ns)) (append " " (nums_text (tail ns)))))))
+
+; The setup's words as text, or why it was refused.
+(def words_text ((s HevcStream)) (list int)
+  (match (hevc_setup s)
+    ((HevcTaken w)
+      (nums_text (cons (.sps0 w) (cons (.sps1 w) (cons (.pps w) (cons (.config2 w) (cons (.framesize w) (cons (.numrows w) (nil int)))))))))
+    ((HevcRefused y) y)))
+
+; The clip is taken.
+(def test_clip_taken () int
+  (check_str "why" (why (clip)) "taken"))
+
+; Its words. SPS0 3 + 6 × 16 + 2 × 2^8 + 5 × 2^12 + 8 × 2^16 + 8 × 2^20 +
+; 2^24 + 2^28 = 294146659. SPS1 the chroma format 1 at bit 16 and strong
+; intra smoothing at 21: 65536 + 2097152 = 2162688. PPS 6 - 1 = 5, CU QP
+; deltas 16, sign hiding 128: 149. CONFIG2 8 + 8 × 16 + 6 × 2^10 + 2^14
+; + 2 × 2^16 = 153736. FRAMESIZE 1088 × 2^16 + 1920 = 71305088. NUMROWS
+; 1088 / 64 = 17.
+(def test_clip_words () int
+  (check_str "words" (words_text (clip)) "294146659 2162688 149 153736 71305088 17"))
+
+; A height that is not a whole number of CTBs counts its last row:
+; 464 pixels is 7.25 CTBs, so 8 rows; and a coded width of 816, 12.75
+; CTBs, goes into FRAMESIZE as it is: 464 × 2^16 + 816 = 30409520.
+(def test_partial_row () int
+  (match (hevc_setup (with_sps (.height (.width (sps) 816) 464)))
+    ((HevcTaken w) (add (check_int "rows" (.numrows w) 8) (check_int "size" (.framesize w) 30409520)))
+    ((HevcRefused y) (fail_because "taken" y))))
+
+; A slice's QP offsets, -2 for Cb and 3 for Cr, added to the PPS's, 0,
+; in bits 8-15 and 16-23 as 8 bits each: 149 + 254 × 2^8 + 3 × 2^16 =
+; 261781.
+(def test_pps_slice () int
+  (check_int "pps" (hevc_pps_slice (clip) -2 3) 261781))
+
+; The PPS's own offsets, -1 and 2, in CONFIG2 as 5 bits each: 153736 +
+; 31 × 2^21 + 2 × 2^26 = 199383176.
+(def test_config2_offsets () int
+  (check_int "config2" (hevc_config2 (with_pps (.cr_qp_offset (.cb_qp_offset (pps) -1) 2))) 199383176))
+
+; Only 4:2:0, and only 8 bits a sample.
+(def test_refused_format () int
+  (add (check_str "4:2:2" (why (with_sps (.chroma_format (sps) 2))) "the clip is not 4:2:0")
+    (add (check_str "10-bit luma" (why (with_sps (.luma_depth (sps) 10))) "the clip is not 8-bit")
+         (check_str "10-bit chroma" (why (with_sps (.chroma_depth (sps) 10))) "the clip is not 8-bit"))))
+
+; Only CTBs of 64.
+(def test_refused_ctb () int
+  (check_str "32" (why (with_sps (.log2_ctb (sps) 5))) "the clip's CTBs are not 64 pixels"))
+
+; Sizes from 16 to 4096, each way: 16 and 4096 are taken, 15 and 4097 not.
+(def test_sizes () int
+  (add (check_str "16 by 4096" (why (with_sps (.height (.width (sps) 16) 4096))) "taken")
+    (add (check_str "width 15" (why (with_sps (.width (sps) 15))) "the clip's width is not 16 to 4096 pixels")
+         (check_str "height 4097" (why (with_sps (.height (sps) 4097))) "the clip's height is not 16 to 4096 pixels"))))
+
+; Scaling lists, PCM and asymmetric partitions are refused.
+(def test_refused_coding_tools () int
+  (add (check_str "scaling lists" (why (with_sps (.scaling_lists (sps) true))) "the clip uses scaling lists")
+    (add (check_str "PCM" (why (with_sps (.pcm (sps) true))) "the clip uses PCM")
+         (check_str "AMP" (why (with_sps (.amp (sps) true))) "the clip uses asymmetric partitions"))))
+
+; Temporal MVP is refused: with it, the decoder would need the motion
+; vectors' buffers.
+(def test_refused_temporal_mvp () int
+  (check_str "temporal MVP" (why (with_sps (.temporal_mvp (sps) true))) "the clip uses temporal motion vector prediction"))
+
+; Range extensions and long-term references are refused.
+(def test_refused_range_long_term () int
+  (add (check_str "range extensions" (why (with_sps (.range_ext (sps) true))) "the clip uses range extensions")
+       (check_str "long-term" (why (with_sps (.long_term_refs (sps) true))) "the clip uses long-term references")))
+
+; At most 4 references and the frame decoded: 5 pictures are taken, 6
+; not.
+(def test_refused_dpb () int
+  (add (check_str "5" (why (with_sps (.max_dec_pics (sps) 5))) "taken")
+       (check_str "6" (why (with_sps (.max_dec_pics (sps) 6))) "the clip keeps more than 4 references")))
+
+; Tiles and WPP are refused: one entry a slice.
+(def test_refused_parallel () int
+  (add (check_str "tiles" (why (with_pps (.tiles (pps) true))) "the clip uses tiles")
+       (check_str "WPP" (why (with_pps (.wpp (pps) true))) "the clip uses wavefront parallel processing")))
+
+; Weighted prediction is refused, for P or for B.
+(def test_refused_weighted () int
+  (add (check_str "P" (why (with_pps (.weighted_pred (pps) true))) "the clip uses weighted prediction")
+       (check_str "B" (why (with_pps (.weighted_bipred (pps) true))) "the clip uses weighted prediction")))
+
+; Dependent slices are refused.
+(def test_refused_dependent () int
+  (check_str "dependent" (why (with_pps (.dependent_slices (pps) true))) "the clip uses dependent slices"))
+
+; The parallel merge level may not pass the CTB's size: log2 6 is taken,
+; 7 not.
+(def test_refused_merge_level () int
+  (add (check_str "6" (why (with_pps (.log2_merge_level (pps) 6))) "taken")
+       (check_str "7" (why (with_pps (.log2_merge_level (pps) 7))) "the clip's merge level is past its CTB size")))
+
+; The least coding block, log2 3 to the CTB's 6: 3 and 6 are taken, 6 on
+; a clip of 1920 by 1088, whole blocks of 64, and 2, 7 and 16 not. 16
+; would have set bit 4 of SPS0, the CTB size's.
+(def test_least_cb () int
+  (let no "the clip's least coding block is not 8 to 64 pixels"
+    (add (check_str "6" (why (HevcStream (.log2_min_cb (sps) 6) (.cu_qp_delta_depth (pps) 0))) "taken")
+      (add (check_str "2" (why (with_sps (.log2_min_cb (sps) 2))) no)
+        (add (check_str "7" (why (with_sps (.log2_min_cb (sps) 7))) no) (check_str "16" (why (with_sps (.log2_min_cb (sps) 16))) no))))))
+
+; The least transform block, log2 2 to one under the least coding block's:
+; 2 is taken, as the clip has it, and 4 under a coding block of 32; 1
+; is not, nor 3 under one of 8.
+(def test_least_tb () int
+  (let no "the clip's least transform block is not 4 pixels to half its least coding block"
+    (add (check_str "4 of 5" (why (with_sps (.log2_min_tb (.log2_min_cb (sps) 5) 4))) "taken")
+      (add (check_str "1" (why (with_sps (.log2_min_tb (sps) 1))) no) (check_str "3 of 3" (why (with_sps (.log2_min_tb (sps) 3))) no)))))
+
+; The greatest transform block, log2 from the least's to 5: 2 and 5 are
+; taken, and 1 and 6 not.
+(def test_greatest_tb () int
+  (let no "the clip's greatest transform block is not its least to 32 pixels"
+    (add (check_str "2" (why (with_sps (.log2_max_tb (sps) 2))) "taken")
+      (add (check_str "1" (why (with_sps (.log2_max_tb (sps) 1))) no) (check_str "6" (why (with_sps (.log2_max_tb (sps) 6))) no)))))
+
+; The hierarchy depths, 0 to the CTB's log2 less the least transform
+; block's, 6 - 2 = 4: 0 and 4 are taken, and -1 and 5 not, each of the
+; two by itself.
+(def test_depths () int
+  (let no "the clip's transform hierarchy depths are past its blocks"
+    (add (check_str "0 and 4" (why (with_sps (.depth_inter (.depth_intra (sps) 0) 4))) "taken")
+      (add (check_str "4 and 0" (why (with_sps (.depth_inter (.depth_intra (sps) 4) 0))) "taken")
+        (add (check_str "intra 5" (why (with_sps (.depth_intra (sps) 5))) no)
+          (add (check_str "inter 5" (why (with_sps (.depth_inter (sps) 5))) no) (check_str "inter -1" (why (with_sps (.depth_inter (sps) -1))) no)))))))
+
+; The depth goes with the least transform block: with one of 8, 6 - 3 =
+; 3 is the most.
+(def test_depths_follow () int
+  (let q (.log2_min_tb (.log2_min_cb (sps) 4) 3)
+    (add (check_str "3" (why (with_sps (.depth_intra q 3))) "taken")
+         (check_str "4" (why (with_sps (.depth_intra q 4))) "the clip's transform hierarchy depths are past its blocks"))))
+
+; Each size is a whole number of least coding blocks: 1088 is 34 of 32,
+; and 17 of 64; 1080 is 135 of 8, and not a whole number of 16.
+(def test_whole_cbs () int
+  (let (no "the clip's size is not a whole number of its least coding blocks"
+        s16 (.log2_min_cb (sps) 4))
+    (add (check_str "1080 of 8" (why (with_sps (.height (sps) 1080))) "taken")
+      (add (check_str "1080 of 16" (why (with_sps (.height s16 1080))) no) (check_str "1928 wide of 16" (why (with_sps (.width s16 1928))) no)))))
+
+; A clip keeps 1 picture at least, the one decoded.
+(def test_keeps_one () int
+  (add (check_str "1" (why (with_sps (.max_dec_pics (sps) 1))) "taken")
+       (check_str "0" (why (with_sps (.max_dec_pics (sps) 0))) "the clip keeps no pictures")))
+
+; cu_qp_delta's depth, 0 to the CTB's log2 less the least coding block's,
+; 6 - 3 = 3: 0 and 3 are taken, and -1 and 4 not.
+(def test_qp_delta_depth () int
+  (let no "the clip's CU QP delta depth is past its coding blocks"
+    (add (check_str "0" (why (with_pps (.cu_qp_delta_depth (pps) 0))) "taken")
+      (add (check_str "3" (why (with_pps (.cu_qp_delta_depth (pps) 3))) "taken")
+        (add (check_str "-1" (why (with_pps (.cu_qp_delta_depth (pps) -1))) no) (check_str "4" (why (with_pps (.cu_qp_delta_depth (pps) 4))) no))))))
+
+; With no CU QP deltas the depth is 0; and with coding blocks of 64, too.
+(def test_qp_delta_off () int
+  (let (no "the clip's CU QP delta depth is past its coding blocks"
+        off (.cu_qp_delta (pps) false))
+    (add (check_str "off, 0" (why (with_pps (.cu_qp_delta_depth off 0))) "taken")
+      (add (check_str "off, 1" (why (with_pps off)) no) (check_str "64, 1" (why (with_sps (.log2_min_cb (sps) 6))) no)))))
+
+; The merge level is 4 pixels at least: log2 2, as the clip has it, is
+; taken, and 1 not.
+(def test_merge_level_least () int
+  (check_str "1" (why (with_pps (.log2_merge_level (pps) 1))) "the clip's merge level is under 4 pixels"))
+
+; The Cb and Cr QP offsets, -12 to 12: both ends are taken, and 13 and
+; -13 not, either of them.
+(def test_qp_offsets () int
+  (let no "the clip's Cb or Cr QP offset is not -12 to 12"
+    (add (check_str "ends" (why (with_pps (.cr_qp_offset (.cb_qp_offset (pps) -12) 12))) "taken")
+      (add (check_str "other ends" (why (with_pps (.cr_qp_offset (.cb_qp_offset (pps) 12) -12))) "taken")
+        (add (check_str "Cb 13" (why (with_pps (.cb_qp_offset (pps) 13))) no) (check_str "Cr -13" (why (with_pps (.cr_qp_offset (pps) -13))) no))))))
+
+; A clip breaking several rules is refused for the first, the SPS's
+; before the PPS's: 4:2:2 before tiles.
+(def test_first_rule () int
+  (check_str "first" (why (HevcStream (.chroma_format (sps) 2) (.tiles (pps) true))) "the clip is not 4:2:0"))

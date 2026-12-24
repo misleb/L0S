@@ -1,0 +1,171 @@
+; hevc_list.l0 -- one frame's command list for the Raspberry Pi 5's HEVC
+; decoder: the writes its first phase makes, in order, from a clip's
+; settings, a frame of its record and where its slice data is. For a
+; picture of one slice with no tiles and no WPP, as every clip's is
+; (hevc_setup, hevc_record_check). Values are packed here, not checked:
+; the settings and the frame are to be ones those two took. Pure.
+;
+; The caller sees to where the slice data is: that all of the frame's
+; slice_len bytes are there, in memory the decoder may read, at a device
+; address that is not negative and whose 64-byte units fit 32 bits.
+
+; An entry of the list: a register's or a table word's offset, and the
+; 32-bit value written there.
+(data HevcEntry (HevcEntry (reg int) (value int)))
+
+; The registers the list writes, each by its offset.
+(def hevc_r_sps0 () int 0)            ; 0x00
+(def hevc_r_sps1 () int 4)            ; 0x04
+(def hevc_r_pps () int 8)             ; 0x08
+(def hevc_r_slice () int 12)          ; 0x0C
+(def hevc_r_tilestart () int 16)      ; 0x10
+(def hevc_r_tileend () int 20)        ; 0x14
+(def hevc_r_slicestart () int 24)     ; 0x18
+(def hevc_r_mode () int 28)           ; 0x1C
+(def hevc_r_qp () int 48)             ; 0x30
+(def hevc_r_control () int 52)        ; 0x34
+(def hevc_r_status () int 56)         ; 0x38
+(def hevc_r_bfbase () int 64)         ; 0x40
+(def hevc_r_bfnum () int 68)          ; 0x44
+(def hevc_r_bfcontrol () int 72)      ; 0x48
+(def hevc_r_slicecmds () int 96)      ; 0x60
+(def hevc_r_begintileend () int 100)  ; 0x64
+(def hevc_r_transfer () int 104)      ; 0x68
+
+; Where the CABAC table and the slice messages start.
+(def hevc_t_cabac () int 4096)        ; 0x1000
+(def hevc_t_messages () int 16384)    ; 0x4000
+
+; How many CTBs of 64 cover n pixels, and how many pixels of the last
+; they cover, 1 to 64.
+(def hevc_ctbs ((n int)) int (div (add n 63) 64))
+(def hevc_last_ctb ((n int)) int (sub n (mul 64 (sub (hevc_ctbs n) 1))))
+
+; Whether frame f is a P frame; every other is an I.
+(def hevc_is_p ((f HevcRecFrame)) bool (eq (.slice f) 1))
+
+; The command list of frame f of a clip of settings s, its slice data's
+; first byte at device address at: the bitstream, the CABAC table, the
+; slice messages, the settings, the one entry point, and the end of the
+; slice.
+(def hevc_list ((s HevcStream) (f HevcRecFrame) (at int)) (list HevcEntry)
+  (append (hevc_list_stream f at)
+          (append (hevc_list_cabac f)
+                  (append (hevc_list_messages f) (append (hevc_list_settings s f) (hevc_list_entry s f))))))
+
+; The bitstream: its address in 64-byte units, its length, and its start
+; within those 64 bytes, first with bit 7, stop, then with bit 6, which
+; has the decoder take the emulation-prevention bytes out. That the
+; first of the two has the start as well is assumed, and is the same
+; either way when at is a multiple of 64, as a caller should have it.
+(def hevc_list_stream ((f HevcRecFrame) (at int)) (list HevcEntry)
+  (let off (bit_and at 63)
+    (cons (HevcEntry (hevc_r_bfbase) (bit_shr at 6))
+          (cons (HevcEntry (hevc_r_bfnum) (.slice_len f))
+                (cons (HevcEntry (hevc_r_bfcontrol) (bit_or off 128))
+                      (cons (HevcEntry (hevc_r_bfcontrol) (bit_or off 64)) (nil HevcEntry)))))))
+
+; The CABAC table's 39 words for the frame's slice, then TRANSFER, which
+; has the decoder keep a copy of them: 20 in the bits from 12 and in
+; those from 6.
+(def hevc_list_cabac ((f HevcRecFrame)) (list HevcEntry)
+  (append (hevc_entries (hevc_t_cabac) (hevc_cabac_words (if (hevc_is_p f) (HevcP) (HevcI)) (hevc_rec_flag f 0) (.qp f)))
+          (cons (HevcEntry (hevc_r_transfer) (bit_or (bit_shl 20 12) (bit_shl 20 6))) (nil HevcEntry))))
+
+; The words ws written one after another from offset at.
+(def hevc_entries ((at int) (ws (list int))) (list HevcEntry)
+  (if (is_empty ws) (nil HevcEntry) (cons (HevcEntry at (head ws)) (hevc_entries (add at 4) (tail ws)))))
+
+; How many slice messages there are, for slice 0, and the messages.
+(def hevc_list_messages ((f HevcRecFrame)) (list HevcEntry)
+  (let ms (hevc_messages f)
+    (cons (HevcEntry (hevc_r_slicecmds) (length ms)) (hevc_entries (hevc_t_messages) ms))))
+
+; A frame's slice messages, 16 bits each: the slice, each reference, the
+; deblocking filter's word, and the slice's own Cb and Cr QP offsets, 5
+; bits of two's complement each.
+(def hevc_messages ((f HevcRecFrame)) (list int)
+  (cons (hevc_slice_message f)
+        (append (if (hevc_is_p f) (hevc_ref_messages (.refs f)) (nil int))
+                (cons (hevc_deblock_message f)
+                      (cons (bit_or (bit_and (.cb f) 31) (bit_shl (bit_and (.cr f) 31) 5)) (nil int))))))
+
+; The slice's message: bits 0-1 its type as the decoder numbers it, 1 I
+; and 2 P; 2-5 the references in use; 10 whether none comes after this
+; picture, 0 for an I; 11-13 the merge candidates; 14 the co-located
+; picture from list 0, 1 as no clip uses temporal MVP.
+(def hevc_slice_message ((f HevcRecFrame)) int
+  (if (hevc_is_p f)
+      (bit_or (bit_or 2 (bit_shl (length (.refs f)) 2))
+              (bit_or (bit_shl (hevc_bit (hevc_none_after (.refs f) (.poc f))) 10)
+                      (bit_or (bit_shl (.merge f) 11) (bit_shl 1 14))))
+      (bit_or 1 (bit_shl 1 14))))
+
+; Whether no reference of refs has an order count past poc (H.265
+; 8.3.5's NoBackwardPredFlag).
+(def hevc_none_after ((refs (list HevcRef)) (poc int)) bool
+  (if (is_empty refs) true (if (gt (.poc (head refs)) poc) false (hevc_none_after (tail refs) poc))))
+
+; Each reference's two messages: its slot, and its order count's low 16
+; bits. None is long-term or weighted.
+(def hevc_ref_messages ((refs (list HevcRef))) (list int)
+  (if (is_empty refs)
+      (nil int)
+      (cons (.slot (head refs)) (cons (bit_and (.poc (head refs)) 65535) (hevc_ref_messages (tail refs))))))
+
+; The deblocking filter's message: bits 0-3 and 4-7 its beta and tc
+; offsets, halved, 4 bits of two's complement each; 8 the filter off; 9
+; filtering across slices; 10 across tiles, 1, as H.265 7.4.3.3.1 infers
+; it for a picture without tiles.
+(def hevc_deblock_message ((f HevcRecFrame)) int
+  (bit_or (bit_or (bit_and (.beta f) 15) (bit_shl (bit_and (.tc f) 15) 4))
+          (bit_or (bit_shl (hevc_bit (hevc_rec_flag f 3)) 8)
+                  (bit_or (bit_shl (hevc_bit (hevc_rec_flag f 4)) 9) (bit_shl 1 10)))))
+
+; The clip's SPS words, the PPS word with the slice's QP offsets, and
+; the slice's first CTB, the picture's.
+(def hevc_list_settings ((s HevcStream) (f HevcRecFrame)) (list HevcEntry)
+  (cons (HevcEntry (hevc_r_sps0) (hevc_sps0 (.sps s)))
+        (cons (HevcEntry (hevc_r_sps1) (hevc_sps1 (.sps s)))
+              (cons (HevcEntry (hevc_r_pps) (hevc_pps_slice s (.cb f) (.cr f)))
+                    (cons (HevcEntry (hevc_r_slicestart) 0) (nil HevcEntry))))))
+
+; The one entry point, the whole picture: the tile from CTB 0, 0 to the
+; last, its column in bits 0-15 and its row from 16; the slice's word;
+; its QP; MODE, 0xFFFF for a picture without WPP, with bits 17 and 18 as
+; it ends at the last column and row; and its first CTB, which starts
+; it. Then the slice's end expected at the last CTB.
+(def hevc_list_entry ((s HevcStream) (f HevcRecFrame)) (list HevcEntry)
+  (let (col (sub (hevc_ctbs (.width (.sps s))) 1)
+        row (sub (hevc_ctbs (.height (.sps s))) 1)
+        last (bit_or col (bit_shl row 16)))
+    (cons (HevcEntry (hevc_r_tilestart) 0)
+          (cons (HevcEntry (hevc_r_tileend) last)
+                (cons (HevcEntry (hevc_r_begintileend) last)
+                      (cons (HevcEntry (hevc_r_slice) (hevc_slice_word s f))
+                            (cons (HevcEntry (hevc_r_qp) (hevc_clip 0 51 (.qp f)))
+                                  (cons (HevcEntry (hevc_r_mode) (bit_or 65535 (bit_or (bit_shl 1 17) (bit_shl 1 18))))
+                                        (cons (HevcEntry (hevc_r_control) 0)
+                                              (cons (HevcEntry (hevc_r_status) (bit_or 1 (bit_or (bit_shl col 5) (bit_shl row 18))))
+                                                    (nil HevcEntry)))))))))))
+
+; SLICE: bits 0-3 the merge candidates and 4-7 the references in use,
+; both 0 for an I; 12-13 the type as H.265 numbers it, 1 P and 2 I; 14
+; and 15 SAO of luma and of chroma; 17-23 the pixels of the last column
+; of CTBs and 24-31 those of the last row, of the coded picture.
+(def hevc_slice_word ((s HevcStream) (f HevcRecFrame)) int
+  (bit_or (bit_or (if (hevc_is_p f) (bit_or (.merge f) (bit_shl (length (.refs f)) 4)) 0)
+                  (bit_shl (.slice f) 12))
+          (bit_or (bit_or (bit_shl (hevc_bit (hevc_rec_flag f 1)) 14) (bit_shl (hevc_bit (hevc_rec_flag f 2)) 15))
+                  (bit_or (bit_shl (hevc_last_ctb (.width (.sps s))) 17) (bit_shl (hevc_last_ctb (.height (.sps s))) 24)))))
+
+; The list as the decoder reads it from memory: 8 bytes an entry, the
+; offset in bits 0-15 and the value in bits 32-63, least significant
+; byte first.
+(def hevc_list_bytes ((es (list HevcEntry))) bytes (bytes_from_list (hevc_list_onto (rev es) (nil int))))
+
+; The bytes of entries es, the last first, before acc.
+(def hevc_list_onto ((es (list HevcEntry)) (acc (list int))) (list int)
+  (if (is_empty es)
+      acc
+      (hevc_list_onto (tail es) (append (u32_le (.reg (head es))) (append (u32_le (.value (head es))) acc)))))

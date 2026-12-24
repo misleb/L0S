@@ -1,0 +1,345 @@
+; hevc_record_test.l0 -- tests of a clip's record, read and checked.
+; Each record is built here, byte by byte, as ShowOff's writeRecord
+; lays it out; none comes from a real clip.
+
+; n zero bytes.
+(def rt_zeros ((n int)) (list int) (if (le n 0) (nil int) (cons 0 (rt_zeros (sub n 1)))))
+
+; The low byte of n, as a list.
+(def rt_byte ((n int)) (list int) (cons (bit_and n 255) (nil int)))
+
+; The numbers of s, a space between.
+(def rt_nums ((s (list int))) (list int)
+  (match (word_numbers (split_spaces s)) ((Some ns) ns) ((None) (nil int))))
+
+; Each of ns as four bytes, least significant first.
+(def rt_u32s ((ns (list int))) (list int)
+  (if (is_empty ns) (nil int) (append (u32_le (head ns)) (rt_u32s (tail ns)))))
+
+; The fixed values of the measured clips' records: CBs of 8, CTBs of 64,
+; transform blocks 4 to 32, no extra transform depth, 8-bit 4:2:0, no
+; AMP, SAO, strong intra smoothing, CU QP deltas at depth 1, sign data
+; hiding, merge level 2, loop filter across slices, 5 pictures held.
+(def rt_fixed () (list int) (rt_nums "3 6 2 5 0 0 8 8 1 0 1 1 1 5 0 0 1 0 0 0 2 1 5"))
+
+; A header of count frames with the fixed values fx: 816 by 1080 coded,
+; 810 by 1080 shown from 0 0, 30000 frames in 1001 seconds.
+(def rt_header ((count int) (fx (list int))) (list int)
+  (append "GL0WHVR1"
+          (append (rt_u32s (cons 128 (cons 64 (cons count (rt_nums "816 1080 0 0 810 1080 30000 1001")))))
+                  (append fx (rt_zeros (sub 76 (length fx)))))))
+
+; A frame as its 64 bytes.
+(def rt_frame_bytes ((f HevcRecFrame)) (list int)
+  (append (rt_u32s (cons (.au f) (cons (.au_len f) (cons (.slice_at f) (cons (.slice_len f) (cons (.poc f) (nil int)))))))
+          (append (cons (.nal f) (cons (.slice f) (cons (.slot f) (cons (.qp f) (cons (.merge f) (cons (.nrefs f) (cons (.flags f) (nil int))))))))
+                  (append (append (rt_byte (.beta f)) (append (rt_byte (.tc f)) (append (rt_byte (.cb f)) (append (rt_byte (.cr f)) (rt_byte 0)))))
+                          (rt_refs_bytes (.refs f) 4)))))
+
+; refs as four entries of 8 bytes, a slot, three zeros and an order
+; count, the unused ones zero.
+(def rt_refs_bytes ((refs (list HevcRef)) (k int)) (list int)
+  (if (le k 0)
+      (nil int)
+      (if (is_empty refs)
+          (append (rt_zeros 8) (rt_refs_bytes refs (sub k 1)))
+          (append (cons (.slot (head refs)) (rt_zeros 3))
+                  (append (u32_le (.poc (head refs))) (rt_refs_bytes (tail refs) (sub k 1)))))))
+
+; A reference.
+(def rt_ref ((slot int) (poc int)) HevcRef (HevcRef slot poc))
+
+; Frames of 50 bytes each, from 50 × n, slice data from 20 in: an IDR
+; at order count 0, then P frames referring to the frames before.
+; Flags: 2 and 4 SAO, 16 loop filter across slices, 32 no backward
+; references, 64 random access.
+(def rt_idr ((n int) (slot int)) HevcRecFrame
+  (HevcRecFrame (mul 50 n) 50 (add (mul 50 n) 20) 30 0 20 2 slot 30 0 86 0 0 0 0 0 (nil HevcRef)))
+(def rt_p ((n int) (poc int) (slot int) (refs (list HevcRef))) HevcRecFrame
+  (HevcRecFrame (mul 50 n) 50 (add (mul 50 n) 20) 30 poc 1 1 slot 30 3 54 0 0 0 0 (length refs) refs))
+
+; The three frames of the base record: IDR 0; P 1 referring to 0; P 2
+; referring to 1 and 0.
+(def rt_base () (list HevcRecFrame)
+  (cons (rt_idr 0 0)
+        (cons (rt_p 1 1 1 (cons (rt_ref 0 0) (nil HevcRef)))
+              (cons (rt_p 2 2 2 (cons (rt_ref 1 1) (cons (rt_ref 0 0) (nil HevcRef)))) (nil HevcRecFrame)))))
+
+; A record of frames fs with fixed values fx, as bytes; the same with
+; the measured fixed values.
+(def rt_record_fx ((fs (list HevcRecFrame)) (fx (list int))) bytes
+  (bytes_from_list (append (rt_header (length fs) fx) (rt_frames_bytes fs))))
+(def rt_record ((fs (list HevcRecFrame))) bytes (rt_record_fx fs (rt_fixed)))
+(def rt_frames_bytes ((fs (list HevcRecFrame))) (list int)
+  (if (is_empty fs) (nil int) (append (rt_frame_bytes (head fs)) (rt_frames_bytes (tail fs)))))
+
+; The bytes of b with byte i set to v.
+(def rt_poke ((b bytes) (i int) (v int)) bytes
+  (bytes_from_list (rt_poke_list (rt_bytes_list b 0) i v)))
+(def rt_bytes_list ((b bytes) (i int)) (list int)
+  (if (ge i (bytes_len b)) (nil int) (cons (bytes_get b i) (rt_bytes_list b (add i 1)))))
+(def rt_poke_list ((xs (list int)) (i int) (v int)) (list int)
+  (if (is_empty xs) xs (if (eq i 0) (cons v (tail xs)) (cons (head xs) (rt_poke_list (tail xs) (sub i 1) v)))))
+
+; fs with frame k replaced by f.
+(def rt_put ((fs (list HevcRecFrame)) (k int) (f HevcRecFrame)) (list HevcRecFrame)
+  (if (eq k 0) (cons f (tail fs)) (cons (head fs) (rt_put (tail fs) (sub k 1) f))))
+
+; Numbers, as 1,0.
+(def rt_ids ((ns (list int))) (list int)
+  (if (is_empty ns) "" (if (is_empty (tail ns)) (digits (head ns)) (append (digits (head ns)) (append "," (rt_ids (tail ns)))))))
+
+; Frames as the scheduler takes them: N:REFS, N! for an IDR.
+(def rt_frames_text ((fs (list HevcFrame))) (list int)
+  (if (is_empty fs)
+      ""
+      (let (f (head fs)
+            one (append (digits (.id f)) (append (if (.idr f) "!" "") (append ":" (rt_ids (.refs f))))))
+        (if (is_empty (tail fs)) one (append one (append " " (rt_frames_text (tail fs))))))))
+
+; What reading and checking b, against a stream of len bytes, comes to:
+; the frames, or why not.
+(def rt_outcome ((b bytes) (len int)) (list int)
+  (match (hevc_record_read b)
+    ((Err why) why)
+    ((Ok r) (match (hevc_record_check b r len) ((Err why) why) ((Ok fs) (rt_frames_text fs))))))
+
+; The same for frames fs, whose stream ends after 50 bytes each.
+(def rt_checked ((fs (list HevcRecFrame))) (list int) (rt_outcome (rt_record fs) (mul 50 (length fs))))
+
+; The numbers a record holds, least significant byte first, each of its
+; four bytes in its place, and the signed ones below zero.
+(def test_numbers () int
+  (let b (bytes_from_list (rt_nums "4 3 2 1 254 255 255 255 255"))
+    (add (check_int "u32" (le_u32 b 0) 16909060)
+      (add (check_int "s32" (hevc_s32 b 4) -2)
+        (add (check_int "s32 high" (hevc_s32 b 0) 16909060)
+             (check_int "s8" (hevc_s8 b 8) -1))))))
+
+; The base record reads, and its frames come out as the scheduler takes
+; them, references as frame numbers.
+(def test_base () int
+  (check_str "frames" (rt_checked (rt_base)) "0!: 1:0 2:1,0"))
+
+; Its header, read.
+(def test_header_read () int
+  (match (hevc_record_read (rt_record (rt_base)))
+    ((Err why) (check_str "read" why "-"))
+    ((Ok r)
+      (check_str "header"
+                 (rt_ids (cons (.count r) (cons (.coded_w r) (cons (.coded_h r) (cons (.shown_x r) (cons (.shown_y r) (cons (.shown_w r) (cons (.shown_h r) (cons (.fps_num r) (cons (.fps_den r) (cons (if (.sao r) 1 0) (nil int))))))))))))
+                 "3,816,1080,0,0,810,1080,30000,1001,1"))))
+
+; The settings the header gives, as hevc_setup makes them into words.
+; SPS0 3 + 6 × 16 + 2 × 2^8 + 5 × 2^12 + 8 × 2^16 + 8 × 2^20 = 8933987;
+; SPS1 2^16 + 2^21 = 2162688; PPS 6 - 1 = 5, CU QP deltas 16, sign
+; hiding 128: 149; FRAMESIZE 1080 × 2^16 + 816 = 70779696; NUMROWS 17.
+(def test_setup_words () int
+  (match (hevc_record_read (rt_record (rt_base)))
+    ((Err why) (check_str "read" why "-"))
+    ((Ok r)
+      (match (hevc_setup (.stream r))
+        ((HevcRefused why) (check_str "setup" why "-"))
+        ((HevcTaken w)
+          (check_str "words" (rt_ids (cons (.sps0 w) (cons (.sps1 w) (cons (.pps w) (cons (.framesize w) (cons (.numrows w) (nil int)))))))
+                     "8933987,2162688,149,70779696,17"))))))
+
+; The PPS's QP offsets are signed bytes: 253 is -3.
+(def test_signed_offsets () int
+  (match (hevc_record_read (rt_record_fx (rt_base) (rt_nums "3 6 2 5 0 0 8 8 1 0 1 1 1 5 0 0 1 0 253 2 2 1 5")))
+    ((Err why) (check_str "read" why "-"))
+    ((Ok r) (add (check_int "cb" (.cb_qp_offset (.pps (.stream r))) -3) (check_int "cr" (.cr_qp_offset (.pps (.stream r))) 2)))))
+
+; Why a header is refused, for each rule; the setup's own refusals
+; come through.
+(def rt_header_why ((b bytes)) (list int)
+  (match (hevc_record_read b) ((Err why) why) ((Ok r) "read")))
+(def test_header_refusals () int
+  (let b (rt_record (rt_base))
+    (add (check_str "short" (rt_header_why (bytes_from_list (rt_zeros 100))) "the record is shorter than its header")
+      (add (check_str "magic" (rt_header_why (rt_poke b 7 50)) "not a GL0WHVR1 record")
+        (add (check_str "sizes" (rt_header_why (rt_poke b 12 32)) "the record's header and frame sizes are not 128 and 64")
+          (add (check_str "none" (rt_header_why (bytes_from_list (rt_header 0 (rt_fixed)))) "the record has no frames")
+            (add (check_str "length" (rt_header_why (rt_poke b 16 4)) "the record's length does not match its 4 frames")
+              (add (check_str "rate" (rt_header_why (rt_poke (rt_poke b 48 0) 49 0)) "the record has no frame rate")
+                (add (check_str "window" (rt_header_why (rt_poke b 28 7)) "the picture shown is outside the coded one")
+                  (add (check_str "flag" (rt_header_why (rt_poke b 61 2)) "a fixed flag of the record is neither 0 nor 1")
+                    (add (check_str "reserved" (rt_header_why (rt_poke b 100 1)) "a byte past the record's fixed values is set")
+                         (check_str "setup" (rt_header_why (rt_poke b 53 5)) "the clip's CTBs are not 64 pixels"))))))))))))
+
+; What a header comes to with fixed value k set to each of vs in turn:
+; "+" if it is read, "-" if not.
+(def rt_takes ((k int) (vs (list int))) (list int)
+  (if (is_empty vs) "" (append (if (eq (rt_header_why (rt_poke (rt_record (rt_base)) (add 52 k) (head vs))) "read") "+" "-") (rt_takes k (tail vs)))))
+
+; The header's blocks, at each end and past it, for a clip of 816 by
+; 1080: the least coding block 8 alone, as neither 816 nor 1080 is a
+; whole number of 64, nor 1080 of 16; transform blocks of 4 alone to 4 to
+; 32; and hierarchy depths of 0 to 4. 16 for the least coding block is
+; the value that reached the CTB size's bits of SPS0.
+(def test_header_blocks () int
+  (add (check_str "least coding block" (rt_takes 0 (rt_nums "2 3 4 6 7 16")) "-+----")
+    (add (check_str "why 16" (rt_header_why (rt_poke (rt_record (rt_base)) 52 16)) "the clip's least coding block is not 8 to 64 pixels")
+      (add (check_str "least transform block" (rt_takes 2 (rt_nums "0 1 2 3 18")) "--+--")
+        (add (check_str "greatest transform block" (rt_takes 3 (rt_nums "1 2 5 6 21")) "-++--")
+          (add (check_str "intra depth" (rt_takes 4 (rt_nums "0 4 5 16")) "++--") (check_str "inter depth" (rt_takes 5 (rt_nums "0 4 5 255")) "++--")))))))
+
+; Its picture settings, the same way: the CTB's log2 less cu_qp_delta's
+; depth, 3 to 6; the Cb and Cr QP offsets, signed, so 244 is -12 and 243
+; -13; the merge level, log2 2 to 6; and the pictures kept, 1 to 5.
+(def test_header_pictures () int
+  (add (check_str "CU QP delta" (rt_takes 13 (rt_nums "2 3 6 7 255")) "-++--")
+    (add (check_str "Cb offset" (rt_takes 18 (rt_nums "243 244 0 12 13")) "-+++-")
+      (add (check_str "Cr offset" (rt_takes 19 (rt_nums "243 244 0 12 13")) "-+++-")
+        (add (check_str "merge level" (rt_takes 20 (rt_nums "0 1 2 6 7")) "--++-") (check_str "pictures" (rt_takes 22 (rt_nums "0 1 5 6")) "-++-"))))))
+
+; With no CU QP deltas, the CTB's log2 is 6 and nothing taken off it.
+(def test_header_no_qp_delta () int
+  (let off (rt_poke (rt_record (rt_base)) 64 0)
+    (add (check_str "5" (rt_header_why off) "the clip's CU QP delta depth is past its coding blocks") (check_str "6" (rt_header_why (rt_poke off 65 6)) "read"))))
+
+; What the base record comes to with frame k replaced by f.
+(def rt_frame_why ((k int) (f HevcRecFrame)) (list int) (rt_checked (rt_put (rt_base) k f)))
+
+; P 1 of the base record.
+(def rt_p1 () HevcRecFrame (rt_p 1 1 1 (cons (rt_ref 0 0) (nil HevcRef))))
+
+; Where a frame lies: each rule refuses, saying which frame and why.
+(def test_frame_place () int
+  (add (check_str "gap" (rt_frame_why 1 (.au (rt_p1) 51)) "frame 1: its access unit does not follow the one before")
+    (add (check_str "empty" (rt_frame_why 2 (.au_len (rt_p 2 2 2 (cons (rt_ref 1 1) (nil HevcRef))) 0)) "frame 2: its access unit is empty")
+      (add (check_str "slice before" (rt_frame_why 1 (.slice_at (rt_p1) 49)) "frame 1: its slice data is outside its access unit")
+        (add (check_str "slice past" (rt_frame_why 1 (.slice_len (rt_p1) 31)) "frame 1: its slice data is outside its access unit")
+             (check_str "cover" (rt_outcome (rt_record (rt_base)) 151) "the record's frames cover 150 bytes of the stream's 151"))))))
+
+; What kind of picture a frame is.
+(def test_frame_kinds () int
+  (add (check_str "CRA" (rt_frame_why 1 (.nal (rt_p1) 21)) "frame 1: its NAL unit type 21 is neither IDR nor trailing")
+    (add (check_str "first" (rt_frame_why 0 (.flags (.nal (rt_idr 0 0) 1) 22)) "frame 0: the first frame is not an IDR")
+      (add (check_str "random access" (rt_frame_why 1 (.flags (rt_p1) 118)) "frame 1: its random-access flag does not match its NAL unit type")
+        (add (check_str "unknown flag" (rt_frame_why 1 (.flags (rt_p1) 182)) "frame 1: it has a flag the record does not define")
+          (add (check_str "B" (rt_frame_why 1 (.slice (rt_p1) 0)) "frame 1: its slice type 0 is neither I nor P")
+               (check_str "IDR P" (rt_frame_why 0 (.slice (rt_idr 0 0) 1)) "frame 0: an IDR that is not an I slice")))))))
+
+; A frame's values.
+(def test_frame_values () int
+  (add (check_str "I refs" (rt_frame_why 0 (.refs (.nrefs (rt_idr 0 0) 1) (cons (rt_ref 0 0) (nil HevcRef)))) "frame 0: an I slice with references")
+    (add (check_str "P none" (rt_frame_why 1 (.refs (.nrefs (rt_p1) 0) (nil HevcRef))) "frame 1: a P slice with 0 references, not 1 to 4")
+      (add (check_str "P five" (rt_frame_why 1 (.nrefs (rt_p1) 5)) "frame 1: a P slice with 5 references, not 1 to 4")
+        (add (check_str "slot" (rt_frame_why 1 (.slot (rt_p1) 16)) "frame 1: its slot 16 is past 15")
+          (add (check_str "QP" (rt_frame_why 1 (.qp (rt_p1) 52)) "frame 1: its QP 52 is outside 0 to 51")
+            (add (check_str "I merge" (rt_frame_why 0 (.merge (rt_idr 0 0) 1)) "frame 0: an I slice with merge candidates")
+              (add (check_str "P merge" (rt_frame_why 1 (.merge (rt_p1) 6)) "frame 1: its merge candidates, 6, are not 1 to 5")
+                   (check_str "SAO off" (rt_outcome (rt_record_fx (rt_base) (rt_nums "3 6 2 5 0 0 8 8 1 0 0 1 1 5 0 0 1 0 0 0 2 1 5")) 150)
+                              "frame 0: it uses SAO, which the clip has off")))))))))
+
+; The frames of the base record, as they read.
+(def rt_base_text () (list int) "0!: 1:0 2:1,0")
+
+; The deblocking offsets, halved, -6 to 6: both ends are taken, and 7 and
+; -7 not, either of them, in an I slice or a P.
+(def test_deblock_range () int
+  (let no "its deblocking beta or tc offset is not -6 to 6"
+    (add (check_str "ends" (rt_frame_why 1 (.tc (.beta (rt_p1) -6) 6)) (rt_base_text))
+      (add (check_str "other ends" (rt_frame_why 1 (.tc (.beta (rt_p1) 6) -6)) (rt_base_text))
+        (add (check_str "beta 7" (rt_frame_why 0 (.beta (rt_idr 0 0) 7)) (append "frame 0: " no))
+          (add (check_str "beta -7" (rt_frame_why 1 (.beta (rt_p1) -7)) (append "frame 1: " no))
+            (add (check_str "tc 7" (rt_frame_why 1 (.tc (rt_p1) 7)) (append "frame 1: " no))
+                 (check_str "tc -7" (rt_frame_why 0 (.tc (rt_idr 0 0) -7)) (append "frame 0: " no)))))))))
+
+; What the base record comes to with P 1's Cb and Cr QP offsets cb and cr,
+; in a clip whose own are 5 and -7.
+(def rt_offsets ((cb int) (cr int)) (list int)
+  (rt_outcome (rt_record_fx (rt_put (rt_base) 1 (.cr (.cb (rt_p1) cb) cr)) (rt_nums "3 6 2 5 0 0 8 8 1 0 1 1 1 5 0 0 1 0 5 249 2 1 5")) 150))
+
+; A slice's Cb and Cr QP offsets, -12 to 12, and so is each with the
+; clip's added: 5 + 7 = 12 and 5 - 12 = -7 are taken, as are -7 - 5 = -12
+; and -7 + 12 = 5; 5 + 8 = 13, -7 - 6 = -13, and -13 and 13 themselves
+; are not.
+(def test_chroma_range () int
+  (let no "frame 1: its Cb or Cr QP offset, or that and the clip's, is not -12 to 12"
+    (add (check_str "sums" (rt_offsets 7 -5) (rt_base_text))
+      (add (check_str "ends" (rt_offsets -12 12) (rt_base_text))
+        (add (check_str "Cb sum" (rt_offsets 8 0) no)
+          (add (check_str "Cr sum" (rt_offsets 0 -6) no)
+            (add (check_str "Cb" (rt_offsets -13 0) no) (check_str "Cr" (rt_offsets 0 13) no))))))))
+
+; Flags that cannot be: filtering across slices in a clip that has it
+; off; cabac_init_flag, or no backward references, in an I slice; and a P
+; without the latter, as every frame comes after those it refers to.
+(def test_frame_flags () int
+  (add (check_str "filter off" (rt_outcome (rt_record_fx (rt_base) (rt_nums "3 6 2 5 0 0 8 8 1 0 1 1 1 5 0 0 1 0 0 0 2 0 5")) 150)
+                  "frame 0: it filters across slices, which the clip has off")
+    (add (check_str "I init" (rt_frame_why 0 (.flags (rt_idr 0 0) 87)) "frame 0: an I slice with cabac_init_flag")
+      (add (check_str "I backward" (rt_frame_why 0 (.flags (rt_idr 0 0) 118)) "frame 0: its no-backward-references flag does not match its slice type")
+        (add (check_str "P backward" (rt_frame_why 1 (.flags (rt_p1) 22)) "frame 1: its no-backward-references flag does not match its slice type")
+             (check_str "P init" (rt_frame_why 1 (.flags (rt_p1) 55)) (rt_base_text)))))))
+
+; A reference is less than 2^15 before: 32767 is taken, and 32768 not, as
+; its low 16 bits would be those of a picture after.
+(def test_order_range () int
+  (add (check_str "32767" (rt_frame_why 2 (rt_p 2 32767 2 (cons (rt_ref 0 0) (nil HevcRef)))) "0!: 1:0 2:0")
+       (check_str "32768" (rt_frame_why 2 (rt_p 2 32768 2 (cons (rt_ref 1 1) (cons (rt_ref 0 0) (nil HevcRef)))))
+                  "frame 2: its reference with order count 0 is more than 32767 before it")))
+
+; The distance is the whole of it, not its low 16 bits: those of 65536
+; are 0, and it is refused.
+(def test_order_full_turn () int
+  (check_str "65536" (rt_frame_why 2 (rt_p 2 65536 2 (cons (rt_ref 0 0) (nil HevcRef)))) "frame 2: its reference with order count 0 is more than 32767 before it"))
+
+; Nor does it matter that the order counts' own low 16 bits start again:
+; 65536 refers to 65534, 2 before, though 0 is less than 65534.
+(def test_order_wrap () int
+  (check_str "2 before"
+             (rt_checked (cons (rt_idr 0 0)
+                               (cons (rt_p 1 32767 1 (cons (rt_ref 0 0) (nil HevcRef)))
+                                     (cons (rt_p 2 65534 2 (cons (rt_ref 1 32767) (nil HevcRef)))
+                                           (cons (rt_p 3 65536 3 (cons (rt_ref 2 65534) (nil HevcRef))) (nil HevcRecFrame))))))
+             "0!: 1:0 2:1 3:2"))
+
+; n frames after an IDR in slot 0, each in the next slot and referring
+; to the one before alone.
+(def rt_chain ((n int)) (list HevcRecFrame)
+  (if (eq n 0) (cons (rt_idr 0 0) (nil HevcRecFrame))
+      (append (rt_chain (sub n 1)) (cons (rt_p n n n (cons (rt_ref (sub n 1) (sub n 1)) (nil HevcRef))) (nil HevcRecFrame)))))
+
+; A clip that keeps 5 pictures has slots 0 to 4, and one that keeps 3,
+; 0 to 2: a chain that never uses a slot again is refused at the first
+; slot past them, so it cannot hold every picture it has.
+(def test_slots_kept () int
+  (add (check_str "5 of 5" (rt_checked (rt_chain 4)) "0!: 1:0 2:1 3:2 4:3")
+    (add (check_str "6 of 5" (rt_checked (rt_chain 5)) "frame 5: its slot 5 is past the 5 pictures the clip keeps")
+      (let three (rt_nums "3 6 2 5 0 0 8 8 1 0 1 1 1 5 0 0 1 0 0 0 2 1 3")
+        (add (check_str "3 of 3" (rt_outcome (rt_record_fx (rt_chain 2) three) 150) "0!: 1:0 2:1")
+             (check_str "4 of 3" (rt_outcome (rt_record_fx (rt_chain 3) three) 200) "frame 3: its slot 3 is past the 3 pictures the clip keeps"))))))
+
+; Order counts and references.
+(def test_frame_order () int
+  (add (check_str "IDR count" (rt_frame_why 0 (.poc (rt_idr 0 0) 4)) "frame 0: an IDR whose order count is not 0")
+    (add (check_str "count back" (rt_frame_why 2 (rt_p 2 1 2 (cons (rt_ref 1 1) (nil HevcRef)))) "frame 2: its order count does not follow the one before")
+      (add (check_str "not held" (rt_frame_why 2 (rt_p 2 2 2 (cons (rt_ref 1 0) (nil HevcRef)))) "frame 2: its reference with order count 0 is not held in slot 1")
+           (check_str "empty slot" (rt_frame_why 2 (rt_p 2 2 2 (cons (rt_ref 5 1) (nil HevcRef)))) "frame 2: its reference with order count 1 is not held in slot 5")))))
+
+; A picture put in a slot puts out the one before: frame 2 takes slot 0
+; from the IDR, so frame 3 cannot refer to the IDR there.
+(def test_slot_reused () int
+  (let fs (cons (rt_idr 0 0) (cons (rt_p1) (cons (rt_p 2 2 0 (cons (rt_ref 1 1) (nil HevcRef))) (nil HevcRecFrame))))
+    (add (check_str "ok" (rt_checked fs) "0!: 1:0 2:1")
+         (check_str "gone" (rt_checked (append fs (cons (rt_p 3 3 2 (cons (rt_ref 0 0) (nil HevcRef))) (nil HevcRecFrame))))
+                    "frame 3: its reference with order count 0 is not held in slot 0"))))
+
+; A second IDR empties the references: a P frame after it cannot refer
+; to a picture before it, though its slot still holds it.
+(def test_idr_empties () int
+  (let fs (append (rt_base) (cons (rt_idr 3 3) (nil HevcRecFrame)))
+    (add (check_str "after" (rt_checked (append fs (cons (rt_p 4 1 4 (cons (rt_ref 3 0) (nil HevcRef))) (nil HevcRecFrame)))) "0!: 1:0 2:1,0 3!: 4:3")
+         (check_str "past" (rt_checked (append fs (cons (rt_p 4 1 4 (cons (rt_ref 2 2) (nil HevcRef))) (nil HevcRecFrame))))
+                    "frame 4: its reference with order count 2 is not held in slot 2"))))
+
+; An I picture that is not an IDR, as at x265's scene cuts, keeps the
+; references: frame 4 refers to the cut, 3, and past it to 2.
+(def test_cut_keeps () int
+  (let cut (.merge (.nrefs (.flags (.slice (rt_p 3 3 3 (nil HevcRef)) 2) 22) 0) 0)
+    (check_str "frames"
+               (rt_checked (append (rt_base) (cons cut (cons (rt_p 4 4 0 (cons (rt_ref 3 3) (cons (rt_ref 2 2) (nil HevcRef)))) (nil HevcRecFrame)))))
+               "0!: 1:0 2:1,0 3: 4:3,2")))

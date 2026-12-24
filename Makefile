@@ -356,6 +356,11 @@ PARTS   := $(UUIDLIB) $(CRC32) $(GPTLIB) $(MBRLIB)
 # the JSON that says which are shown, for how long, and how.
 RAWIMAGE   := $(CRC32) user/lib/format/rawimage.l0
 SHOWBUNDLE := $(JSON) user/lib/format/showbundle.l0 user/lib/format/showextras.l0
+# The Raspberry Pi 5's HEVC decoder, its pure parts (roadmap 0083): a
+# slice's CABAC state, a clip's settings as its registers' words, its two
+# phases scheduled, a clip's record, a frame's command list, and who
+# holds each output buffer. No program links them yet.
+HEVC       := $(addprefix user/lib/media/,hevc_cabac.l0 hevc_setup.l0 hevc_sched.l0 hevc_record.l0 hevc_list.l0 hevc_hold.l0)
 
 # SHA-256, which the Pi 5's bootloader checks its updates by.
 
@@ -551,8 +556,9 @@ endef
 l0_check = $(eval $(call L0_CHECK,$(1)))
 
 # The files host tests read beside their sources: fonts, the apps'
-# bundles, the slideshows showoff's open, and the sample archive.
-TEST_DATA := $(wildcard fonts/*) $(wildcard user/apps/*/*.app/*) $(wildcard tests/showoff/two-shows/*.json tests/showoff/two-shows/*/*/*.json)
+# bundles, the slideshows showoff's open, the HEVC clips, and the sample archive.
+TEST_DATA := $(wildcard fonts/*) $(wildcard user/apps/*/*.app/*) $(wildcard tests/showoff/two-shows/*.json tests/showoff/two-shows/*/*/*.json) \
+             $(wildcard user/lib/media/testdata/*)
 
 # $(call l0_test,FILES): l0 test of FILES, the last a test file.
 define L0_TEST
@@ -740,6 +746,9 @@ $(call l0_test,$(BASE) $(NTPLIB) user/lib/format/ntp_test.l0)
 $(call l0_test,$(BASE) $(RAWIMAGE) user/lib/format/rawimage_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showbundle_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showextras_test.l0)
+$(foreach t,cabac setup sched record hold,$(call l0_test,$(BASE) $(HEVC) user/lib/media/hevc_$(t)_test.l0))
+$(call l0_test,$(BASE) $(CLI) $(HEVC) user/lib/media/hevc_list_test.l0)
+$(call l0_test,$(BASE) $(CLI) $(CRC32) $(HEVC) user/lib/media/hevc_fixtures_test.l0)
 $(call l0_test,$(BASE) $(SSE) user/lib/format/sse_test.l0)
 $(call l0_test,$(BASE) $(HTTPMSG) user/lib/format/http_test.l0)
 $(foreach t,$(UI_TESTS),$(call l0_test,$(ULIB) $(RENDER) $(UI_CORE) $(UI_TESTING) user/lib/ui/$(t)_test.l0))
@@ -775,6 +784,12 @@ $(BUILD)/test/graphify-l0.ok: $(wildcard tools/graphify-l0/*.py) tools/graphify-
 	@mkdir -p $(@D)
 	@$(call logged,{ python3 tools/graphify-l0/test_l0_graph.py && python3 tools/graphify-l0/test_graph_usage.py; },tools/graphify-l0's tests)
 
+# The tests of what made the HEVC libraries' test data: the facts worked
+# out, and the command lists, each of which they make again.
+$(BUILD)/test/hevc-testdata.ok: $(wildcard tools/hevc-testdata/*.py) $(wildcard user/lib/media/testdata/*)
+	@mkdir -p $(@D)
+	@$(call logged,{ python3 tools/hevc-testdata/test_facts.py && python3 tools/hevc-testdata/test_oracle.py; },tools/hevc-testdata's tests)
+
 # The API proxy's tests, against its stand-in, with the venv's Python,
 # which has aiohttp: the first after a clean needs the network, for pip.
 PROXY_VENV := $(BUILD)/proxy/venv
@@ -789,7 +804,7 @@ test:
 	cat $(TESTS:.ok=.log) 2> /dev/null | awk '/^# [0-9]+ passed, [0-9]+ failed$$/ { p += $$2; f += $$4 } \
 	  END { print "make test: " p " passed, " f " failed, of $(words $(TESTS)) files" }'; exit $$st
 
-test-each: $(TESTS) $(BUILD)/test/l0s-mcp.ok $(BUILD)/test/graphify-l0.ok $(BUILD)/test/api-proxy.ok
+test-each: $(TESTS) $(BUILD)/test/l0s-mcp.ok $(BUILD)/test/graphify-l0.ok $(BUILD)/test/hevc-testdata.ok $(BUILD)/test/api-proxy.ok
 
 test-virt: test-virt-heap
 	L0_QEMU_ARGS="-smp 1" $(L0) test --target virt $(KERNEL_LAYOUT) $(KERNEL) kernel/asm.l0 kernel/kernel_virt_test.l0

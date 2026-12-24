@@ -1,0 +1,135 @@
+; hevc_cabac_test.l0 -- tests of the HEVC decoder's CABAC starting state.
+
+; I slices take initType 0, whatever cabac_init_flag says.
+(def test_init_type_i () int
+  (add (check_int "flag clear" (hevc_init_type (HevcI) false) 0)
+       (check_int "flag set" (hevc_init_type (HevcI) true) 0)))
+
+; P takes 1, and 2 when cabac_init_flag is set.
+(def test_init_type_p () int
+  (add (check_int "flag clear" (hevc_init_type (HevcP) false) 1)
+       (check_int "flag set" (hevc_init_type (HevcP) true) 2)))
+
+; B takes 2, and 1 when cabac_init_flag is set.
+(def test_init_type_b () int
+  (add (check_int "flag clear" (hevc_init_type (HevcB) false) 2)
+       (check_int "flag set" (hevc_init_type (HevcB) true) 1)))
+
+; Each initType has the 154 contexts the decoder keeps.
+(def test_init_counts () int
+  (add (check_int "initType 0" (length (hevc_init_values 0)) 154)
+    (add (check_int "initType 1" (length (hevc_init_values 1)) 154)
+         (check_int "initType 2" (length (hevc_init_values 2)) 154))))
+
+; The sum of i × value over positions i from 1, for a row.
+(def weighted ((vs (list int)) (i int) (acc int)) int
+  (if (is_empty vs) acc (weighted (tail vs) (add i 1) (add acc (mul i (head vs))))))
+
+; Each initType's values summed, and weighted by position from 1, as
+; HM's copy of the standard's tables (ecca89f) and ffmpeg's (13079a6)
+; both give them in this order: so a value mistyped, or two swapped,
+; fails here.
+(def test_init_sums () int
+  (add (check_str "sums" (unwords (cons (digits (sum (hevc_init_values 0))) (cons (digits (sum (hevc_init_values 1))) (cons (digits (sum (hevc_init_values 2))) (nil (list int))))))
+                  "21049 20729 21090")
+       (check_str "weighted" (unwords (cons (digits (weighted (hevc_init_values 0) 1 0)) (cons (digits (weighted (hevc_init_values 1) 1 0)) (cons (digits (weighted (hevc_init_values 2) 1 0)) (nil (list int))))))
+                  "1593762 1604394 1625305")))
+
+; The sum of a list's numbers.
+(def sum ((vs (list int))) int (if (is_empty vs) 0 (add (head vs) (sum (tail vs)))))
+
+; Position i's values for initType 0, 1 and 2, as text.
+(def at3 ((i int)) (list int)
+  (unwords (cons (digits (nth (hevc_init_values 0) i))
+                 (cons (digits (nth (hevc_init_values 1) i))
+                       (cons (digits (nth (hevc_init_values 2) i)) (nil (list int)))))))
+
+; The positions the decoder's description names by value: 15,
+; intra_chroma_pred_mode, 63 152 152; 26 and 27, abs_mvd_greater0_flag
+; (P 140, B 169) and _greater1_flag (198 both); 39, 154 in every one.
+(def test_named_positions () int
+  (add (check_str "15" (at3 15) "63 152 152")
+    (add (check_str "26 27" (append (at3 26) (append " / " (at3 27))) "154 140 169 / 154 198 198")
+         (check_str "39" (at3 39) "154 154 154"))))
+
+; preCtxState of H.265 9.3.2.2 for initValue iv at QP qp, a whole
+; number of sixteenths rounded down by division, from 0: 3200 is added,
+; 200 sixteenths' worth, as the least there is, -45 × 51, is above -3200.
+(def pre_state ((iv int) (qp int)) int
+  (let (slope (sub (mul 5 (div iv 16)) 45)
+        offset (sub (mul 8 (mod iv 16)) 16)
+        pre (add (sub (div (add (mul slope qp) 3200) 16) 200) offset))
+    (max 1 (min 126 pre))))
+
+; The preCtxState a byte of the decoder's stands for: 64 and up from 1 a
+; step of 2, valMps 1, and 63 and down from 0, valMps 0.
+(def pre_of_byte ((b int)) int
+  (if (eq (mod b 2) 1) (add 64 (div b 2)) (sub 63 (div b 2))))
+
+; How many of values vs, from QP qp up to 51 for the first and from 0
+; for the rest, give a byte that does not stand for the standard's state.
+(def byte_misses ((vs (list int)) (qp int) (n int)) int
+  (if (is_empty vs) n
+      (gt qp 51) (byte_misses (tail vs) 0 n)
+      (byte_misses vs (add qp 1) (if (eq (pre_of_byte (hevc_cabac_byte (head vs) qp)) (pre_state (head vs) qp)) n (add n 1)))))
+
+; Every context of every initType, at every QP, gives a byte that read
+; back is the state the standard gives.
+(def test_bytes_every_context () int
+  (add (check_int "initType 0" (byte_misses (hevc_init_values 0) 0 0) 0)
+    (add (check_int "initType 1" (byte_misses (hevc_init_values 1) 0 0) 0)
+         (check_int "initType 2" (byte_misses (hevc_init_values 2) 0 0) 0))))
+
+; Every initValue from 0 to 255 too, at every QP, past the table's.
+(def test_bytes_every_value () int
+  (check_int "misses" (byte_misses (range_from 0 256) 0 0) 0))
+
+; The numbers from a up to b.
+(def range_from ((a int) (b int)) (list int)
+  (if (ge a b) (nil int) (cons a (range_from (add a 1) b))))
+
+; 154: m = 9 × 5 - 45 = 0, n = 10 × 8 - 16 = 64, so preCtxState is 64 at
+; every QP: valMps 1, pStateIdx 0, the byte 1.
+(def test_byte_154 () int
+  (add (check_int "QP 0" (hevc_cabac_byte 154 0) 1)
+       (check_int "QP 51" (hevc_cabac_byte 154 51) 1)))
+
+; 139 at QP 26: m = 8 × 5 - 45 = -5, n = 11 × 8 - 16 = 72, (-130 >> 4)
+; = -9, so 63: valMps 0, pStateIdx 0, the byte 0. At QP 0 it is 72:
+; valMps 1, pStateIdx 8, the byte 17.
+(def test_byte_139 () int
+  (add (check_int "QP 26" (hevc_cabac_byte 139 26) 0)
+       (check_int "QP 0" (hevc_cabac_byte 139 0) 17)))
+
+; QP is clipped to 0 to 51: -3 is 0's byte, and 60 is 51's.
+(def test_byte_qp_clipped () int
+  (add (check_int "below" (hevc_cabac_byte 139 -3) (hevc_cabac_byte 139 0))
+       (check_int "above" (hevc_cabac_byte 139 60) (hevc_cabac_byte 139 51))))
+
+; 160, B's sao_type_idx, at QP 22: m = 5, n = -16, (110 >> 4) - 16 =
+; -10, clipped to 1: valMps 0, pStateIdx 62, the byte 124, the most.
+(def test_byte_clipped_low () int
+  (check_int "byte" (hevc_cabac_byte 160 22) 124))
+
+; 39 words, the last two bytes padding.
+(def test_words_count () int
+  (add (check_int "words" (length (hevc_cabac_words (HevcI) false 26)) 39)
+       (check_int "padding" (bit_shr (nth (hevc_cabac_words (HevcI) false 26) 38) 16) 0)))
+
+; An I slice at QP 26: positions 0 to 3 are 153 (m 0, n 56: the byte
+; 14), 200 (m 15, n 48, 390 >> 4 = 24, 72: 17), 139 (0, above) and 141
+; (m -5, n 88, -9 + 88 = 79: 31), so word 0 is 14 + 17 × 256 + 0 × 65536
+; + 31 × 16777216 = 520098062.
+(def test_word_0_i () int
+  (check_int "word 0" (nth (hevc_cabac_words (HevcI) false 26) 0) 520098062))
+
+; Word 38, I at QP 26: positions 152 and 153, sig_coeff_flag's last two
+; chroma contexts, are 139 (the byte 0, above) and 111 (m 6 × 5 - 45 =
+; -15, n 15 × 8 - 16 = 104, -390 >> 4 = -25, so 79: valMps 1, pStateIdx
+; 15, the byte 31), then two of padding: 0 + 31 × 256 = 7936.
+(def test_word_38_i () int
+  (check_int "word 38" (nth (hevc_cabac_words (HevcI) false 26) 38) 7936))
+
+; The same table for P with cabac_init_flag, initType 2, as B's.
+(def test_words_p_flag_is_b () int
+  (check_bool "same" (eq (hevc_cabac_words (HevcP) true 30) (hevc_cabac_words (HevcB) false 30)) true))

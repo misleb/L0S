@@ -29,6 +29,9 @@ Linux driver, `drivers/media/platform/raspberrypi/hevc_dec/`, which is
 under the GPL. Facts about hardware may be used; that driver's code may
 not. So nothing moves until each part has been compared with it, and what
 follows it too closely has been written again.
+[linux-comparison.md](../probes/media/linux-comparison.md) is the record:
+most is its own, and it lists what is to be written again, and at which
+step.
 
 The decoder takes little on purpose: 8 bits, 4:2:0, blocks of 64, one
 slice a frame, I and P frames, and no tiles, wavefronts, scaling lists,
@@ -53,15 +56,20 @@ it is opened.
 
 - [x] The request to L0, for three regions and an interrupt, with
   `want.l0`, which opens the three and says how many it was given.
-- [ ] The comparison with Linux's driver, before any code moves.
-- [ ] The pure parts, as libraries: a clip's record read and checked, its
+- [x] The comparison with Linux's driver, before any code moves.
+- [x] The pure parts, as libraries: a clip's record read and checked, its
   settings as register words, a frame's command list, the scheduler of
   the decoder's two phases, and who holds each buffer. With them two
-  small pattern clips, made by a program, as test data.
+  small pattern clips, made by a program, as test data. What the
+  comparison lists for this step is written again first. The clips one
+  client has open, `hevc_clip.l0`, are pure too, but answer the
+  protocol's requests and ask the decoder's sizes, so they come with
+  those.
 - [ ] `hvs-show` shows NV12 in columns: the ability `columns` and its
   request.
 - [ ] The decoder's device code, and a program to try it on a board that
-  compares the pattern clip's frames.
+  compares the pattern clip's frames. What the comparison lists for this
+  step is written again first.
 - [ ] The ability `clip` and its requests in the display protocol: a clip
   opened, a frame queued, a clip closed, and the notice of what is done.
 - [ ] `hvs-show` serves them, with the bench.
@@ -95,3 +103,9 @@ it is opened.
 ## Log
 
 - 2026-12-23: written, and the request to L0. None of the three opens yet.
+- 2026-12-23: the comparison with Linux's driver. Nothing has moved, so
+  nothing is written again yet.
+- 2026-12-23: the pure parts moved: `user/lib/media`'s six libraries,
+  their tests and the two clips, with `tools/hevc-testdata`, which makes
+  the clips. The test and the comment the comparison listed are written
+  again. No program links them yet.

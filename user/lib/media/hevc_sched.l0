@@ -1,0 +1,297 @@
+; hevc_sched.l0 -- the Raspberry Pi 5's HEVC decoder's two phases,
+; scheduled: a state machine of the frames queued, the three sets of
+; intermediate buffers, and which set each phase has, that answers each
+; event, a frame queued, the driver woken by the decoder or its alarm, an
+; output buffer come free or the clip's close, with what the driver is to
+; do. Each phase has a time it must end by. At most three frames are
+; between phase 1's start and phase 2's end; phase 2 takes frames in the
+; order they came, each once an output buffer is free for it; a frame
+; whose reference failed fails too, until the next IDR. Which buffer is
+; free, and why, is hevc_hold.l0's. Pure.
+
+; A frame queued to decode: its number, which the player gives in
+; decode order, whether it is an IDR, and the numbers of the frames it
+; refers to. An IDR empties the references (H.265 8.3.2); an I picture
+; that is not one does not, and frames after it may refer past it.
+(data HevcFrame (HevcFrame (id int) (idr bool) (refs (list int))))
+
+; What a set of intermediate buffers holds: nothing, or a frame in
+; phase 1, waiting for phase 2, or in phase 2.
+(data HevcSet (HevcFree) (HevcInP1 (f HevcFrame)) (HevcReady (f HevcFrame)) (HevcInP2 (f HevcFrame)))
+
+; The scheduler: the three sets; the credits, frames that may still
+; start phase 1 before a phase 2 ends; the frames queued, in order, at
+; most three; the set in phase 1 and in phase 2, each -1 for none; the
+; sets waiting for phase 2, in order; the frames failed since the last
+; IDR; when phase 1 must have ended, and phase 2, each -1 with none in
+; it; how many phases were seen to end only once that time had come;
+; whether the decoder is stuck, past saving; whether an output buffer is
+; free, as last told (hevc_room), and not since once phase 2 has started
+; on it; and whether the clip is closed, its phases left to end. Once it
+; is stuck or the clip closed, no frame is queued or waits for phase 2.
+(data HevcSched
+  (HevcSched (sets (list HevcSet)) (credits int) (waiting (list HevcFrame))
+             (p1 int) (p2 int) (ready (list int)) (failed (list int))
+             (p1_until int) (p2_until int) (late int)
+             (stuck bool) (room bool) (closing bool)))
+
+; What the driver is to do: start phase 1 on a set for a frame, or phase
+; 2; tell the player a frame is decoded, or failed and why, or not queued
+; as three are, or dropped, never to be shown, as the clip closed, even
+; one whose phase 2 has just ended; give the decoder up, every
+; frame in it failed; know that a clip closed has no phase left running;
+; or report that phase 1 or 2 was seen to end when it was not running.
+; After each event it sets its alarm to hevc_due.
+(data HevcAct
+  (HevcStartP1 (set int) (frame int))
+  (HevcStartP2 (set int) (frame int))
+  (HevcDecoded (frame int))
+  (HevcFailed (frame int) (why (list int)))
+  (HevcFull (frame int))
+  (HevcDropped (frame int))
+  (HevcStuck)
+  (HevcDrained)
+  (HevcStray (phase int)))
+
+; How phase 1 ended: every command run; a buffer of PU or coefficients
+; too small; or stopped at a command.
+(data HevcP1End (HevcP1Ok) (HevcP1Exhausted) (HevcP1Stopped (at int)))
+
+; What the decoder's two latches said when they were read: how phase 1
+; ended, if its latch was set; and whether phase 2's was.
+(data HevcSeen (HevcSeen (p1 (Option HevcP1End)) (p2 bool)))
+
+; The scheduler after an event, and what the driver is to do, in order.
+(data HevcStep (HevcStep (s HevcSched) (acts (list HevcAct))))
+
+; How long phase 1 may take, in nanoseconds: 100 ms.
+(def hevc_p1_limit () int 100000000)
+
+; How long phase 2 may take, in nanoseconds: 100 ms.
+(def hevc_p2_limit () int 100000000)
+
+; How many frames may be queued and not yet in phase 1.
+(def hevc_queue_max () int 3)
+
+; A scheduler with nothing queued, three sets free, three credits and an
+; output buffer free.
+(def hevc_sched_new () HevcSched
+  (HevcSched (cons (HevcFree) (cons (HevcFree) (cons (HevcFree) (nil HevcSet)))) 3
+             (nil HevcFrame) -1 -1 (nil int) (nil int) -1 -1 0 false true false))
+
+; When the alarm is to be: the earlier time a phase that runs must have
+; ended by, or -1 if none runs. A frame that waits for an output buffer
+; has no such time.
+(def hevc_due ((s HevcSched)) int
+  (if (lt (.p1_until s) 0) (.p2_until s)
+      (lt (.p2_until s) 0) (.p1_until s)
+      (min (.p1_until s) (.p2_until s))))
+
+; Frame f queued at time now: failed at once if the decoder is stuck or
+; the clip closed, not queued if three wait, else queued and the phases
+; started as they can be (hevc_pump).
+(def hevc_queued ((s HevcSched) (f HevcFrame) (now int)) HevcStep
+  (if (.stuck s) (HevcStep s (cons (HevcFailed (.id f) "the decoder is stuck") (nil HevcAct)))
+      (.closing s) (HevcStep s (cons (HevcFailed (.id f) "the clip is closed") (nil HevcAct)))
+      (ge (length (.waiting s)) (hevc_queue_max)) (HevcStep s (cons (HevcFull (.id f)) (nil HevcAct)))
+      (hevc_pump (.waiting s (append (.waiting s) (cons f (nil HevcFrame)))) now (nil HevcAct))))
+
+; Told at time now whether an output buffer is free, as after every
+; event that may take one or give one back: the phases started as they
+; can be.
+(def hevc_room ((s HevcSched) (free bool) (now int)) HevcStep (hevc_pump (.room s free) now (nil HevcAct)))
+
+; The clip closed: every frame waiting for phase 2 dropped, then every
+; one queued. A phase that runs is left to end, as nothing can stop it;
+; with none running, the clip is drained at once. Closing it again
+; changes nothing, nor does closing one whose decoder is stuck.
+(def hevc_closed ((s HevcSched)) HevcStep
+  (if (or (.stuck s) (.closing s))
+      (HevcStep s (nil HevcAct))
+      (HevcStep (.closing (.waiting (.ready (hevc_all_freed s (.ready s)) (nil int)) (nil HevcFrame)) true)
+                (append (hevc_dropped_sets s (.ready s))
+                        (append (hevc_dropped_frames (.waiting s)) (if (hevc_runs s) (nil HevcAct) (cons (HevcDrained) (nil HevcAct))))))))
+
+; Whether either phase of s has a set.
+(def hevc_runs ((s HevcSched)) bool (or (ge (.p1 s) 0) (ge (.p2 s) 0)))
+
+; s with each set of ks free and its credit back.
+(def hevc_all_freed ((s HevcSched) (ks (list int))) HevcSched
+  (if (is_empty ks) s (hevc_all_freed (hevc_freed s (head ks)) (tail ks))))
+
+; The frames of sets ks of s, dropped, in ks's order.
+(def hevc_dropped_sets ((s HevcSched) (ks (list int))) (list HevcAct)
+  (if (is_empty ks)
+      (nil HevcAct)
+      (cons (HevcDropped (.id (hevc_set_frame (nth (.sets s) (head ks))))) (hevc_dropped_sets s (tail ks)))))
+
+; Frames fs, dropped.
+(def hevc_dropped_frames ((fs (list HevcFrame))) (list HevcAct)
+  (if (is_empty fs) (nil HevcAct) (cons (HevcDropped (.id (head fs))) (hevc_dropped_frames (tail fs)))))
+
+; The driver woken, by the decoder's interrupt or its alarm, time now read
+; and then the latches, as seen. The latches decide, as which of the two
+; wakes comes first does not say whether a phase ended. Phase 2 ended if
+; its latch was set, then phase 1 if its was, whatever the time. A phase
+; still running then whose time has come has timed out: the decoder is
+; given up. Else the phases are started as they can be, and a clip closed
+; is drained if the last of them ended. A wake with nothing to say, its
+; latch read by the one before, changes nothing.
+(def hevc_reconciled ((s HevcSched) (seen HevcSeen) (now int)) HevcStep
+  (match (if (.p2 seen) (hevc_p2_ended s now) (HevcStep s (nil HevcAct)))
+    ((HevcStep s2 acts2)
+      (match (match (.p1 seen) ((None) (HevcStep s2 acts2)) ((Some e) (hevc_p1_ended s2 e now acts2)))
+        ((HevcStep s1 acts)
+          (if (and (ge (hevc_due s1) 0) (le (hevc_due s1) now)) (hevc_given_up s1 acts)
+              (and (.closing s1) (and (hevc_runs s) (not (hevc_runs s1)))) (HevcStep s1 (append acts (cons (HevcDrained) (nil HevcAct))))
+              (hevc_pump s1 now acts)))))))
+
+; Phase 2 seen to have ended, at time now: its frame decoded, its set
+; free and its credit back. Once the clip is closed, its frame is
+; dropped, as its buffer may be another's at once; that phase 2 ended is
+; then in the latches the driver read, and not in what it is asked. With
+; none running, a stray.
+(def hevc_p2_ended ((s HevcSched) (now int)) HevcStep
+  (if (lt (.p2 s) 0)
+      (HevcStep s (cons (HevcStray 2) (nil HevcAct)))
+      (let f (hevc_set_frame (nth (.sets s) (.p2 s)))
+        (HevcStep (.p2_until (.p2 (hevc_freed (hevc_timed s (.p2_until s) now) (.p2 s)) -1) -1)
+                  (cons (if (.closing s) (HevcDropped (.id f)) (HevcDecoded (.id f))) (nil HevcAct))))))
+
+; Phase 1 seen to have ended as e, at time now, after acts: its set waits
+; for phase 2 if every command ran, else its frame failed. Once the clip
+; is closed, its frame is dropped, however it ended. With none running, a
+; stray.
+(def hevc_p1_ended ((s HevcSched) (e HevcP1End) (now int) (acts (list HevcAct))) HevcStep
+  (if (lt (.p1 s) 0)
+      (HevcStep s (append acts (cons (HevcStray 1) (nil HevcAct))))
+      (let (k (.p1 s)
+            s1 (.p1_until (.p1 (hevc_timed s (.p1_until s) now) -1) -1))
+        (if (.closing s)
+            (HevcStep (hevc_freed s1 k) (append acts (hevc_dropped_sets s (cons k (nil int)))))
+            (match e
+              ((HevcP1Ok) (HevcStep (hevc_now_ready s1 k) acts))
+              ((HevcP1Exhausted) (hevc_failed_set s1 k "an intermediate buffer is too small" acts))
+              ((HevcP1Stopped at) (hevc_failed_set s1 k (append "phase 1 stopped at command " (digits at)) acts)))))))
+
+; s with one more phase seen late if time now is at or past until. It may
+; have ended in time, and the driver been slow to look.
+(def hevc_timed ((s HevcSched) (until int) (now int)) HevcSched (if (lt now until) s (.late s (add (.late s) 1))))
+
+; s with set k waiting for phase 2, behind those before it.
+(def hevc_now_ready ((s HevcSched) (k int)) HevcSched
+  (let f (hevc_set_frame (nth (.sets s) k))
+    (.ready (.sets s (hevc_put (.sets s) k (HevcReady f))) (append (.ready s) (cons k (nil int))))))
+
+; The frame of set k of s failed, why, after acts: the set free and its
+; credit back, the frame among those failed, and the player told.
+(def hevc_failed_set ((s HevcSched) (k int) (why (list int)) (acts (list HevcAct))) HevcStep
+  (let f (hevc_set_frame (nth (.sets s) k))
+    (HevcStep (hevc_freed (.failed s (cons (.id f) (.failed s))) k)
+              (append acts (cons (HevcFailed (.id f) why) (nil HevcAct))))))
+
+; s with set k free and its credit back.
+(def hevc_freed ((s HevcSched) (k int)) HevcSched
+  (.credits (.sets s (hevc_put (.sets s) k (HevcFree))) (add (.credits s) 1)))
+
+; The decoder given up, after acts: no reset is known. Every frame in it
+; and queued fails, and nothing starts again.
+(def hevc_given_up ((s HevcSched) (acts (list HevcAct))) HevcStep
+  (HevcStep (.waiting (.ready (.p2_until (.p1_until (.p2 (.p1 (.stuck s true) -1) -1) -1) -1) (nil int)) (nil HevcFrame))
+            (append acts (cons (HevcStuck) (hevc_all_failed s)))))
+
+; Every frame in s's sets, in set order, then every one queued, failed
+; as the decoder is stuck.
+(def hevc_all_failed ((s HevcSched)) (list HevcAct)
+  (rev (hevc_fail_frames (.waiting s) (hevc_fail_sets (.sets s) (nil HevcAct)))))
+
+; acc, reversed, with a failure for the frame of each set of sets that
+; holds one.
+(def hevc_fail_sets ((sets (list HevcSet)) (acc (list HevcAct))) (list HevcAct)
+  (if (is_empty sets)
+      acc
+      (hevc_fail_sets (tail sets)
+                      (match (head sets)
+                        ((HevcFree) acc)
+                        ((HevcInP1 f) (cons (HevcFailed (.id f) "the decoder is stuck") acc))
+                        ((HevcReady f) (cons (HevcFailed (.id f) "the decoder is stuck") acc))
+                        ((HevcInP2 f) (cons (HevcFailed (.id f) "the decoder is stuck") acc))))))
+
+; acc, reversed, with a failure for each frame of fs.
+(def hevc_fail_frames ((fs (list HevcFrame)) (acc (list HevcAct))) (list HevcAct)
+  (if (is_empty fs)
+      acc
+      (hevc_fail_frames (tail fs) (cons (HevcFailed (.id (head fs)) "the decoder is stuck") acc))))
+
+; The phases started as they can be, at time now, after acts: phase 2 on
+; the first set waiting for it, if phase 2 is free and an output buffer
+; is; then phase 1 for the first frame queued, if phase 1 is free, a
+; credit is left and a set is free. A frame that refers to one failed
+; since the last IDR fails instead of starting, and the next is tried.
+; Once the decoder is stuck or the clip closed nothing starts, as no
+; frame waits.
+(def hevc_pump ((s HevcSched) (now int) (acts (list HevcAct))) HevcStep
+  (if (and (.room s) (and (lt (.p2 s) 0) (not (is_empty (.ready s)))))
+      (hevc_pump (hevc_p2_started s now) now (append acts (cons (hevc_p2_act s) (nil HevcAct))))
+      (and (lt (.p1 s) 0) (and (gt (.credits s) 0) (and (not (is_empty (.waiting s))) (ge (hevc_free_set (.sets s) 0) 0))))
+      (hevc_pump_p1 s now acts)
+      (HevcStep s acts)))
+
+; The action that starts phase 2 on the first set of s waiting for it.
+(def hevc_p2_act ((s HevcSched)) HevcAct
+  (let k (head (.ready s))
+    (HevcStartP2 k (.id (hevc_set_frame (nth (.sets s) k))))))
+
+; s with phase 2 started at now on the first set waiting for it, the
+; output buffer that was free now its frame's.
+(def hevc_p2_started ((s HevcSched) (now int)) HevcSched
+  (let (k (head (.ready s))
+        f (hevc_set_frame (nth (.sets s) k))
+        rest (tail (.ready s)))
+    (.room (.p2_until (.p2 (.ready (.sets s (hevc_put (.sets s) k (HevcInP2 f))) rest) k)
+                      (add now (hevc_p2_limit)))
+           false)))
+
+; Phase 1 for the first frame queued in s, which may start: failed if
+; it refers to a frame failed since the last IDR, else started on the
+; first free set, with a credit taken. An IDR clears the frames failed.
+(def hevc_pump_p1 ((s HevcSched) (now int) (acts (list HevcAct))) HevcStep
+  (let (f (head (.waiting s))
+        rest (tail (.waiting s)))
+    (if (hevc_refers_failed (.refs f) (.failed s))
+        (hevc_pump (.failed (.waiting s rest) (cons (.id f) (.failed s))) now
+                   (append acts (cons (HevcFailed (.id f) "a frame it refers to failed") (nil HevcAct))))
+        (let (k (hevc_free_set (.sets s) 0)
+              credits (sub (.credits s) 1)
+              failed (if (.idr f) (nil int) (.failed s))
+              until (add now (hevc_p1_limit)))
+          (hevc_pump (.p1_until (.failed (.p1 (.credits (.waiting (.sets s (hevc_put (.sets s) k (HevcInP1 f))) rest) credits) k) failed) until)
+                     now (append acts (cons (HevcStartP1 k (.id f)) (nil HevcAct))))))))
+
+; Whether any of refs is among failed.
+(def hevc_refers_failed ((refs (list int)) (failed (list int))) bool
+  (if (is_empty refs) false (if (any_eq (head refs) failed) true (hevc_refers_failed (tail refs) failed))))
+
+; The first free set of sets from k on, or -1 if none is.
+(def hevc_free_set ((sets (list HevcSet)) (k int)) int
+  (if (is_empty sets)
+      -1
+      (match (head sets)
+        ((HevcFree) k)
+        ((HevcInP1 f) (hevc_free_set (tail sets) (add k 1)))
+        ((HevcReady f) (hevc_free_set (tail sets) (add k 1)))
+        ((HevcInP2 f) (hevc_free_set (tail sets) (add k 1))))))
+
+; The frame a set holds; a free set holds none, and gives frame -1.
+(def hevc_set_frame ((t HevcSet)) HevcFrame
+  (match t
+    ((HevcFree) (HevcFrame -1 false (nil int)))
+    ((HevcInP1 f) f)
+    ((HevcReady f) f)
+    ((HevcInP2 f) f)))
+
+; sets with set k replaced by t.
+(def hevc_put ((sets (list HevcSet)) (k int) (t HevcSet)) (list HevcSet)
+  (if (is_empty sets)
+      sets
+      (if (eq k 0) (cons t (tail sets)) (cons (head sets) (hevc_put (tail sets) (sub k 1) t)))))

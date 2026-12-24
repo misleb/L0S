@@ -3,7 +3,7 @@
 | Command | What it runs |
 |---|---|
 | `make check` | `l0 check` of the kernel, every program with its libraries, and the host tools; then `l0sdoc --check`: every file read by `make doc` starts with `; FILE.l0 -- summary`, and every form has a `;` block, its own or its group's, except those [tools/l0sdoc/undocumented.txt](../tools/l0sdoc/undocumented.txt) lists from before the check. A listed form documented since fails it too, until `make doc-prune` takes its line off, so the list only shrinks; then `l0 fmt --check` of every `.l0` file git knows, that each has the closers its indentation says (`make fmt` writes them so). Last, every warning its checks gave, those that passed too, and how many: `l0 check` warns where an update copies a whole map, array or record, which never fails a check |
-| `make test` | `l0 test` on this host: every pure module, the user library, and each program's logic. It first has `bsdtar` make `build/sample.cpio`, so the parser is tested on a real archive. `python3` runs the MCP server's tests of what it parses and encodes (`tools/l0s-mcp/test_board.py`), and those of the knowledge graph's L0 parser and of `graph-usage` (`tools/graphify-l0/test_l0_graph.py`, `test_graph_usage.py`). The API proxy's tests (`tools/api-proxy/test_proxy.py`) run with the Python of its venv, `build/proxy/venv`, which has aiohttp, so the first `make test` after a clean needs the network once, for pip, and none after: against its stand-in for the API on this host's loopback (`standin.py`), with no key, they check the refusals (no token, a wrong one, another path, a `GET`), the key added and the token and the board's other headers not passed on, an event stream's first event reaching the client before the stand-in sends its last, an upstream 429 and 500 passed through with their bodies, the usage lines of a stream and of a JSON answer and a day's totals, the stand-in's checks of a request (`checked`: tool results answering their uses in order, the cache breakpoints, the rules in the system prompt, the Nth request's, a result's text, one that failed) and its answers that use tools (`tool_events`), the agent's backup (`cpio.py`'s round trip of a home and its refusals of a path outside it or no archive; `PUT /backup` unpacked and kept, replacing the last, a copy edited on the host answered by `GET`, and the 401, 404 and 400), the app builder (`builder.py`, with `fake_claude.py` in place of `claude`: a build's progress, done and image, a scene it previews streamed once as a `preview` of the same pixels recompressed smaller, and none for one there before the build or of a name it cannot take, its session resumed by a second prompt, its command line and an environment with none of the API's variables, a session with an API key refused, no program built, the 401, 400s and 404, and one build at a time, 409, with comments while it says nothing; its worktree, of a repository of the test's own, made on `app/NAME` and what the session changed in it committed there, nothing committed when nothing changed; and `l0s-app-build` on a copy of Widgets, linking a tree's libraries, `L0S_TREE`, in place of L0S's, leaving its `preview.l0` out, and `l0s-app-preview` painting that copy's scenes as PNGs, saying it has no strikes to draw their text with, and confined, a preview's write beside its folder refused; and `l0s-app-new`'s app previewed and built as written, never over a file there, a name or title it cannot take refused), the releases (`release.py`: a
+| `make test` | `l0 test` on this host: every pure module, the user library, and each program's logic. It first has `bsdtar` make `build/sample.cpio`, so the parser is tested on a real archive. `python3` runs the MCP server's tests of what it parses and encodes (`tools/l0s-mcp/test_board.py`), those of the knowledge graph's L0 parser and of `graph-usage` (`tools/graphify-l0/test_l0_graph.py`, `test_graph_usage.py`), and those of what made the HEVC libraries' test data (`tools/hevc-testdata/test_facts.py`, `test_oracle.py`). The API proxy's tests (`tools/api-proxy/test_proxy.py`) run with the Python of its venv, `build/proxy/venv`, which has aiohttp, so the first `make test` after a clean needs the network once, for pip, and none after: against its stand-in for the API on this host's loopback (`standin.py`), with no key, they check the refusals (no token, a wrong one, another path, a `GET`), the key added and the token and the board's other headers not passed on, an event stream's first event reaching the client before the stand-in sends its last, an upstream 429 and 500 passed through with their bodies, the usage lines of a stream and of a JSON answer and a day's totals, the stand-in's checks of a request (`checked`: tool results answering their uses in order, the cache breakpoints, the rules in the system prompt, the Nth request's, a result's text, one that failed) and its answers that use tools (`tool_events`), the agent's backup (`cpio.py`'s round trip of a home and its refusals of a path outside it or no archive; `PUT /backup` unpacked and kept, replacing the last, a copy edited on the host answered by `GET`, and the 401, 404 and 400), the app builder (`builder.py`, with `fake_claude.py` in place of `claude`: a build's progress, done and image, a scene it previews streamed once as a `preview` of the same pixels recompressed smaller, and none for one there before the build or of a name it cannot take, its session resumed by a second prompt, its command line and an environment with none of the API's variables, a session with an API key refused, no program built, the 401, 400s and 404, and one build at a time, 409, with comments while it says nothing; its worktree, of a repository of the test's own, made on `app/NAME` and what the session changed in it committed there, nothing committed when nothing changed; and `l0s-app-build` on a copy of Widgets, linking a tree's libraries, `L0S_TREE`, in place of L0S's, leaving its `preview.l0` out, and `l0s-app-preview` painting that copy's scenes as PNGs, saying it has no strikes to draw their text with, and confined, a preview's write beside its folder refused; and `l0s-app-new`'s app previewed and built as written, never over a file there, a name or title it cannot take refused), the releases (`release.py`: a
 manifest's lines, a program's mode and a file's hash, a file streamed
 with its length, the 401s, the 404s of a board with none, a part not
 one, a directory and a missing file, and a path out of the release,
@@ -96,6 +96,94 @@ type, each row's filter one of the five, a palette's and a gray key's
 palette, not a PNG, cut short), and fits images to boxes.
 `base64_test.l0` reads RFC 4648's vectors, a range in place, and
 refuses a short, a foreign and an early-padded text.
+
+`user/lib/media/hevc_cabac_test.l0` checks the HEVC decoder's CABAC
+state. Each initType's values are pinned by their sum and their sum
+weighted by position. Those are the numbers that HM's and ffmpeg's
+copies of H.265's tables give in the decoder's order, so a value
+mistyped or two swapped fails. Every byte, for every context, initType
+and QP from 0 to 51, and for every initValue from 0 to 255, is read back
+as the state it stands for and compared with the one H.265 9.3.2.2
+gives, worked out by division in the test. Some bytes and words are
+pinned, with how they follow. `hevc_setup_test.l0` pins a 1080p clip's
+words, a refusal for each rule, and the order of the rules. Each number
+with a range is taken at both ends and refused one past them.
+`hevc_sched_test.l0` pins what the scheduler tells the driver for each
+of its rules, as text. For each phase it has the interrupt's wake before
+the alarm's and after it, an end one tick in time, and a time run out to
+the tick. A property test then runs 400 random runs of frames queued,
+phase ends good, bad, late and missing, output buffers free or not, and
+closes. Its frames include I pictures that are not IDRs, with later
+frames referring past them, as at x265's scene cuts. After every step,
+the credits are the free sets, each phase holds at most one set, at most
+three frames wait, the alarm is for the first phase to run out, and the
+decoder is given up if one has and only then. The test works the times
+out from what was started, not from the scheduler. Once the hardware is
+let finish, every frame queued has ended once, frames are decoded and
+start phase 2 in order, none is decoded before a frame it refers to or
+in a clip closed, and a clip closed is drained once.
+
+`hevc_hold_test.l0` writes a clip's events as a line of words, and pins
+what the driver is asked and who holds each buffer after them. There is
+a line for each way a buffer is held or let go: a frame skipped, a
+screen superseded, a release taken back, a slot given away, the clip
+taken off the screen, closed in each phase and with a frame on the
+screen, and a phase timed out. One clip that uses every slot goes on
+with one buffer more than the pictures it keeps, and stops with as many.
+A property test runs 400 random runs against another version, which
+keeps every frame ever queued and works the holds out from that history.
+After each step the two agree which buffers are free and which frames a
+new screen may show, none of them once the clip is closed, unless the
+last accepted screen named it and the HVS may still read it. A frame is
+decoded only in an open clip, and phase 2 never waits while a buffer is
+free, or while no screen is to blame. In the end every buffer is free,
+or none is, if the decoder was given up. The same property runs with a
+second and a third clip on one pool.
+
+`hevc_record_test.l0` builds records byte by byte, as ShowOff's
+`writeRecord` lays them out; none comes from a real clip. It pins the
+number readers at all four bytes and below zero, a record's header and
+the register words its settings make, and one refusal for each rule of
+the header and of a frame. Each value with a range is read at both ends
+and refused past them, the Cb and Cr QP offsets also once the clip's are
+added. A reference is refused by its whole distance, past 16 bits. A
+clip that keeps 5 pictures has slots 0 to 4, and one that keeps 3, 0 to
+2. It shows the pictures held through a slot reused, a second IDR and a
+scene cut, and the frames the scheduler is given, references as frame
+numbers.
+
+`hevc_fixtures_test.l0` reads the records of two clips in
+`user/lib/media/testdata`, of a pattern a program draws. Each has its
+stream (`.hevc`), its record (`.record`) and its facts (`.facts`), as
+text, which come from ffmpeg's trace of the stream's headers and from
+the stream's own bytes. The records were written by ShowOff, by a parser
+of its own, and `tools/hevc-testdata/make.py`, which makes every file
+there again with x265 and ffmpeg, wrote the same bytes from the facts.
+Another x265 may code the pictures otherwise, so the files there are the
+reference and no test makes them. The test writes what `hevc_record.l0`
+reads as the facts are written, with the CRC-32 of the bytes each
+frame's slice data is said to be, and the two must be the same text.
+`hevc-pattern` is 12 frames, 136 by 96 coded and 130 by 90 shown. It has
+P frames with up to four references, a scene cut whose I picture is not
+an IDR, and a second IDR. `hevc-extended` is the same pictures with
+emulation-prevention bytes in every slice header, before the slice data.
+Records made wrong show what the reader refuses by itself, and what only
+the stream shows: a slice data offset that is wrong but inside the
+access unit, and references in another order.
+
+`hevc_list_test.l0` pins a P frame's command list, an I frame's slice
+messages and the list's bytes, with how each number follows. It then
+compares every entry of 35 lists with an oracle's: the 24 frames of the
+two clips, nine cases made by hand (`hevc-variants.facts`) for values no
+clip has, and two with slices past 64 KiB (`hevc-large.facts`), whose
+bytes in memory are compared too. The oracle is
+`tools/hevc-testdata/oracle.py`, whose output is `testdata`'s `.list`
+files, and whose own tests, in `make test`, make each again and compare
+it. Another author wrote it, from the hardware's description and H.265,
+without seeing this code. The two agree on every entry but one kind:
+whether the first write of `BFCONTROL` has the start within 64 bytes,
+which the description does not say. The test leaves those bits out of
+that write only. They are 0 when the slice data starts on 64 bytes.
 
 `user/sbin/fs/turns_test.l0` pins the order `fs` serves what waits on
 its port in: notices before every request, and an exited pid's

@@ -1,0 +1,355 @@
+; hevc_hold.l0 -- who holds each output buffer of the Raspberry Pi 5's
+; HEVC decoder: a state machine of the pool's buffers, purely. A frame is
+; decoded into a buffer that the display then reads, and that later
+; frames may read as a reference, so a buffer may be given to another
+; frame, or unmapped, only once none of them can touch it.
+;
+; Four holds keep a buffer. Write: from the frame taking it to the end of
+; its phase 2. Reference: while its frame is in a slot, or a frame not yet
+; decoded names it. Queue: from the end of its phase 2 until a screen that
+; shows it, or a later frame, is accepted, the clip is taken off the
+; screen, or it is closed. HVS: from a screen that shows it being accepted
+; to its release being told (owed.l0). If the decoder is given up, every
+; buffer is kept for good, as nothing says it has stopped.
+;
+; The pool outlives a clip. A new clip starts with the holds the buffers
+; have. A frame is known by a number of the driver's own, over all clips,
+; never used twice. A closed clip's frame may be named if the last
+; accepted screen named it, and it has its HVS hold and no write hold;
+; once a screen without it is accepted it can't come back.
+;
+; A buffer is known by its pages, as both devices reach the same ones. A
+; reference is known by its frame's number, as a slot can be taken by a
+; new frame while one queued before still names the old.
+;
+; The second half joins this to the scheduler (hevc_sched.l0): each event
+; goes to both, and the scheduler is told whether a buffer is free.
+
+; An output buffer: its pages; the last frame given it, -1 for none; and
+; whether that frame has its write, queue and HVS holds.
+(data HevcOut (HevcOut (pages int) (frame int) (write bool) (queue bool) (hvs bool)))
+
+; A slot in use, and the frame in it.
+(data HevcSlot (HevcSlot (slot int) (frame int)))
+
+; The pool's holds: its buffers; the open clip's slots in use; the frames
+; queued and not yet decoded, each with the frames it names; the frames
+; of the open clip that the screen last accepted shows; the frames of
+; closed clips that the last accepted screen named and that still have
+; their HVS hold; the first driver number of the open clip, so every
+; earlier number is of a clip already closed; whether the open clip is
+; closed; and whether the decoder was given up.
+(data HevcHold
+  (HevcHold (outs (list HevcOut)) (slots (list HevcSlot)) (users (list HevcFrame)) (shown (list int)) (kept (list int)) (past int) (closed bool) (lost bool)))
+
+; The holds of a clip that keeps m pictures, on buffers at pages, none
+; held yet; or why not. Once every queue and HVS hold has ended, up to m
+; buffers can still be references of the frame that waits for phase 2, so
+; one more is the least with which decoding always goes on.
+(def hevc_hold_new ((m int) (pages (list int))) (Result HevcHold (list int))
+  (if (le (length pages) m)
+      ((Err HevcHold (list int))
+       (append (digits (length pages)) (append " output buffers, too few for a clip that keeps " (append (digits m) " pictures"))))
+      (hevc_twice pages) ((Err HevcHold (list int)) "two output buffers have the same pages")
+      ((Ok HevcHold (list int)) (HevcHold (hevc_outs_new pages) (nil HevcSlot) (nil HevcFrame) (nil int) (nil int) 0 false false))))
+
+; The holds of a new clip that keeps m pictures, on the pool h already
+; has, with the holds its buffers have; or why not, as while a frame of
+; the last clip is queued or in a phase, which may still read or write
+; its buffers. from is the first driver number of the new clip. The pool is not started again, as a
+; buffer the HVS still reads must not be given to a new frame.
+(def hevc_hold_again ((h HevcHold) (m int) (from int)) (Result HevcHold (list int))
+  (if (.lost h)
+      ((Err HevcHold (list int)) "the decoder was given up")
+      (not (is_empty (.users h)))
+      ((Err HevcHold (list int)) "the last clip is not yet drained")
+      (le (length (.outs h)) m)
+      ((Err HevcHold (list int))
+       (append (digits (length (.outs h))) (append " output buffers, too few for a clip that keeps " (append (digits m) " pictures"))))
+      ((Ok HevcHold (list int)) (HevcHold (.outs h) (nil HevcSlot) (nil HevcFrame) (nil int) (.kept h) from false false))))
+
+; Whether a number is in ns twice.
+(def hevc_twice ((ns (list int))) bool
+  (if (is_empty ns) false (if (any_eq (head ns) (tail ns)) true (hevc_twice (tail ns)))))
+
+; A buffer at each of pages, with no frame.
+(def hevc_outs_new ((pages (list int))) (list HevcOut)
+  (if (is_empty pages) (nil HevcOut) (cons (HevcOut (head pages) -1 false false false) (hevc_outs_new (tail pages)))))
+
+; ------------------------------------------------------------- who holds
+
+; Whether buffer o may be given away or unmapped.
+(def hevc_out_free ((h HevcHold) (o HevcOut)) bool
+  (not (or (.lost h) (or (.write o) (or (.queue o) (or (.hvs o) (hevc_referred h (.frame o))))))))
+
+; Whether frame f, -1 for none, is in a slot or named by a frame not yet
+; decoded.
+(def hevc_referred ((h HevcHold) (f int)) bool
+  (and (ge f 0) (or (hevc_in_slot (.slots h) f) (hevc_named (.users h) f))))
+
+; Whether frame f is in one of slots ss.
+(def hevc_in_slot ((ss (list HevcSlot)) (f int)) bool
+  (if (is_empty ss) false (if (eq (.frame (head ss)) f) true (hevc_in_slot (tail ss) f))))
+
+; Whether one of frames us names frame f.
+(def hevc_named ((us (list HevcFrame)) (f int)) bool
+  (if (is_empty us) false (if (any_eq f (.refs (head us))) true (hevc_named (tail us) f))))
+
+; The first buffer free, from 0, or -1 if none is.
+(def hevc_hold_free ((h HevcHold)) int (hevc_free_out h (.outs h) 0))
+
+; The first of buffers os free, the first of them being k, or -1.
+(def hevc_free_out ((h HevcHold) (os (list HevcOut)) (k int)) int
+  (if (is_empty os) -1 (if (hevc_out_free h (head os)) k (hevc_free_out h (tail os) (add k 1)))))
+
+; The buffer last given to frame f, or -1 if none was.
+(def hevc_hold_out ((h HevcHold) (f int)) int (hevc_out_of (.outs h) f 0))
+
+; The one of buffers os given to frame f, the first of them being k, or
+; -1.
+(def hevc_out_of ((os (list HevcOut)) (f int) (k int)) int
+  (if (is_empty os) -1 (if (eq (.frame (head os)) f) k (hevc_out_of (tail os) f (add k 1)))))
+
+; Whether a new screen may show frame f. A closed clip's frame may be
+; named if the last accepted screen named it, and it has its HVS hold
+; and no write hold. An open clip's frame may be if it is decoded, and
+; waits to be shown or is on a screen. One skipped or let go may not be,
+; even if its buffer is still a reference. Once a screen without a closed
+; clip's frame is accepted it can't come back. The driver asks this
+; before it accepts a screen.
+(def hevc_hold_shows ((h HevcHold) (f int)) bool
+  (let k (hevc_hold_out h f)
+    (if (or (lt k 0) (.write (nth (.outs h) k))) false
+        (any_eq f (.kept h)) (.hvs (nth (.outs h) k))
+        (or (.closed h) (lt f (.past h))) false
+        (or (.queue (nth (.outs h) k)) (.hvs (nth (.outs h) k))))))
+
+; ---------------------------------------------------------------- events
+
+; Frame f queued, to be kept in slot: it names its references, then takes
+; its slot from the frame there. An IDR empties every slot first. Only
+; for a frame the scheduler took, not one it answered as full.
+(def hevc_hold_queued ((h HevcHold) (f HevcFrame) (slot int)) HevcHold
+  (if (or (.closed h) (.lost h))
+      h
+      (.slots (.users h (append (.users h) (cons f (nil HevcFrame))))
+              (cons (HevcSlot slot (.id f)) (if (.idr f) (nil HevcSlot) (hevc_unslot (.slots h) slot))))))
+
+; ss without slot.
+(def hevc_unslot ((ss (list HevcSlot)) (slot int)) (list HevcSlot)
+  (if (is_empty ss) ss
+      (eq (.slot (head ss)) slot) (tail ss)
+      (cons (head ss) (hevc_unslot (tail ss) slot))))
+
+; Phase 2 starting on frame f: the first buffer free is its, held to
+; write. The scheduler starts none without one free.
+(def hevc_hold_taken ((h HevcHold) (f int)) HevcHold
+  (let k (hevc_hold_free h)
+    (if (lt k 0) h (.outs h (hevc_out_put (.outs h) k (HevcOut (.pages (nth (.outs h) k)) f true false false))))))
+
+; os with buffer k replaced by o.
+(def hevc_out_put ((os (list HevcOut)) (k int) (o HevcOut)) (list HevcOut)
+  (if (is_empty os) os
+      (eq k 0) (cons o (tail os))
+      (cons (head os) (hevc_out_put (tail os) (sub k 1) o))))
+
+; Frame f decoded, or dropped, in phase 2 or before it: its buffer, if it
+; has one, is no longer written, and waits to be shown unless the clip is
+; closed; and f names its references no more.
+(def hevc_hold_ended ((h HevcHold) (f int)) HevcHold
+  (let k (hevc_hold_out h f)
+    (hevc_hold_unused (if (lt k 0) h (.outs h (hevc_out_put (.outs h) k (.queue (.write (nth (.outs h) k) false) (not (.closed h))))))
+                      f)))
+
+; Frame f failed, dropped or decoded: it names its references no more.
+(def hevc_hold_unused ((h HevcHold) (f int)) HevcHold (.users h (hevc_unused (.users h) f)))
+
+; us without frame f.
+(def hevc_unused ((us (list HevcFrame)) (f int)) (list HevcFrame)
+  (if (is_empty us) us (if (eq (.id (head us)) f) (tail us) (cons (head us) (hevc_unused (tail us) f)))))
+
+; A screen accepted that shows frames fs of the clip, none if it leaves
+; the clip out; a frame on two layers is there twice, and is held once.
+; Each frame shown is the HVS's, and no frame up to the latest of them
+; waits to be shown any more. With none of the open clip shown, where
+; the screen before showed some of the open clip, that clip is taken
+; off: no frame decoded so far waits. Where that one showed none of the
+; open clip either, nothing of the open clip changes, so frames decoded
+; before the clip is first shown still wait, and a screen that names
+; only a kept frame of an earlier clip does not take the open clip off.
+; A closed clip's kept frames stay only if this screen names them. A
+; refused screen is no event.
+(def hevc_hold_accepted ((h HevcHold) (fs (list int))) HevcHold
+  (let open (hevc_open_named fs (.past h) (nil int))
+    (.kept (.shown (if (not (is_empty fs)) (.outs h (hevc_outs_shown (.outs h) fs (hevc_latest fs)))
+                       (is_empty (.shown h)) h
+                       (.outs h (hevc_outs_unqueued (.outs h))))
+                   open)
+           (hevc_kept_named (.kept h) fs (nil int)))))
+
+; Those of fs that are of the open clip, whose first driver number is
+; from, onto acc reversed.
+(def hevc_open_named ((fs (list int)) (from int) (acc (list int))) (list int)
+  (if (is_empty fs) (rev acc)
+      (hevc_open_named (tail fs) from (if (ge (head fs) from) (cons (head fs) acc) acc))))
+
+; Those of kept that fs still names, onto acc reversed.
+(def hevc_kept_named ((kept (list int)) (fs (list int)) (acc (list int))) (list int)
+  (if (is_empty kept) (rev acc)
+      (hevc_kept_named (tail kept) fs (if (any_eq (head kept) fs) (cons (head kept) acc) acc))))
+
+; The latest of fs, or -1.
+(def hevc_latest ((fs (list int))) int (if (is_empty fs) -1 (max (head fs) (hevc_latest (tail fs)))))
+
+; os with the HVS holding each whose frame is in fs, even one that no
+; screen may show, as it reads what it is given; and none up to frame
+; last waiting.
+(def hevc_outs_shown ((os (list HevcOut)) (fs (list int)) (last int)) (list HevcOut)
+  (if (is_empty os)
+      os
+      (let o (head os)
+        (cons (.queue (.hvs o (or (.hvs o) (any_eq (.frame o) fs))) (and (.queue o) (gt (.frame o) last)))
+              (hevc_outs_shown (tail os) fs last)))))
+
+; os with none waiting to be shown.
+(def hevc_outs_unqueued ((os (list HevcOut))) (list HevcOut)
+  (if (is_empty os) os (cons (.queue (head os) false) (hevc_outs_unqueued (tail os)))))
+
+; The release of the buffer at pages told: the HVS reads it no more. One
+; decided and then taken back is not told, and is no event.
+(def hevc_hold_released ((h HevcHold) (pages int)) HevcHold (.outs h (hevc_outs_released (.outs h) pages)))
+
+; os with the one at pages no longer the HVS's.
+(def hevc_outs_released ((os (list HevcOut)) (pages int)) (list HevcOut)
+  (if (is_empty os) os
+      (eq (.pages (head os)) pages) (cons (.hvs (head os) false) (tail os))
+      (cons (head os) (hevc_outs_released (tail os) pages))))
+
+; The clip closed: its slots emptied, and no frame waiting to be shown.
+; What a running phase writes or names stays held, and what the HVS reads.
+; The frames the last accepted screen named, and that still have their
+; HVS hold, may still be named. The frames the close drops are dropped
+; one by one (hevc_hold_ended). past stays the first of the clip that
+; closed, until a new clip opens.
+(def hevc_hold_closed ((h HevcHold)) HevcHold
+  (.kept (.closed (.slots (.outs h (hevc_outs_unqueued (.outs h))) (nil HevcSlot)) true)
+         (hevc_kept_hvs (.outs h) (.shown h) (.kept h) (nil int))))
+
+; The decoder given up: every frame waiting to be shown is let go. The
+; frame on the screen stays until its release is told. Pages are kept
+; for good.
+(def hevc_hold_give_up ((h HevcHold)) HevcHold
+  (.lost (.outs h (hevc_outs_unqueued (.outs h))) true))
+
+; Those of shown and kept whose buffers still have the HVS hold, onto
+; acc reversed.
+(def hevc_kept_hvs ((os (list HevcOut)) (shown (list int)) (kept (list int)) (acc (list int))) (list int)
+  (hevc_kept_hvs_of os (hevc_kept_join shown kept (nil int)) acc))
+
+; shown and kept, each once, onto acc reversed.
+(def hevc_kept_join ((shown (list int)) (kept (list int)) (acc (list int))) (list int)
+  (if (is_empty shown)
+      (if (is_empty kept) (rev acc) (hevc_kept_join shown (tail kept) (if (any_eq (head kept) acc) acc (cons (head kept) acc))))
+      (hevc_kept_join (tail shown) kept (if (any_eq (head shown) acc) acc (cons (head shown) acc)))))
+
+; Those of fs whose buffers still have the HVS hold, onto acc reversed.
+(def hevc_kept_hvs_of ((os (list HevcOut)) (fs (list int)) (acc (list int))) (list int)
+  (if (is_empty fs) (rev acc)
+      (hevc_kept_hvs_of os (tail fs) (if (hevc_frame_hvs os (head fs)) (cons (head fs) acc) acc))))
+
+; Whether the buffer last given to frame f still has the HVS hold.
+(def hevc_frame_hvs ((os (list HevcOut)) (f int)) bool
+  (if (is_empty os) false (if (eq (.frame (head os)) f) (.hvs (head os)) (hevc_frame_hvs (tail os) f))))
+
+; ------------------------------------------------- with the scheduler
+
+; A clip being decoded: its scheduler and its holds. The slots here are
+; those after the last frame queued. A driver that starts phase 2 must
+; not look its references up in them, as a frame queued since, or the
+; frame itself, may have taken one. It pairs each slot its record names
+; with the frame number in the same place of refs, worked out when the
+; frame was queued, and that number's buffer is hevc_hold_out's.
+(data HevcFlow (HevcFlow (sched HevcSched) (hold HevcHold)))
+
+; A clip after an event, and what the driver is to do, in order; then it
+; sets its alarm to hevc_due of the scheduler, if that is not -1. The
+; buffer of a frame that starts phase 2 is hevc_hold_out's.
+(data HevcFlowed (HevcFlowed (flow HevcFlow) (acts (list HevcAct))))
+
+; A clip that keeps m pictures, on buffers at pages, with nothing queued;
+; or why not (hevc_hold_new).
+(def hevc_flow_new ((m int) (pages (list int))) (Result HevcFlow (list int))
+  (match (hevc_hold_new m pages)
+    ((Err why) ((Err HevcFlow (list int)) why))
+    ((Ok h) ((Ok HevcFlow (list int)) (HevcFlow (hevc_sched_new) h)))))
+
+; A new clip that keeps m pictures, on the pool c already has, with the
+; holds its buffers have; from is the first driver number of the new
+; clip; or why not (hevc_hold_again). The scheduler starts empty.
+(def hevc_flow_again ((c HevcFlow) (m int) (from int)) (Result HevcFlow (list int))
+  (match (hevc_hold_again (.hold c) m from)
+    ((Err why) ((Err HevcFlow (list int)) why))
+    ((Ok h) ((Ok HevcFlow (list int)) (HevcFlow (hevc_sched_new) h)))))
+
+; Frame f, to be kept in slot, queued at time now. One answered as full
+; changes nothing, and may be queued again.
+(def hevc_flow_queued ((c HevcFlow) (f HevcFrame) (slot int) (now int)) HevcFlowed
+  (match (hevc_queued (.sched c) f now)
+    ((HevcStep s acts)
+      (if (hevc_is_full acts)
+          (HevcFlowed (.sched c s) acts)
+          (hevc_flow_on (HevcFlow s (hevc_hold_queued (.hold c) f slot)) acts now (nil HevcAct))))))
+
+; Whether acts answer a frame as full, which is then all they say.
+(def hevc_is_full ((acts (list HevcAct))) bool
+  (if (is_empty acts)
+      false
+      (match (head acts)
+        ((HevcFull f) true)
+        ((HevcStartP1 k f) false) ((HevcStartP2 k f) false) ((HevcDecoded f) false) ((HevcFailed f why) false)
+        ((HevcDropped f) false) ((HevcStuck) false) ((HevcDrained) false) ((HevcStray p) false))))
+
+; The driver woken, time now read and then the latches, as seen
+; (hevc_reconciled).
+(def hevc_flow_woken ((c HevcFlow) (seen HevcSeen) (now int)) HevcFlowed
+  (hevc_flow_step (.hold c) (hevc_reconciled (.sched c) seen now) now))
+
+; A screen accepted at time now, showing frames fs of the clip
+; (hevc_hold_accepted).
+(def hevc_flow_accepted ((c HevcFlow) (fs (list int)) (now int)) HevcFlowed
+  (hevc_flow_on (.hold c (hevc_hold_accepted (.hold c) fs)) (nil HevcAct) now (nil HevcAct)))
+
+; The release of the buffer at pages told, at time now.
+(def hevc_flow_released ((c HevcFlow) (pages int) (now int)) HevcFlowed
+  (hevc_flow_on (.hold c (hevc_hold_released (.hold c) pages)) (nil HevcAct) now (nil HevcAct)))
+
+; The clip closed at time now.
+(def hevc_flow_closed ((c HevcFlow) (now int)) HevcFlowed (hevc_flow_step (hevc_hold_closed (.hold c)) (hevc_closed (.sched c)) now))
+
+; Holds h after the scheduler's step st.
+(def hevc_flow_step ((h HevcHold) (st HevcStep) (now int)) HevcFlowed
+  (match st ((HevcStep s acts) (hevc_flow_on (HevcFlow s h) acts now (nil HevcAct)))))
+
+; c after acts, which its scheduler has just asked, and those before them,
+; before: the holds changed by each, and the scheduler told whether a
+; buffer is free, until it asks nothing more.
+(def hevc_flow_on ((c HevcFlow) (acts (list HevcAct)) (now int) (before (list HevcAct))) HevcFlowed
+  (let h (hevc_hold_acts (.hold c) acts)
+    (match (hevc_room (.sched c) (ge (hevc_hold_free h) 0) now)
+      ((HevcStep s more)
+        (if (is_empty more)
+            (HevcFlowed (HevcFlow s h) (append before acts))
+            (hevc_flow_on (HevcFlow s h) more now (append before acts)))))))
+
+; h after each of acts.
+(def hevc_hold_acts ((h HevcHold) (acts (list HevcAct))) HevcHold
+  (if (is_empty acts)
+      h
+      (hevc_hold_acts (match (head acts)
+                        ((HevcStartP2 k f) (hevc_hold_taken h f))
+                        ((HevcDecoded f) (hevc_hold_ended h f))
+                        ((HevcFailed f why) (hevc_hold_unused h f))
+                        ((HevcDropped f) (hevc_hold_ended h f))
+                        ((HevcStuck) (hevc_hold_give_up h))
+                        ((HevcStartP1 k f) h) ((HevcFull f) h) ((HevcDrained) h) ((HevcStray p) h))
+                      (tail acts))))
