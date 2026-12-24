@@ -1,0 +1,226 @@
+; adma.l0 -- ADMA2 read descriptors and the driver-owned DMA buffers.
+; The controller uses the pre-v4 descriptor format. A frame's address is
+; its bus address: QEMU's PCI host addresses frames directly, and so does
+; the BCM2712's sdio1, whose device tree gives its bus no DMA translation.
+
+; Host Control's DMA select field goes at bits 3-4.
+(data AdmaMode (Adma32) (Adma64))
+
+; The controller's ADMA2 mode. The 64-bit bit here is for v3 mode.
+(def adma_mode ((caps int)) (Option AdmaMode)
+  (if (eq (bit_and caps 524288) 0)
+      ((None AdmaMode))
+      (Some (if (eq (bit_and caps 268435456) 0) (Adma32) (Adma64)))))
+
+; Host Control 1 with the PIO or ADMA2 selection changed.
+(def dma_control ((control int) (mode (Option AdmaMode))) int
+  (bit_or (bit_and control 231)
+    (match mode ((None) 0) ((Some m) (match m ((Adma32) 16) ((Adma64) 24))))))
+
+; An ADMA2 descriptor's length in legacy host mode.
+(def adma_stride ((m AdmaMode)) int
+  (match m ((Adma32) 8) ((Adma64) 12)))
+
+; The frame's bus address, after checking alignment and the DMA address
+; width. The whole 4 KiB page fits when its aligned base fits.
+(def adma_address ((m AdmaMode) (frame int)) (Option int)
+  (if (or (lt frame 0) (not (eq (mod frame 4096) 0))) ((None int))
+      (and (eq m (Adma32)) (ge frame 4294967296)) ((None int))
+      (Some frame)))
+
+; Each table row is a little-endian attribute/length word and the
+; address, low word first. The last transfer row has END set.
+(data AdmaRow (AdmaRow (flags_len int) (lo int) (hi int)))
+
+; A row for len bytes at bus address addr.
+(def adma_row ((addr int) (len int) (last bool)) AdmaRow
+  (AdmaRow (bit_or (bit_shl len 16) (if last 35 33))
+    (bit_and addr 4294967295) (bit_shr addr 32)))
+
+; The transfer rows for exactly len bytes into the first driver pages.
+(def adma_rows ((addrs (array int)) (len int) (i int)) (list AdmaRow)
+  (if (le len 0)
+      (nil AdmaRow)
+      (cons (adma_row (array_get addrs i) (min len 4096) (le len 4096))
+        (adma_rows addrs (sub len 4096) (add i 1)))))
+
+; Write the transfer rows to the table. A 32-bit table has only the
+; first two words of each row.
+(def write_adma_rows ((q IoRegion) (m AdmaMode) (rows (list AdmaRow)) (off int)) int
+  (if (is_empty rows)
+      0
+      (let (row (head rows)
+            f (region_set32 q off (.flags_len row))
+            lo (region_set32 q (add off 4) (.lo row))
+            hi (if (eq m (Adma64)) (region_set32 q (add off 8) (.hi row)) 0))
+        (write_adma_rows q m (tail rows) (add off (adma_stride m))))))
+
+; Read DMA is off with a reason, or owns one table and up to 64 KiB
+; of receive pages. Both regions belong only to this driver.
+(data ReadDma
+  (ReadPio (list int))
+  (ReadAdma AdmaMode IoRegion int int IoRegion int (array int)))
+
+; The physical pages all fit in the controller's DMA address space.
+(def adma_pages_fit ((m AdmaMode) (addrs (array int)) (i int)) bool
+  (if (ge i (array_len addrs))
+      true
+      (match (adma_address m (array_get addrs i))
+        ((None) false)
+        ((Some addr) (adma_pages_fit m addrs (add i 1))))))
+
+; Allocate the table and data as one region in VA, with the table first.
+(def new_read_dma ((caps int) (allow bool)) ReadDma
+  (if (not allow)
+      (ReadPio "forced by argument")
+      (match (adma_mode caps)
+        ((None) (ReadPio "no ADMA2 capability"))
+        ((Some mode)
+          (let pages (add 1 (pages_for (mul (disk_max_sectors) 512)))
+            (let mem (dma_alloc pages)
+              (match mem
+                ((DmaPages va) (prepare_read_dma mode va (sub pages 1)))
+                ((DmaDenied) (ReadPio (dma_alloc_why mem)))
+                ((DmaTooMany) (ReadPio (dma_alloc_why mem)))
+                ((DmaNoRoom) (ReadPio (dma_alloc_why mem))))))))))
+
+; Give unused memory back when setup fails before controller access.
+(def prepare_read_dma ((m AdmaMode) (va int) (n int)) ReadDma
+  (let dma (map_read_dma m va n)
+    (match dma
+      ((ReadPio why) (let z (shm_unmap va (add n 1)) dma))
+      ((ReadAdma mode table table_va table_bus buffer data_va addrs) dma))))
+
+; Release private pages only before launch or after a confirmed reset.
+(def release_read_dma ((dma ReadDma)) int
+  (match dma
+    ((ReadPio why) 0)
+    ((ReadAdma mode table table_va table_bus buffer data_va addrs)
+      (let (t (close_region table)
+            b (close_region buffer)
+            u (shm_unmap table_va (add 1 (array_len addrs))))
+        0))))
+
+; Validate every address before giving any of them to the controller.
+(def map_read_dma ((mode AdmaMode) (va int) (n int)) ReadDma
+  (let (data_va (add va (page_size))
+        addrs (dma_addresses data_va n))
+    (match (dma_address va)
+      ((DmaAddress frame)
+        (match (adma_address mode frame)
+          ((None) (ReadPio "ADMA2 table address out of range"))
+          ((Some bus)
+            (if (and (eq (array_len addrs) n) (adma_pages_fit mode addrs 0))
+                (open_read_dma mode va bus data_va n addrs)
+                (ReadPio "ADMA2 data address out of range")))))
+      ((DmaAddressDenied) (ReadPio "ADMA2 table address denied"))
+      ((NotDma) (ReadPio "no ADMA2 table address")))))
+
+; Open both parts of the driver's private DMA memory.
+(def open_read_dma ((m AdmaMode) (va int) (bus int) (data_va int) (n int) (addrs (array int))) ReadDma
+  (match (dma_open va 1)
+    ((IoRegionFailed fault why) (ReadPio why))
+    ((IoRegionOpened table)
+      (match (dma_open data_va n)
+        ((IoRegionFailed fault why) (let z (close_region table) (ReadPio why)))
+        ((IoRegionOpened buffer) (ReadAdma m table va bus buffer data_va addrs))))))
+
+; One line's description of the slot's DMA selection.
+(def dma_text ((dma ReadDma)) (list int)
+  (match dma
+    ((ReadPio why) (append "PIO (" (append why ")")))
+    ((ReadAdma m table table_va table_bus buffer data_va addrs)
+      (match m ((Adma32) "ADMA2 32-bit") ((Adma64) "ADMA2 64-bit")))))
+
+; Whether a read completed, can safely be retried, or failed while the
+; device could still be using the private pages.
+(data AdmaRead (ReadDone) (SafeRetry (list int)) (NeedsRecovery (list int)))
+
+; Try one DMA read. Only the driver's buffer enters the table. The
+; caller must stop the controller before further I/O on NeedsRecovery.
+(def read_adma ((r IoRegion) (w Wait) (c Card) (dma ReadDma) (dst IoRegion) (sector int) (count int)) AdmaRead
+  (match dma
+    ((ReadPio why) (SafeRetry why))
+    ((ReadAdma m table table_va table_bus buffer data_va addrs)
+      (let lines (bit_or (present_cmd_inhibit) (present_dat_inhibit))
+        (if (not (free_within r lines 1000))
+            (NeedsRecovery "the controller's lines stay busy")
+            (let (len (mul count 512)
+                  pages (pages_for len)
+                  rows (write_adma_rows table m (adma_rows addrs len 0) 0)
+                  clean (dma_sync table_va 1 (dma_to_device))
+                  pre (dma_sync data_va pages (dma_both_ways)))
+              (if (not (and (eq clean (DmaSynced 1)) (eq pre (DmaSynced pages))))
+                  (SafeRetry "cannot sync the ADMA2 pages")
+                  (match (launch_adma r w c m table_bus sector count)
+                    ((Err why) (NeedsRecovery why))
+                    ((Ok ignored)
+                      (if (not (eq (dma_sync data_va pages (dma_from_device)) (DmaSynced pages)))
+                          (NeedsRecovery "cannot sync the completed read")
+                          (let (b (region_get_bytes buffer 0 len)
+                                copied (region_set_bytes dst 0 b 0 len))
+                            (ReadDone))))))))))))
+
+; Set the DMA address and command registers only after the pages are
+; ready. Transfer complete and a clean R1 confirm success.
+(def launch_adma ((r IoRegion) (w Wait) (c Card) (m AdmaMode) (bus int) (sector int) (count int)) (Result int (list int))
+  (match c
+    ((Card rca high sectors cid)
+      (let (st (region_set32 r (reg_status) 4294967295)
+            ctrl (region_set8 r (reg_host_control) (dma_control (region_get8 r (reg_host_control)) (Some m)))
+            lo (region_set32 r (reg_adma_low) (bit_and bus 4294967295))
+            hi (if (eq m (Adma64)) (region_set32 r (reg_adma_high) (bit_shr bus 32)) 0)
+            a (region_set16 r (reg_block_size) 512)
+            b (region_set16 r (reg_block_count) count)
+            t (region_set16 r (reg_transfer_mode) (bit_or (transfer_mode count true) 1))
+            addr (sd_address sector high)
+            arg (region_set32 r (reg_argument) addr)
+            cmd (region_set16 r (reg_command) (command_word (cmd_read addr count)))
+            done (adma_wait r w))
+        (if (failed done) ((Err int (list int)) (if (lt done 0) "ADMA2 completion timed out" (status_why done)))
+            (not (r1_ok (region_get32 r (reg_response)))) ((Err int (list int)) "the card refused the ADMA2 read")
+            (let clear (region_set32 r (reg_status) (bit_or (status_transfer) (status_command)))
+              ((Ok int (list int)) 0)))))))
+
+; Wait for the transfer's single completion or error. The alarm shares
+; the interrupt port, so a missing controller interrupt still wakes us.
+(def adma_wait ((r IoRegion) (w Wait)) int
+  (status_timed r w (status_transfer) 2000000000))
+
+; Wait for bits or an error with the same deadline whether polled or
+; interrupt-driven. Replacing the alarm leaves stale notices harmless.
+(def status_timed ((r IoRegion) (w Wait) (bits int) (ns int)) int
+  (let (deadline (add (clock_ns) ns)
+        fast (status_spun r bits 100)
+        want (bit_or bits (status_errors)))
+    (if (ge fast 0)
+        fast
+        (match w
+          ((Polled) (status_until r want deadline))
+          ((Waits irq port)
+            (let alarm (alarm_at port deadline)
+              (if (eq alarm 0)
+                  (status_alarm r irq port want deadline)
+                  (status_until r want deadline))))))))
+
+; Status polling with an absolute deadline.
+(def status_until ((r IoRegion) (want int) (deadline int)) int
+  (let status (region_get32 r (reg_status))
+    (if (not (eq (bit_and status want) 0)) status
+        (ge (clock_ns) deadline) -1
+        (let nap (sleep_ns 1000000) (status_until r want deadline)))))
+
+; After enabling signals, sample the status again before sleeping.
+(def status_alarm ((r IoRegion) (irq int) (port int) (want int) (deadline int)) int
+  (let (en (region_set32 r (reg_signal_enable) want)
+        status (region_get32 r (reg_status)))
+    (if (or (not (eq (bit_and status want) 0)) (ge (clock_ns) deadline))
+        (let off (region_set32 r (reg_signal_enable) 0)
+          (if (eq (bit_and status want) 0) -1 status))
+        (let (notice (port_receive port)
+              off (region_set32 r (reg_signal_enable) 0))
+          (match notice
+            ((RecvFailed) -1)
+            ((Message from body)
+              (let ack (if (is_irq_notice notice irq) (irq_ack irq) (IrqNotPending))
+                (status_alarm r irq port want deadline))))))))

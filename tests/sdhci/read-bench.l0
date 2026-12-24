@@ -1,0 +1,450 @@
+; read-bench.l0 -- a read-only SD card benchmark. Started with no
+; arguments, from the init files, it waits up to a minute for sdhci, fs
+; and the card's disk, refuses unless the disk's info says ro, reads
+; raw ranges twice by the disk protocol's read, times 16 MB of reads
+; 128 sectors at a time and the next 16 MB 64 at a time, and checks the
+; files named in /etc/read-bench. Every line it writes starts with
+; BENCH. Three arguments sum one range of a disk and five check one file,
+; as tests/sdhci/qemu.py's modes ask of it from a shell.
+
+; The bytes read, the accumulated nanoseconds in read calls, and the
+; lowercase SHA-256. A read error or a file that exceeds its named size
+; has no sample.
+(data ReadSample (ReadSample int int (list int)))
+
+; One raw range: the first sector, and how many.
+(data BenchRange (BenchRange int int))
+
+; What a disk's info reply says: read-only, of so many sectors; writable,
+; of so many; or not an info reply.
+(data InfoKind (InfoRo int) (InfoWritable int) (InfoBad (list int)))
+
+; One manifest line: the path, the size, and the SHA-256. Or the line,
+; when it is not path, size and 64 hex digits.
+(data ManifestRow (ManifestRow (list int) int (list int)) (ManifestBad (list int)))
+
+; The card, once sdhci, fs and the disk's name are all there.
+(data BenchWait (BenchFound (list int) int int) (BenchMissing (list int)))
+
+; The opened disk's info: read-only, with the driver's port, the reply
+; port, the driver's pid and the sector count; writable; or why not.
+(data CardInfo (CardRo int int int int) (CardWritable) (CardBad (list int)))
+
+; ---------------------------------------------------------------- one file
+
+; Read and hash each piece as it comes. The read clock excludes hashing.
+(def read_sample ((f IoFile) (size int) (n int) (ns int) (hash Sha256)) (Result ReadSample (list int))
+  (let (start (clock_ns)
+        piece (file_read_some f 4092)
+        elapsed (add ns (sub (clock_ns) start)))
+    (match piece
+      ((IoReadFailed code) ((Err ReadSample (list int)) (io_error code)))
+      ((IoBytes b)
+        (let (len (bytes_len b)
+              total (add n len))
+          (if (eq len 0)
+              ((Ok ReadSample (list int)) (ReadSample n elapsed (sha256_digest_hex (sha256_done hash))))
+              (gt total size) ((Err ReadSample (list int)) "file exceeds the manifest size")
+              (read_sample f size total elapsed (sha256_more hash b 0 len))))))))
+
+; CPU time the kernel charges to pid, or -1 if the sample is unavailable.
+(def bench_cpu_ns ((pid int)) int
+  (match (proc_cpu pid) ((None) -1) ((Some cpu) (match cpu ((ProcCpu ns id age) ns)))))
+
+; The one-file form's failure message and exit status.
+(def bench_fail ((why (list int))) int (complain_as "read-bench" why))
+
+; Three decimal digits, padded with zeroes.
+(def pad_left_digits ((n int)) (list int) (tail (digits (add 1000 n))))
+
+; n bytes in ns nanoseconds, as decimal MB/s with three places. ns is
+; above zero. A MB here is 1000000 bytes: n * 1000 / ns, shown in
+; thousandths.
+(def mbps_text ((n int) (ns int)) (list int)
+  (let rate (div (mul n 1000000) ns)
+    (append (digits (div rate 1000)) (append "." (pad_left_digits (mod rate 1000))))))
+
+; Check the read result and print its samples. Throughput is in decimal
+; MB/s with three places. The size limit keeps the arithmetic in range.
+(def bench_result ((path (list int)) (size int) (sum (list int)) (sample ReadSample) (driver_ns int) (fs_ns int)) int
+  (match sample
+    ((ReadSample n ns digest)
+      (let line (append path (append " bytes=" (append (digits n) (append " sha256=" digest))))
+        (if (not (and (eq size n) (eq sum digest))) (bench_fail (append "manifest mismatch: " line))
+            (or (le ns 0) (or (lt driver_ns 0) (lt fs_ns 0))) (bench_fail "invalid time sample")
+            (let (rate (div (mul n 1000000) ns)
+                  w (write_str (append line (append " read_ns=" (digits ns))))
+                  m (write_str (append " MB/s=" (append (digits (div rate 1000)) (append "." (pad_left_digits (mod rate 1000))))))
+                  d (write_str (append " sdhci_cpu_ns=" (digits driver_ns))))
+              (write_line (append " fs_cpu_ns=" (digits fs_ns)))))))))
+
+; Only open the file for reading. Check that both live process samples
+; exist before reading. Close the file even after a read error.
+(def bench_file ((driver int) (fs int) (path (list int)) (size int) (sum (list int))) int
+  (let (d0 (bench_cpu_ns driver)
+        f0 (bench_cpu_ns fs))
+    (if (or (lt d0 0) (lt f0 0))
+        (bench_fail "cannot sample both process IDs")
+        (match (open_in path)
+          ((IoFailed fault why) (bench_fail why))
+          ((IoOpened f)
+            (let (sample (read_sample f size 0 0 (sha256_new))
+                  closed (file_close f)
+                  dn (sub (bench_cpu_ns driver) d0)
+                  fn (sub (bench_cpu_ns fs) f0))
+              (match sample
+                ((Err why) (bench_fail why))
+                ((Ok s) (if (is_done closed) (bench_result path size sum s dn fn) (bench_fail (done_why closed)))))))))))
+
+; The one-file form: sdhci's pid, fs's pid, a path on a volume, its size
+; and its SHA-256.
+(def bench_given ((argv (list (list int)))) int
+  (let (path (nth argv 2)
+        sum (nth argv 4))
+    (if (not (starts_with path "/Volumes/"))
+        (bench_fail "expected a file on a mounted volume")
+        (match (word_number (nth argv 0))
+          ((None) (bench_fail "invalid sdhci PID"))
+          ((Some driver)
+            (match (word_number (nth argv 1))
+              ((None) (bench_fail "invalid fs PID"))
+              ((Some fs)
+                (match (word_number (nth argv 3))
+                  ((None) (bench_fail "invalid manifest size"))
+                  ((Some size)
+                    (if (or (or (le size 0) (gt size 1000000000000)) (not (eq (length sum) 64)))
+                        (bench_fail "invalid manifest size or SHA-256")
+                        (bench_file driver fs path size sum)))))))))))
+
+; ---------------------------------------------------------------- lines
+
+; One line on the console, flushed, always starting with BENCH.
+(def bench_line ((text (list int))) int
+  (say (append "BENCH " (append text "\n"))))
+
+; The last line, and 0 only when nothing failed.
+(def bench_finish ((reasons (list (list int)))) int
+  (if (is_empty reasons)
+      (let w (bench_line "result: PASS") 0)
+      (let w (bench_line (append "result: FAIL " (join_with "; " (rev reasons)))) 1)))
+
+; ---------------------------------------------------------------- info
+
+; reply as info: disk SECTORS 512, or the same with ro. Anything else is
+; not that reply. Four words is the read-only form; disk_info_words
+; already requires the fourth to be ro.
+(def info_kind ((reply (list int))) InfoKind
+  (let ws (split_spaces reply)
+    (if (not (and (disk_info_words ws) (and (eq (head ws) "disk") (eq (nth ws 2) "512"))))
+        (InfoBad reply)
+        (match (word_number (nth ws 1))
+          ((None) (InfoBad reply))
+          ((Some n) (if (eq (length ws) 4) (InfoRo n) (InfoWritable n)))))))
+
+; One line of /etc/read-bench: path, size and SHA-256.
+(def manifest_row ((line (list int))) ManifestRow
+  (let ws (split_spaces line)
+    (if (not (eq (length ws) 3))
+        (ManifestBad line)
+        (match (word_number (nth ws 1))
+          ((None) (ManifestBad line))
+          ((Some n)
+            (if (or (lt n 0) (not (eq (length (nth ws 2)) 64)))
+                (ManifestBad line)
+                (ManifestRow (head ws) n (nth ws 2))))))))
+
+; ---------------------------------------------------------------- ranges
+
+; The ranges at base, then the same shifted. Counts are 1, 2, 7, 8, 9,
+; 17 and 128, at an even start and an odd one. After each 128, a 1-sector
+; read and a 3-sector read begin at the next sector. 4 GiB is 8388608
+; sectors of 512 bytes, so the copy at that base is the first byte at
+; 4 GiB and the bytes past it.
+(def bench_pattern ((base int)) (list BenchRange)
+  (cons (BenchRange base 1)
+    (cons (BenchRange (add base 1) 2)
+      (cons (BenchRange (add base 8) 7)
+        (cons (BenchRange (add base 9) 8)
+          (cons (BenchRange (add base 16) 9)
+            (cons (BenchRange (add base 17) 17)
+              (cons (BenchRange (add base 128) 128)
+                (cons (BenchRange (add base 256) 1)
+                  (cons (BenchRange (add base 256) 3)
+                    (cons (BenchRange (add base 129) 128)
+                      (cons (BenchRange (add base 257) 1)
+                        (cons (BenchRange (add base 257) 3) (nil BenchRange))))))))))))))
+
+; rs kept when the whole range lies on a disk of sectors sectors.
+(def ranges_fit ((rs (list BenchRange)) (sectors int) (acc (list BenchRange))) (list BenchRange)
+  (if (is_empty rs)
+      (rev acc)
+      (match (head rs)
+        ((BenchRange start count)
+          (ranges_fit (tail rs) sectors
+            (if (le (add start count) sectors) (cons (head rs) acc) acc))))))
+
+; The ranges to read on a disk of sectors sectors: the pattern at sector
+; 0, then the same past 4 GiB when the card is that large.
+(def bench_ranges ((sectors int)) (list BenchRange)
+  (ranges_fit (append (bench_pattern 0) (bench_pattern 8388608)) sectors (nil BenchRange)))
+
+; ---------------------------------------------------------------- waiting
+
+; The live process whose program is name, from slot i on; -1 if none.
+(def pid_named ((name (list int)) (i int)) int
+  (if (gt i (max_procs))
+      -1
+      (match (proc_slot i)
+        ((NoSlot) -1)
+        ((SlotUnused) (pid_named name (add i 1)))
+        ((SlotHeld pid)
+          (if (and (pid_live pid) (eq (base_name (proc_path pid)) name))
+              pid
+              (pid_named name (add i 1)))))))
+
+; Whether pid is a process that has not exited.
+(def pid_live ((pid int)) bool
+  (match (proc_info pid)
+    ((None) false)
+    ((Some info)
+      (match info
+        ((ProcInfo st parent m detail own shared) (not (eq st (state_exited))))))))
+
+; The first disk name among names, or empty.
+(def first_disk ((names (list (list int)))) (list int)
+  (if (is_empty names) ""
+      (is_disk_name (head names)) (head names)
+      (first_disk (tail names))))
+
+; The disk name sdhci has registered, or empty while it has not.
+(def disk_of ((pid int)) (list int)
+  (first_disk (names_of_pid (names_registered) pid)))
+
+; sdhci, fs and the card's disk, until deadline. No process table means
+; there is no kernel, so this does not wait.
+(def await_bench ((deadline int)) BenchWait
+  (match (proc_slot 1)
+    ((NoSlot) (BenchMissing "no process table"))
+    ((SlotUnused) (await_bench_from deadline))
+    ((SlotHeld pid) (await_bench_from deadline))))
+
+; await_bench's loop. fs's name is registered once it is serving, and the
+; disk's name once sdhci has brought the card up.
+(def await_bench_from ((deadline int)) BenchWait
+  (let (sdhci (pid_named "sdhci" 1)
+        fs (pid_named "fs" 1)
+        disk (if (lt sdhci 0) "" (disk_of sdhci))
+        fs_named (match (name_lookup "fs") ((Found p) true) ((NotFound) false)))
+    (if (and (ge sdhci 0) (and (ge fs 0) (and fs_named (not (is_empty disk)))))
+        (BenchFound disk sdhci fs)
+        (ge (clock_ns) deadline) (BenchMissing "sdhci, fs, or the card's disk did not appear within a minute")
+        (let s (sleep_ns 10000000) (await_bench_from deadline)))))
+
+; name opened and asked info. Writable is refused here, before any read.
+(def open_ro ((name (list int))) CardInfo
+  (match (name_lookup name)
+    ((NotFound) (CardBad "the disk's name is not registered"))
+    ((Found port)
+      (let rp (port_new)
+        (match (disk_reply name port rp "info")
+          ((DiskReply from reply)
+            (match (info_kind reply)
+              ((InfoBad t) (CardBad (append "unexpected disk info: " t)))
+              ((InfoWritable n) (CardWritable))
+              ((InfoRo n) (CardRo port rp from n)))))))))
+
+; ---------------------------------------------------------------- reading
+
+; The SHA-256 of count sectors from sector, or why the read failed.
+(def hash_range ((d Disk) (b DiskBuf) (sector int) (count int)) (Result (list int) (list int))
+  (let why (disk_read d b sector count)
+    (if (is_empty why)
+        (let n (mul count (disk_sector_size))
+          ((Ok (list int) (list int)) (sha256_hex (disk_get_bytes b n) 0 n)))
+        ((Err (list int) (list int)) why))))
+
+; Read the range twice. The sums must agree. A failure is recorded and
+; the other ranges still run.
+(def bench_one_range ((d Disk) (b DiskBuf) (start int) (count int) (reasons (list (list int)))) (list (list int))
+  (match (hash_range d b start count)
+    ((Err why) (let w (bench_line (range_error start count why)) (cons why reasons)))
+    ((Ok sum1)
+      (match (hash_range d b start count)
+        ((Err why) (let w (bench_line (range_error start count why)) (cons why reasons)))
+        ((Ok sum2)
+          (if (eq sum1 sum2)
+              (let w (bench_line (append "range " (append (digits start) (append " " (append (digits count) (append " " sum1))))))
+                reasons)
+              (let w (bench_line (append "range " (append (digits start) (append " " (append (digits count) (append " mismatch " (append sum1 (append " " sum2))))))))
+                (cons (append "range " (append (digits start) " differed across two reads")) reasons))))))))
+
+; A range line for a read that failed.
+(def range_error ((start int) (count int) (why (list int))) (list int)
+  (append "range " (append (digits start) (append " " (append (digits count) (append " error " why))))))
+
+; Every range, the failures accumulated.
+(def bench_ranges_run ((d Disk) (b DiskBuf) (rs (list BenchRange)) (reasons (list (list int)))) (list (list int))
+  (if (is_empty rs)
+      reasons
+      (match (head rs)
+        ((BenchRange start count)
+          (bench_ranges_run d b (tail rs) (bench_one_range d b start count reasons))))))
+
+; Reads of per sectors each from sector on, left of them still to do:
+; with 128, 256 reads make 16 MiB, 16777216 bytes. The clock is only
+; the reads.
+(def raw_reads ((d Disk) (b DiskBuf) (sector int) (left int) (ns int) (per int)) (Result int (list int))
+  (if (le left 0)
+      ((Ok int (list int)) ns)
+      (let (t0 (clock_ns)
+            why (disk_read d b sector per))
+        (if (is_empty why)
+            (raw_reads d b (add sector per) (sub left 1) (add ns (sub (clock_ns) t0)) per)
+            ((Err int (list int)) why)))))
+
+; A 16 MB run from sector from, per sectors a read, when the card holds
+; it; 32768 sectors is 16 MiB. Said as raw with 128 a read, else raw64.
+(def bench_raw ((d Disk) (b DiskBuf) (sectors int) (sdhci int) (from int) (per int) (reasons (list (list int)))) (list (list int))
+  (if (lt sectors (add from 32768))
+      (cons "the card ends before the timed run" reasons)
+      (let (c0 (bench_cpu_ns sdhci)
+            timed (raw_reads d b from (div 32768 per) 0 per)
+            c1 (bench_cpu_ns sdhci))
+        (match timed
+          ((Err why) (cons why reasons))
+          ((Ok ns)
+            (let cpu (sub c1 c0)
+              (if (or (le ns 0) (or (lt c0 0) (lt cpu 0)))
+                  (cons "invalid time sample" reasons)
+                  (let w (bench_line (append (if (eq per 128) "raw bytes=16777216 ns=" "raw64 bytes=16777216 ns=") (append (digits ns) (append " MB/s=" (append (mbps_text 16777216 ns) (append " sdhci_cpu_ns=" (digits cpu)))))))
+                    reasons))))))))
+
+; ---------------------------------------------------------------- files
+
+; The file, tried for about a second so a volume still mounting is not
+; reported missing. 50 waits of 20 ms.
+(def open_soon ((path (list int)) (left int)) (Result IoFile (list int))
+  (match (open_in path)
+    ((IoOpened f) ((Ok IoFile (list int)) f))
+    ((IoFailed fault why)
+      (if (le left 0)
+          ((Err IoFile (list int)) why)
+          (let s (sleep_ns 20000000) (open_soon path (sub left 1)))))))
+
+; The file's line once it has been read. A mismatch is a failure and the
+; line is still printed, with the sum the card gave.
+(def bench_file_ok ((path (list int)) (size int) (sum (list int)) (sample ReadSample) (dn int) (fn int) (reasons (list (list int)))) (list (list int))
+  (match sample
+    ((ReadSample n ns digest)
+      (if (or (le ns 0) (or (lt dn 0) (lt fn 0)))
+          (let w (bench_line (append "file " (append path " error invalid time")))
+            (cons "invalid time sample" reasons))
+          (let w (bench_line (file_line path n digest ns dn fn))
+            (if (and (eq size n) (eq sum digest))
+                reasons
+                (cons (append "manifest mismatch: " path) reasons)))))))
+
+; One file's BENCH text, without the BENCH prefix. ns, dn and fn are
+; zero or more.
+(def file_line ((path (list int)) (n int) (digest (list int)) (ns int) (dn int) (fn int)) (list int)
+  (append "file " (append path (append " bytes=" (append (digits n) (append " sha256=" (append digest (append " ns=" (append (digits ns) (append " MB/s=" (append (mbps_text n ns) (append " sdhci_cpu_ns=" (append (digits dn) (append " fs_cpu_ns=" (digits fn)))))))))))))))
+
+; One manifest line. A missing file fails this one; the caller runs the rest.
+(def bench_one_file ((sdhci int) (fs int) (line (list int)) (reasons (list (list int)))) (list (list int))
+  (match (manifest_row line)
+    ((ManifestBad t)
+      (let w (bench_line (append "file bad " t))
+        (cons "bad manifest line" reasons)))
+    ((ManifestRow path size sum)
+      (let (d0 (bench_cpu_ns sdhci)
+            f0 (bench_cpu_ns fs))
+        (if (or (lt d0 0) (lt f0 0))
+            (cons "cannot sample both process IDs" reasons)
+            (match (open_soon path 50)
+              ((Err why)
+                (let w (bench_line (append "file " (append path " missing")))
+                  (cons (append "missing " path) reasons)))
+              ((Ok f) (bench_opened sdhci fs path size sum f d0 f0 reasons))))))))
+
+; path opened as f. The file is closed however the read ends.
+(def bench_opened ((sdhci int) (fs int) (path (list int)) (size int) (sum (list int)) (f IoFile) (d0 int) (f0 int) (reasons (list (list int)))) (list (list int))
+  (let (sample (read_sample f size 0 0 (sha256_new))
+        closed (file_close f)
+        dn (sub (bench_cpu_ns sdhci) d0)
+        fn (sub (bench_cpu_ns fs) f0))
+    (match sample
+      ((Err why)
+        (let w (bench_line (append "file " (append path (append " error " why))))
+          (cons why reasons)))
+      ((Ok s)
+        (if (is_done closed)
+            (bench_file_ok path size sum s dn fn reasons)
+            (cons (done_why closed) reasons))))))
+
+; The manifest's lines, blank ones skipped.
+(def bench_file_lines ((sdhci int) (fs int) (ls (list (list int))) (reasons (list (list int)))) (list (list int))
+  (if (is_empty ls)
+      reasons
+      (let line (strip_cr (head ls))
+        (if (is_empty line)
+            (bench_file_lines sdhci fs (tail ls) reasons)
+            (bench_file_lines sdhci fs (tail ls) (bench_one_file sdhci fs line reasons))))))
+
+; /etc/read-bench, each line path, size and SHA-256.
+(def bench_files ((sdhci int) (fs int) (reasons (list (list int)))) (list (list int))
+  (match (read_whole "/etc/read-bench")
+    ((Err why) (cons "cannot read /etc/read-bench" reasons))
+    ((Ok b) (bench_file_lines sdhci fs (lines (bytes_range b 0 (bytes_len b))) reasons))))
+
+; ---------------------------------------------------------------- run
+
+; The ranges, the timed reads, the first 16 MB 128 sectors a read and
+; the next 64, and the manifest, on a disk info said is ro.
+(def bench_go ((d Disk) (b DiskBuf) (sdhci int) (fs int) (sectors int)) int
+  (let (r1 (bench_ranges_run d b (bench_ranges sectors) (nil (list int)))
+        r2 (bench_raw d b sectors sdhci 32768 64 (bench_raw d b sectors sdhci 0 128 r1))
+        r3 (bench_files sdhci fs r2))
+    (bench_finish r3)))
+
+; The whole test. A disk that is not read-only is not read.
+(def bench_auto () int
+  (match (await_bench (add (clock_ns) 60000000000))
+    ((BenchMissing why) (bench_finish (cons why (nil (list int)))))
+    ((BenchFound disk sdhci fs)
+      (match (open_ro disk)
+        ((CardBad why) (bench_finish (cons why (nil (list int)))))
+        ((CardWritable) (bench_finish (cons "the disk is not read-only" (nil (list int)))))
+        ((CardRo port rp from n)
+          (let d (Disk disk port rp from n)
+            (match (disk_buffer d 128)
+              ((NoDiskBuf why) (bench_finish (cons why (nil (list int)))))
+              ((DiskBuf va pages there r) (bench_go d (DiskBuf va pages there r) sdhci fs n)))))))))
+
+; The SHA-256 of a range of the disk named, from the words DISK SECTOR
+; COUNT, on a disk of either kind.
+(def bench_sum ((argv (list (list int)))) int
+  (match (word_number (nth argv 1))
+    ((None) (bench_fail "invalid sector"))
+    ((Some sector)
+      (match (word_number (nth argv 2))
+        ((None) (bench_fail "invalid count"))
+        ((Some count)
+          (match (disk_open_named (head argv))
+            ((NoDisk why) (bench_fail why))
+            ((Disk name port rp from n)
+              (let d (Disk name port rp from n)
+                (match (disk_buffer d 128)
+                  ((NoDiskBuf why) (bench_fail why))
+                  ((DiskBuf va pages there r)
+                    (match (hash_range d (DiskBuf va pages there r) sector count)
+                      ((Err why) (bench_fail why))
+                      ((Ok sum) (write_line (append "sum " sum))))))))))))))
+
+; No arguments runs the whole test. Three sum one range, and five are the
+; one-file form.
+(def bench_main () int
+  (let argv (args)
+    (if (eq (length argv) 0) (bench_auto)
+        (eq (length argv) 3) (bench_sum argv)
+        (eq (length argv) 5) (bench_given argv)
+        (bench_fail "usage: read-bench SDHCI_PID FS_PID /Volumes/FILE BYTES SHA256"))))

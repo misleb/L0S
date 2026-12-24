@@ -1,0 +1,377 @@
+; mode.l0 -- choose and verify the SD bus mode at 3.3 V. Check the
+; selected read path against data collected by PIO at default settings.
+
+; High Speed's target clock, in kHz.
+(def high_khz () int 50000)
+
+; Read the SCR or set four data lines, after CMD55.
+(def cmd_scr () SdCmd (SdCmd 51 0 (Resp48) true))
+(def cmd_width4 () SdCmd (SdCmd 6 2 (Resp48) false))
+
+; CMD6 asks for or switches to function 1 of the timing group.
+(def cmd_speed ((select bool)) SdCmd (SdCmd 6 (if select 2164260849 16777201) (Resp48) true))
+
+; The timing at 3.3 V. The controller can divide to a lower actual clock.
+(data SdTiming (DefaultSpeed) (HighSpeed))
+
+; The verified width and timing, with reasons for unavailable modes.
+(data CardBus (CardBus (lines int) (timing SdTiming) (why (list int))))
+
+; The card (including its current RCA) and its verified bus.
+(data SelectedCard (SelectedCard (card Card) (bus CardBus)))
+
+; A default bus and why it was kept.
+(def default_bus ((why (list int))) CardBus (CardBus 1 (DefaultSpeed) why))
+
+; The clock limit for the selected timing.
+(def timing_khz ((timing SdTiming)) int
+  (match timing ((DefaultSpeed) (data_khz)) ((HighSpeed) (high_khz))))
+
+; Update the four-line, eight-line and High Speed bits, preserving DMA.
+(def bus_control ((ctrl int) (lines int) (timing SdTiming)) int
+  (bit_or (bit_and ctrl 217)
+    (bit_or (if (eq lines 4) 2 0) (if (eq timing (HighSpeed)) 4 0))))
+
+; The card's SCR is eight bytes. The 4-bit flag is bit 2 of byte 1.
+(def scr_wide ((scr bytes)) bool
+  (and (eq (bytes_len scr) 8) (not (eq (bit_and (bytes_get scr 1) 4) 0))))
+
+; In CMD6 status, byte 13 says whether group 1 offers High Speed.
+(def switch_supports_high ((status bytes)) bool
+  (and (eq (bytes_len status) 64) (not (eq (bit_and (bytes_get status 13) 2) 0))))
+
+; In CMD6 status, byte 16's low nibble says which speed was selected.
+(def switch_selected_high ((status bytes)) bool
+  (and (eq (bytes_len status) 64) (eq (bit_and (bytes_get status 16) 15) 1)))
+
+; Whether the probe succeeded and gave the same sector bytes.
+(def check_sector ((reference bytes) (readback (Result bytes (list int)))) bool
+  (match readback
+    ((Err why) false)
+    ((Ok b) (and (eq (bytes_len b) 512) (eq reference b)))))
+
+; Read a short data answer into the scratch page by PIO.
+(def probe_block ((r IoRegion) (q IoRegion) (cmd SdCmd) (len int)) (Result bytes (list int))
+  (let (ctrl (region_set8 r (reg_host_control) (dma_control (region_get8 r (reg_host_control)) ((None AdmaMode))))
+        size (region_set16 r (reg_block_size) len)
+        count (region_set16 r (reg_block_count) 1)
+        mode (region_set16 r (reg_transfer_mode) (transfer_mode 1 true)))
+    (match (sent r (Polled) cmd)
+      ((CmdFailed why) ((Err bytes (list int)) why))
+      ((CmdDone response b c d)
+        (if (r1_ok response)
+            (probe_received r q len)
+            (let z (was_reset r (reset_lines)) ((Err bytes (list int)) "the card refused the data command")))))))
+
+; Wait for a PIO block, then copy its data after the transfer completes.
+(def probe_received ((r IoRegion) (q IoRegion) (len int)) (Result bytes (list int))
+  (let ready (status_polled r (status_read_ready) 1000)
+    (if (failed ready)
+        (let z (was_reset r (reset_lines)) ((Err bytes (list int)) "the probe buffer did not become ready"))
+        (let (ack (region_set32 r (reg_status) (status_read_ready))
+              read (probe_words r q 0 len)
+              done (status_polled r (status_transfer) 1000))
+          (if (failed done)
+              (let z (was_reset r (reset_lines)) ((Err bytes (list int)) "the probe transfer did not complete"))
+              (let ack (region_set32 r (reg_status) (status_transfer))
+                ((Ok bytes (list int)) (region_get_bytes q 0 len))))))))
+
+; Read whole words through the FIFO into the scratch page.
+(def probe_words ((r IoRegion) (q IoRegion) (off int) (len int)) int
+  (if (ge off len)
+      0
+      (let w (region_set32 q off (region_get32 r (reg_buffer)))
+        (probe_words r q (add off 4) len))))
+
+; CMD55 succeeded and the card recognized it as an APP_CMD.
+(def app_ready ((r IoRegion) (c Card)) bool
+  (match c
+    ((Card rca high size cid)
+      (match (sent r (Polled) (cmd_app rca))
+        ((CmdFailed why) false)
+        ((CmdDone a b d e) (and (r1_ok a) (not (eq (bit_and a 32) 0))))))))
+
+; Read the card's width capabilities, distinguishing absence from I/O failure.
+(def card_scr ((r IoRegion) (q IoRegion) (c Card)) (Result bytes (list int))
+  (if (app_ready r c)
+      (probe_block r q (cmd_scr) 8)
+      ((Err bytes (list int)) "the card did not accept CMD55")))
+
+; Command the card to use four data lines, then set the host to match.
+(def widen_card ((r IoRegion) (c Card)) bool
+  (if (not (app_ready r c))
+      false
+      (match (sent r (Polled) (cmd_width4))
+        ((CmdFailed why) false)
+        ((CmdDone a b d e)
+          (if (r1_ok a)
+              (let w (region_set8 r (reg_host_control)
+                       (bus_control (region_get8 r (reg_host_control)) 4 (DefaultSpeed)))
+                true)
+              false)))))
+
+; Whether the host advertises High Speed.
+(def host_high_speed ((caps int)) bool (not (eq (bit_and caps 2097152) 0)))
+
+; Switch the card to High Speed, check the reported selection, and then
+; give it the High Speed clock. The supply is still 3.3 V.
+(def quicken_card ((r IoRegion) (q IoRegion) (mhz int) (lines int)) bool
+  (match (probe_block r q (cmd_speed true) 64)
+    ((Err why) false)
+    ((Ok status)
+      (if (switch_selected_high status)
+          (let (khz (sd_clock_khz (base_mhz (region_get32 r (reg_caps)) mhz) (data_khz))
+                cycles (sleep_ns (if (gt khz 0) (ceil_div 8000000 khz) 1000000))
+                off (region_set16 r (reg_clock) 0)
+                mode (region_set8 r (reg_host_control)
+                       (bus_control (region_get8 r (reg_host_control)) lines (HighSpeed))))
+            (clocked r (high_khz) mhz))
+          false))))
+
+; Reset both ends to one line and Default Speed, then choose a mode.
+(def select_card ((r IoRegion) (mhz int) (slow bool) (dma ReadDma)) (Result SelectedCard (list int))
+  (match (reset_bus r mhz (if slow "slow argument: four lines and High Speed disabled" ""))
+    ((Err why) ((Err SelectedCard (list int)) why))
+    ((Ok s) (if slow ((Ok SelectedCard (list int)) s) (with_probe r mhz s dma select_bus)))))
+
+; Resetting can change the card's RCA. Only publish the newly selected card.
+(def reset_bus ((r IoRegion) (mhz int) (why (list int))) (Result SelectedCard (list int))
+  (match (card_up r mhz)
+    ((Err why) ((Err SelectedCard (list int)) why))
+    ((Ok c) ((Ok SelectedCard (list int)) (SelectedCard c (default_bus why))))))
+
+; Scratch space for one request and the slot's read path.
+(data ModeProbe (ModeProbe (scratch IoRegion) (dma ReadDma)))
+
+; When scratch space is unavailable, keep the freshly initialized default bus.
+(def with_probe ((r IoRegion) (mhz int) (s SelectedCard) (dma ReadDma)
+                 (probe (fn (IoRegion ModeProbe int SelectedCard) (Result SelectedCard (list int)))))
+  (Result SelectedCard (list int))
+  (let pages (pages_for (mul (min (disk_max_sectors) (.sectors (.card s))) 512))
+    (match (shm_alloc pages)
+      ((ShmPages va) (probe_card r mhz s dma va pages probe))
+      ((ShmNoRoom) (without_probe s))
+      ((ShmTooMany) (without_probe s)))))
+
+; No width or speed change is safe without scratch space.
+(def without_probe ((s SelectedCard)) (Result SelectedCard (list int))
+  ((Ok SelectedCard (list int)) (.bus s (bus_note (.bus s) "no probe pages for mode changes"))))
+
+; Keep the scratch pages only while choosing the mode. ADMA descriptors
+; point to the slot's private receive pages, never to this scratch space.
+(def probe_card ((r IoRegion) (mhz int) (s SelectedCard) (dma ReadDma) (va int) (pages int)
+                 (probe (fn (IoRegion ModeProbe int SelectedCard) (Result SelectedCard (list int)))))
+  (Result SelectedCard (list int))
+  (match (dma_open va pages)
+    ((IoRegionFailed fault why)
+      (let z (shm_unmap va pages) (without_probe s)))
+    ((IoRegionOpened q)
+      (let (selected (probe r (ModeProbe q dma) mhz s)
+            closed (close_region q)
+            unmapped (shm_unmap va pages))
+        selected))))
+
+; The first and last sectors, observed at Default Speed on one line.
+(data BusReference (BusReference (last_sector int) (first bytes) (last bytes)))
+
+; The original single-sector checks plus one maximum-sized request.
+(data ModeReference (ModeReference (single BusReference) (count int) (bulk bytes)))
+
+; One multi-block read through the service's transfer code. A failed
+; ADMA read must fail the mode check, so no PIO retry here.
+(def probe_bulk ((r IoRegion) (p ModeProbe) (c Card) (count int)) (Result bytes (list int))
+  (let (q (.scratch p)
+        start (clock_ns)
+        why (match (.dma p)
+              ((ReadPio reason) (moved r (Polled) c q 0 count true))
+              ((ReadAdma mode table va bus buffer data_va addrs)
+                (match (read_adma r (Polled) c (.dma p) q 0 count)
+                  ((ReadDone) "")
+                  ((SafeRetry reason) reason)
+                  ((NeedsRecovery reason) reason))))
+        b (if (is_empty why) (region_get_bytes q 0 (mul count 512)) (bytes_from_list ""))
+        ns (sub (clock_ns) start)
+        logged (debug_as "sdhci" (append "bulk mode probe ns=" (digits ns))))
+    (if (is_empty why) ((Ok bytes (list int)) b) ((Err bytes (list int)) why))))
+
+; A successful small check cannot excuse a failed or differing bulk read.
+(def mode_bytes_match ((ref ModeReference) (small_ok bool) (bulk (Result bytes (list int)))) bool
+  (and small_ok
+    (match bulk
+      ((Err why) false)
+      ((Ok b) (eq (.bulk ref) b)))))
+
+; Check both the single sectors and the request-sized read in this mode.
+(def mode_matches ((r IoRegion) (p ModeProbe) (c Card) (ref ModeReference)) bool
+  (and (bus_matches r (.scratch p) c (.single ref))
+       (mode_bytes_match ref true (probe_bulk r p c (.count ref)))))
+
+; Read one sector with the card's addressing convention.
+(def probe_sector ((r IoRegion) (q IoRegion) (c Card) (sector int)) (Result bytes (list int))
+  (probe_block r q (cmd_read (sd_address sector (.high c)) 1) 512))
+
+; Check two separate sectors, twice each, against the original bytes.
+(def bus_matches ((r IoRegion) (q IoRegion) (c Card) (ref BusReference)) bool
+  (if (not (eq (.sectors c) (add (.last_sector ref) 1))) false
+      (not (check_sector (.first ref) (probe_sector r q c 0))) false
+      (not (check_sector (.last ref) (probe_sector r q c (.last_sector ref)))) false
+      (not (check_sector (.first ref) (probe_sector r q c 0))) false
+      (check_sector (.last ref) (probe_sector r q c (.last_sector ref)))))
+
+; Take a stable reference before changing any settings.
+(def bus_reference ((r IoRegion) (q IoRegion) (c Card)) (Result BusReference (list int))
+  (let last (sub (.sectors c) 1)
+    (if (lt last 1)
+        ((Err BusReference (list int)) "the card has fewer than two sectors")
+        (match (probe_sector r q c 0)
+          ((Err why) ((Err BusReference (list int)) why))
+          ((Ok first)
+            (match (probe_sector r q c last)
+              ((Err why) ((Err BusReference (list int)) why))
+              ((Ok end)
+                (let ref (BusReference last first end)
+                  (if (bus_matches r q c ref)
+                      ((Ok BusReference (list int)) ref)
+                      ((Err BusReference (list int)) "reference sector reads disagree"))))))))))
+
+; s, once its reads by DMA are known to be right. A bus of four lines was
+; kept only after one was; on one line, where a card is left by slow or by
+; a mode that failed, one is made now. Why not, if they are not: nothing
+; more may be read by DMA.
+(def dma_checked ((r IoRegion) (mhz int) (s SelectedCard) (dma ReadDma)) (Result SelectedCard (list int))
+  (match dma
+    ((ReadPio why) ((Ok SelectedCard (list int)) s))
+    ((ReadAdma mode table table_va table_bus buffer data_va addrs)
+      (if (eq (.lines (.bus s)) 4)
+          ((Ok SelectedCard (list int)) s)
+          (with_probe r mhz s dma dma_agrees)))))
+
+; Whether a request read by DMA gives the bytes it does by words.
+(def dma_agrees ((r IoRegion) (p ModeProbe) (mhz int) (s SelectedCard)) (Result SelectedCard (list int))
+  (let count (min (disk_max_sectors) (.sectors (.card s)))
+    (match (probe_bulk r (.dma p (ReadPio "")) (.card s) count)
+      ((Err why) ((Err SelectedCard (list int)) (append "the check by words failed: " why)))
+      ((Ok b)
+        (match (probe_bulk r p (.card s) count)
+          ((Err why) ((Err SelectedCard (list int)) (append "ADMA2 failed its check: " why)))
+          ((Ok d) (if (eq b d) ((Ok SelectedCard (list int)) s)
+                      ((Err SelectedCard (list int)) "ADMA2 read other bytes"))))))))
+
+; Check width first. A failed width change ends negotiation at default.
+(def select_bus ((r IoRegion) (p ModeProbe) (mhz int) (s SelectedCard)) (Result SelectedCard (list int))
+  (match (bus_reference r (.scratch p) (.card s))
+    ((Err why) ((Err SelectedCard (list int)) (append "cannot verify the default bus: " why)))
+    ((Ok ref)
+      (let count (min (disk_max_sectors) (.sectors (.card s)))
+        (match (probe_bulk r (.dma p (ReadPio "")) (.card s) count)
+          ((Err why) (reset_checked r (.scratch p) mhz ref (append "bulk reference failed: " why)))
+          ((Ok b) (select_width r p mhz s (ModeReference ref count b))))))))
+
+; Try four data lines before changing the clock.
+(def select_width ((r IoRegion) (p ModeProbe) (mhz int) (s SelectedCard) (ref ModeReference)) (Result SelectedCard (list int))
+  (let q (.scratch p)
+    (match (card_scr r q (.card s))
+      ((Err why) (reset_checked r q mhz (.single ref) "SCR read failed; four lines and High Speed skipped"))
+      ((Ok scr)
+        (if (not (scr_wide scr))
+            (choose_speed r p mhz (.bus s (bus_note (.bus s) "the card offers no four-line mode")) ref)
+            (wide_checked r p (.card s) ref)
+            (choose_speed r p mhz (.bus s (CardBus 4 (DefaultSpeed) "")) ref)
+            (reset_checked r q mhz (.single ref) "four-line check failed; High Speed skipped"))))))
+
+; Confirm both the command and data on the wider bus.
+(def wide_checked ((r IoRegion) (p ModeProbe) (c Card) (ref ModeReference)) bool
+  (and (widen_card r c) (mode_matches r p c ref)))
+
+; Reinitialize both ends and confirm the default bus against the reference.
+(def reset_checked ((r IoRegion) (q IoRegion) (mhz int) (ref BusReference) (why (list int))) (Result SelectedCard (list int))
+  (match (reset_bus r mhz why)
+    ((Err err) ((Err SelectedCard (list int)) err))
+    ((Ok s)
+      (if (bus_matches r q (.card s) ref)
+          ((Ok SelectedCard (list int)) s)
+          ((Err SelectedCard (list int)) "the sector checks failed at default speed")))))
+
+; Select High Speed only when the status and check read both agree.
+(def choose_speed ((r IoRegion) (p ModeProbe) (mhz int) (s SelectedCard) (ref ModeReference)) (Result SelectedCard (list int))
+  (let (bus (.bus s) q (.scratch p))
+    (if (not (host_high_speed (region_get32 r (reg_caps))))
+        ((Ok SelectedCard (list int)) (.bus s (bus_note bus "no host High Speed capability")))
+        (match (probe_block r q (cmd_speed false) 64)
+          ((Err why) (restore_bus r p mhz bus ref "High Speed query failed"))
+          ((Ok status)
+            (if (not (switch_supports_high status))
+                ((Ok SelectedCard (list int)) (.bus s (bus_note bus "the card offers no High Speed")))
+                (and (quicken_card r q mhz (.lines bus)) (mode_matches r p (.card s) ref))
+                ((Ok SelectedCard (list int)) (.bus s (.timing bus (HighSpeed))))
+                (restore_bus r p mhz bus ref "High Speed check failed")))))))
+
+; Add a diagnostic without losing the preceding mode's reason.
+(def bus_note ((bus CardBus) (why (list int))) CardBus
+  (.why bus (if (is_empty (.why bus)) why (append (.why bus) (append ", " why)))))
+
+; After an uncertain speed switch, reset to default timing. Reapply
+; four lines only if they were verified before and can be verified again.
+(def restore_bus ((r IoRegion) (p ModeProbe) (mhz int) (bus CardBus) (ref ModeReference) (why (list int))) (Result SelectedCard (list int))
+  (let note (.why (bus_note bus why))
+    (match (reset_checked r (.scratch p) mhz (.single ref) note)
+      ((Err err) ((Err SelectedCard (list int)) err))
+      ((Ok s)
+        (if (eq (.lines bus) 1)
+            ((Ok SelectedCard (list int)) s)
+            (restore_width r p mhz s ref))))))
+
+; Restore only the previously verified width, falling back to one line
+; through another reset if the card and host cannot communicate on four.
+(def restore_width ((r IoRegion) (p ModeProbe) (mhz int) (s SelectedCard) (ref ModeReference)) (Result SelectedCard (list int))
+  (let note (.why (.bus s))
+    (if (wide_checked r p (.card s) ref)
+        ((Ok SelectedCard (list int)) (.bus s (CardBus 4 (DefaultSpeed) note)))
+        (reset_checked r (.scratch p) mhz (.single ref) (append note ", four-line recovery failed")))))
+
+; A transfer error drops High Speed first, otherwise drops four lines.
+(def recover_width ((bus CardBus)) bool
+  (and (eq (.timing bus) (HighSpeed)) (eq (.lines bus) 4)))
+
+; A fresh default-mode reference accounts for writes since initialization.
+(def recover_wide ((r IoRegion) (p ModeProbe) (mhz int) (s SelectedCard)) (Result SelectedCard (list int))
+  (match (bus_reference r (.scratch p) (.card s))
+    ((Err why) ((Err SelectedCard (list int)) why))
+    ((Ok ref)
+      (let count (min (disk_max_sectors) (.sectors (.card s)))
+        (match (probe_bulk r (.dma p (ReadPio "")) (.card s) count)
+          ((Err why) (reset_checked r (.scratch p) mhz ref (append "bulk recovery reference failed: " why)))
+          ((Ok b) (restore_width r p mhz s (ModeReference ref count b))))))))
+
+; A failed ADMA request is recovered for service using PIO.
+(def recover_pio_bus ((r IoRegion) (mhz int) (c Card) (bus CardBus)) (Result SelectedCard (list int))
+  (recover_bus r mhz c bus (ReadPio "")))
+
+; Whether a is the card b was, its CID the same: another in its place is
+; not to be read or written as if it were it.
+(def same_card ((a Card) (b Card)) bool
+  (and (eq (.cid a) (.cid b)) (and (eq (.sectors a) (.sectors b)) (eq (.high a) (.high b)))))
+
+; A full host reset quiesces DMA before CMD0 resets the card. Publish only
+; the returned mode, and never reselect High Speed during error recovery.
+(def recover_bus ((r IoRegion) (mhz int) (c Card) (bus CardBus) (dma ReadDma)) (Result SelectedCard (list int))
+  (let (wide (recover_width bus)
+        why (if (eq (.timing bus) (HighSpeed))
+                (.why (bus_note bus "High Speed disabled after a transfer error"))
+                (eq (.lines bus) 4)
+                (.why (bus_note bus "four lines disabled after a transfer error"))
+                (.why bus)))
+    (match (reset_bus r mhz why)
+      ((Err why) ((Err SelectedCard (list int)) why))
+      ((Ok s)
+        (if wide
+            (match (with_probe r mhz s dma recover_wide)
+              ((Err why) ((Err SelectedCard (list int)) why))
+              ((Ok s2) (recovered_as c s2)))
+            (recovered_as c s))))))
+
+; s, if it is card c still, asked after the last of recovery's resets.
+(def recovered_as ((c Card) (s SelectedCard)) (Result SelectedCard (list int))
+  (if (same_card c (.card s))
+      ((Ok SelectedCard (list int)) s)
+      ((Err SelectedCard (list int)) "the card changed during recovery")))

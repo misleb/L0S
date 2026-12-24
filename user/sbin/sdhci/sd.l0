@@ -21,6 +21,7 @@
 (def reg_transfer_mode () int 12)
 (def reg_command () int 14)
 (def reg_response () int 16)
+(def reg_auto_stop () int 28) ; the last word of the response: Auto CMD12's
 (def reg_buffer () int 32)
 (def reg_present () int 36)
 (def reg_host_control () int 40)
@@ -32,6 +33,8 @@
 (def reg_status_enable () int 52)
 (def reg_signal_enable () int 56)
 (def reg_caps () int 64)
+(def reg_adma_low () int 88)
+(def reg_adma_high () int 92)
 (def reg_version () int 254)
 
 ; Present State's bits: a command, or the data lines, in use; the buffer
@@ -39,6 +42,9 @@
 (def present_cmd_inhibit () int 1)
 (def present_dat_inhibit () int 2)
 (def present_card () int 65536)
+
+; Present State bit 20 is the sampled DAT0 level.
+(def present_dat0 () int 1048576)
 
 ; The statuses' bits, the normal ones low and the errors from bit 16: a
 ; command complete, a transfer complete, the buffer ready to be written
@@ -49,8 +55,12 @@
 (def status_read_ready () int 32)
 (def status_errors () int 4294901760)  ; 0xFFFF0000
 
+; Command timeout, CRC, end-bit and index errors (bits 16 through 19).
+(def status_cmd_errors () int 983040)
+
 ; Software Reset's bits: everything, the command line, the data lines.
 (def reset_all () int 1)
+(def reset_cmd () int 2)
 (def reset_lines () int 6)
 
 ; Power Control: the bus powered at 3.3 V; Timeout Control: the longest.
@@ -111,6 +121,11 @@
 (def init_khz () int 400)
 (def data_khz () int 25000)
 
+; The actual divided clock, in kHz, for a host with a known base MHz.
+(def sd_clock_khz ((mhz int) (target int)) int
+  (let n (clock_divisor mhz target)
+    (if (eq n 0) (mul mhz 1000) (div (mul mhz 1000) (mul 2 n)))))
+
 ; ------------------------------------------------------------- commands
 
 ; What a command's response is: none; 48 bits, checked for its CRC and
@@ -128,7 +143,8 @@
 (def command_word ((c SdCmd)) int
   (match c
     ((SdCmd index arg r dat)
-      (bit_or (bit_shl index 8) (bit_or (if dat 32 0) (resp_bits r))))))
+      (let flags (if (eq index 12) 192 dat 32 0)
+        (bit_or (bit_shl index 8) (bit_or flags (resp_bits r)))))))
 
 ; A response's bits in the Command register: its length, and its checks.
 (def resp_bits ((r Resp)) int
@@ -137,7 +153,7 @@
 ; Whether a command waits for the data lines too: one that moves data,
 ; or answers busy.
 (def uses_data_lines ((c SdCmd)) bool
-  (match c ((SdCmd index arg r dat) (or dat (eq r (Resp48Busy))))))
+  (match c ((SdCmd index arg r dat) (and (not (eq index 12)) (or dat (eq r (Resp48Busy)))))))
 
 ; Bringing a card up: GO_IDLE_STATE; SEND_IF_COND, 2.7 to 3.6 V and the
 ; check pattern 0xAA; APP_CMD before an application command, for the
@@ -154,6 +170,23 @@
 (def cmd_csd ((rca int)) SdCmd (SdCmd 9 (bit_shl rca 16) (Resp136) false))
 (def cmd_select ((rca int)) SdCmd (SdCmd 7 (bit_shl rca 16) (Resp48Busy) false))
 (def cmd_blocklen () SdCmd (SdCmd 16 512 (Resp48) false))
+
+; CMD12 stops a data command. CMD13 says whether the card can take another.
+(def cmd_stop () SdCmd (SdCmd 12 0 (Resp48Busy) false))
+(def cmd_status ((rca int)) SdCmd (SdCmd 13 (bit_shl rca 16) (Resp48) false))
+
+; Whether an R1 response contains a card-side error, and whether a
+; selected card reports the ready bit and transfer state together.
+(def r1_ok ((status int)) bool (eq (bit_and status 4294549512) 0))
+(def r1_ready ((status int)) bool
+  (and (r1_ok status) (eq (bit_and status 7936) 2304)))
+
+; Whether the answer to the CMD12 that ended a write says the blocks
+; before it were put down. An error it tells is cleared by the telling,
+; so CMD13 would not show it. OUT_OF_RANGE, bit 31, is passed over: the
+; blocks were checked against the card's size, and a card may set it for
+; the one past the last.
+(def stop_ok ((status int)) bool (r1_ok (bit_and status 2147483647)))
 
 ; Reading or writing count blocks from addr: READ_SINGLE_BLOCK or
 ; READ_MULTIPLE_BLOCK, WRITE_BLOCK or WRITE_MULTIPLE_BLOCK.

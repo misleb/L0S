@@ -1,0 +1,82 @@
+; mode_test.l0 -- pure mode checks and the criteria for restoring a bus.
+
+; Even with good single-sector samples, differing bytes or a transfer
+; error in the larger sample refuse the candidate mode.
+(def test_mode_refused_by_bulk_read () int
+  (let (sector (bytes_from_list "sector sample")
+        good (bytes_from_list "original bulk sample")
+        corrupt (bytes_from_list "original bulk samplE")
+        ref (ModeReference (BusReference 1 sector sector) 2 good))
+    (add (check_true "exact bytes" (mode_bytes_match ref true ((Ok bytes (list int)) good)))
+      (add (check_bool "changed byte" (mode_bytes_match ref true ((Ok bytes (list int)) corrupt)) false)
+        (check_bool "bulk transfer failed" (mode_bytes_match ref true ((Err bytes (list int)) "timeout")) false)))))
+
+; SCR byte 1 has the width flags, in the card's byte order.
+(def test_scr_wide () int
+  (add (check_true "Pi card" (scr_wide (bytes_from_list "\x02\x45\x84\x87\x00\x00\x00\x00")))
+    (add (check_bool "one line" (scr_wide (bytes_from_list "\x02\x41\x84\x87\x00\x00\x00\x00")) false)
+      (check_bool "truncated response" (scr_wide (bytes_from_list "\x02\x45")) false))))
+
+; A 64-byte CMD6 answer with the function flags and selected group.
+(def switch_answer ((support int) (selected int)) bytes
+  (bytes_from_list (append (mode_words 13 "\x00")
+    (cons support (append "\x00\x00" (cons selected (mode_words 47 "\x00")))))))
+
+; Only accept High Speed after support and selection checks.
+(def test_switch_high_speed () int
+  (add (check_true "offered" (switch_supports_high (switch_answer 2 0)))
+    (add (check_bool "not offered" (switch_supports_high (switch_answer 0 1)) false)
+      (add (check_true "selected" (switch_selected_high (switch_answer 2 241)))
+        (check_bool "selection rejected" (switch_selected_high (switch_answer 2 255)) false)))))
+
+; Repeat one word to make a sector to compare against the card.
+(def mode_words ((count int) (word (list int))) (list int)
+  (if (le count 0) (nil int) (append word (mode_words (sub count 1) word))))
+
+; Read errors, truncation and changed data all trigger fallback.
+(def test_mode_read_verification () int
+  (let (good (bytes_from_list (mode_words 128 "data"))
+        other (bytes_from_list (mode_words 128 "dAta")))
+    (add (check_true "same sector" (check_sector good ((Ok bytes (list int)) good)))
+      (add (check_bool "transfer failed" (check_sector good ((Err bytes (list int)) "timeout")) false)
+        (add (check_bool "partial read" (check_sector good ((Ok bytes (list int)) (bytes_from_list "data"))) false)
+          (check_bool "different bytes" (check_sector good ((Ok bytes (list int)) other)) false))))))
+
+; A prior fallback stays visible after a failed speed check.
+(def test_mode_fallback_note () int
+  (let bus (bus_note (default_bus "four-line check failed") "High Speed check failed")
+    (add (check_int "one line" (.lines bus) 1)
+      (add (check_int "Default Speed" (timing_khz (.timing bus)) 25000)
+        (check_str "both reasons" (.why bus) "four-line check failed, High Speed check failed")))))
+
+; The Pi's High Speed capability is independent of its base clock.
+(def test_host_high_speed () int
+  (add (check_true "Pi caps" (host_high_speed 1441712178))
+    (check_bool "without bit 21" (host_high_speed 1439615026) false)))
+
+; Bus mode changes leave the ADMA bits alone and vice versa.
+(def test_bus_control () int
+  (let (wide (bus_control 24 4 (HighSpeed))
+        pio (dma_control wide ((None AdmaMode)))
+        narrow (bus_control wide 1 (DefaultSpeed)))
+    (add (check_int "ADMA64 plus four lines and High Speed" wide 30)
+      (add (check_int "PIO preserves both" pio 6)
+        (check_int "default bus preserves ADMA64" narrow 24)))))
+
+; Each failed operating mode has a strict ceiling on subsequent recovery.
+(def test_recovery_width () int
+  (add (check_true "four-line High Speed can keep its width" (recover_width (CardBus 4 (HighSpeed) "")))
+    (add (check_bool "four-line Default Speed loses width" (recover_width (CardBus 4 (DefaultSpeed) "")) false)
+      (check_bool "one-line High Speed stays narrow" (recover_width (CardBus 1 (HighSpeed) "")) false))))
+
+; Clock rounding never exceeds the timing limit.
+(def test_mode_clocks () int
+  (add (check_int "Pi High Speed" (sd_clock_khz 200 (high_khz)) 50000)
+    (add (check_int "QEMU High Speed" (sd_clock_khz 52 (high_khz)) 26000)
+      (check_int "QEMU Default Speed" (sd_clock_khz 52 (data_khz)) 13000))))
+
+; A reset gives a card a new address, not a new CID; another card of the
+; same size has its own.
+(def test_same_card () int
+  (add (check_true "a new address" (same_card (Card 1 true 4096 "a") (Card 2 true 4096 "a")))
+       (check_bool "another card" (same_card (Card 1 true 4096 "a") (Card 1 true 4096 "b")) false)))

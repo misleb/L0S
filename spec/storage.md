@@ -56,15 +56,52 @@ does), whose base clock is 200 MHz should its capabilities not say,
 and whose interrupt is 305; it has read and written a 64 GB card
 there. The QEMU one is `sdhci-pci` (the demo's `build/sd.img`, a blank 256 MB, made once and
 kept; `QEMU_SD` in `tools/qemu-boot.sh`). It brings each card up as the
-SD specifications say, at 400 kHz then its default speed, 25 MHz: CMD0,
+SD specifications say, at up to 400 kHz then up to 25 MHz: CMD0,
 CMD8, ACMD41 until the card is ready, CMD2, CMD3 for its address, CMD9,
 whose CSD gives its size, of either version, and CMD7 to select it
-(`sd.l0`). It moves blocks through the controller's buffer a word at a
-time, between the card and the client's pages, which it opens as a
-region for each request: no DMA, so it needs neither the device's view
-of memory nor, on the Raspberry Pi 5, the cache's cleaning. A standard
-card is addressed by byte, a high-capacity one by block, and many blocks
-go in one command, ended by Auto CMD12. It serves every card it finds
+(`sd.l0`). At 3.3 V it tries four data lines if the SCR offers them,
+then High Speed at up to 50 MHz if the host and CMD6 offer it. It reads
+the first and last sectors repeatedly by PIO before changing modes
+and after each change, checking the bytes against the originals. It
+also reads up to 128 contiguous sectors by PIO at the default settings
+and compares them with a multi-block read through the selected ADMA2
+or PIO path after each change. A
+failed change resets the host and card and verifies the last usable
+mode before serving. On one line, where no change was kept, it compares
+one request by ADMA2 with the same by PIO, and reads by PIO if they
+differ. The optional `slow` argument keeps one line at up
+to 25 MHz. The startup line gives the width, actual divided clock,
+timing and read path, with reasons for skipped modes and PIO reads.
+
+Reads use ADMA2 when the controller and the allocated pages support it.
+The driver gives the controller the frame address of each private page.
+The descriptors use the 32-bit or 64-bit format advertised for pre-v4
+host mode. The driver cleans the table and receive pages before launch.
+It invalidates the receive pages after completion and copies the bytes
+to the client's pages. On a transfer error the driver resets the host
+and card to one line and Default Speed and confirms the card is ready.
+Recovery drops High Speed first, reapplying four lines only if it can
+verify them again. An error at four-line Default Speed drops to one
+line. A card whose CID is not the one brought up at boot, another put in
+its place, is not served. The driver stays at the recovered mode. A failed DMA read can
+retry by PIO after recovery. If recovery fails, the driver retains any
+DMA pages and stops serving the slot.
+
+Writes and PIO reads move blocks through the controller's buffer a word
+at a time. While requests are served, each wait for a command, the
+buffer or a transfer's end has a two-second software deadline. After a
+write's transfer ends, the answer to its Auto CMD12 and then CMD13 say
+whether the card put the blocks down. The write is answered once they
+do, and as failed if they cannot be read. A failed write is reported to the caller without retrying. Recovery stops an unfinished data transfer with CMD12 and
+waits up to two seconds for CMD13 to report ready in Transfer State
+with DAT0 high before resetting the host and card. If readiness
+cannot be confirmed, the slot goes offline without sending CMD0.
+The driver opens the client's shared pages for each request.
+The optional `pio` argument forces PIO reads. The optional `ro` argument
+adds `ro` to the disk info reply and rejects writes before issuing a
+write command. A standard card is addressed by byte. A high-capacity
+card is addressed by block. A multi-block command ends with Auto CMD12.
+The driver serves every card it finds
 on one port, each under its own name. A command or a block not done at
 once is waited for by the controller's interrupt, an MSI if `pcie` can
 give it one and otherwise its INTx line (QEMU's `sdhci-pci` has no
@@ -225,12 +262,16 @@ damaged disk is refused rather than followed.
 
 ## Limits
 
-- **The SD card has run on QEMU and the Pi 5**, and slowly: `sdhci`
-  moves every word through the controller's buffer, on one data line at
-  25 MHz, and polls while it brings a card up. No DMA, no 4-bit bus, no
-  high-speed modes, and a card is found only at boot. At most 16 disks, `disk0` to `disk15`, are named; a
-  disk's name is its driver's place in the order they register, so a
-  driver that registers late gets a later name.
+- **The SD card runs at 3.3 V**, so at 50 MHz on four data lines at
+  most, 25 MB/s, and not in the faster modes 1.8 V allows. A file of
+  9.8 MB on a FAT32 volume of 4 KB clusters was read at 17 to 18 MB/s on
+  a Pi 5 and written at 8.9 (`write-bench`, 2026-12-23); on one line at
+  25 MHz, as before, photographs were read at 2.5 to 2.8. Writes move
+  every word through the controller's buffer, no DMA. `sdhci` polls while
+  it brings a card up, and a card is found only at boot. At most 16
+  disks, `disk0` to `disk15`, are named; a disk's name is its driver's
+  place in the order they register, so a driver that registers late gets
+  a later name.
 - **The volumes are small and simple** (see [Volumes](#volumes)). Their
   directories hold names of at most 55 bytes with no spaces, and a
   program mark, but no other permissions, owners or times; a directory
@@ -248,10 +289,17 @@ damaged disk is refused rather than followed.
   file server, `fs`, serves the first disk's volumes, one request at a
   time, each to its end, its disk requests included, so a small request
   may wait for one run of 64 KB (see [Volumes](#volumes)), and for the
-  whole of a `format`, `mkfs` or `partition` once that has begun; and a read or a write moves at most 64 KB, what a client's
-  file window holds (see [File windows](kernel.md#a-processs-memory)),
-  which `fs` copies in and out of with L0's `region_get_bytes` and
-  `region_set_bytes`, as it does its disk's buffer. A
+  whole of a `format`, `mkfs` or `partition` once that has begun; and a
+  read or a write moves at most 64 KB, what a client's file window holds
+  (see [File windows](kernel.md#a-processs-memory)), which `fs` copies
+  in and out of with L0's `region_get_bytes` and `region_set_bytes`, as
+  it does its disk's buffer. In both L0FS and FAT32, reads that continue
+  at the handle's cursor, including the first read from offset zero, can
+  fetch consecutive disk clusters in runs up to 32 KB, reading only
+  sectors that contain file data. All handles together keep up to 1 MiB
+  of file data. When room runs low, a read uses shorter runs or reads a
+  cluster at a time, keeping only its chain position if the cluster
+  cannot be held. A
   file's writes are written as data alone, its clusters one after
   another on the disk joined into requests of up to 32 KB, and the
   metadata they change, the file's size and chain, is kept in `fs`'s
