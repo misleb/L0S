@@ -165,7 +165,11 @@
             w6 (.p w5 (freed_all (.p w5) gone)))
         (told_to w6 (.taken w1)))))
 (def freed_all ((p Play) (ids (list int))) Play
-  (if (is_empty ids) p (freed_all (.pool p (pool_released (.pool p) (head ids))) (tail ids))))
+  (if (is_empty ids) p (freed_all (id_released p (head ids)) (tail ids))))
+(def id_released ((p Play) (id int)) Play
+  (if (map_has (.held p) id) (.held p (map_remove (.held p) id))
+      (ge (pool_index (.pool p) id) 0) (.pool p (pool_released (.pool p) id))
+      p))
 (def told_to ((w World) (n int)) World
   (if (le n (.told w)) w (let (e (.e w) now (.now w)) (.p (.told w n) (play_finished e (.p w) n now)))))
 
@@ -177,19 +181,32 @@
             (released w (tail os))))))
 
 ; The last stack given on the screen from now on, and what that changes
-; told: a still picture, one fading in, or how many of its frames a clip showed, how long
-; from its first to the next picture, and its last. No screen after the first
-; may be empty, and no frame may come before one shown.
+; told: a still picture, one coming over the slide before, and whether over
+; the last frame of its clip, or how many of its frames a clip showed, how
+; long from its first to the next picture, and its last. No screen after the
+; first may be empty, no frame may come before one shown, a clip's last frame
+; stays the same as it is faded from, and nothing but a caption is over one.
 (def watched ((w0 World)) World
-  (let (now (.now w0) new (.stack w0) old (.screen w0) w (.taken (.screen w0 new) (.given w0)))
+  (let (now (.now w0) new (.stack w0) old (.screen w0) w1 (.taken (.screen w0 new) (.given w0)) w (if (capped new) w1 (wronged w1 "a caption under a clip")))
     (if (eq new old) w
         (is_empty new) (wronged w "an empty screen")
-        (let (id (top_of new) was (top_of old) k (.cur (.p w)))
-          (if (lt id (film_ids)) (let (fades (gt (length (photos_in new)) 1) mark (sub (if fades -1002 -2) k)) (if (eq (.last w) mark) w (shown_too (.last (.count (if (lt was (film_ids)) w (clip_ended w)) 0) mark) (append (if fades "fade " "still ") (digits k)))))
-              (lt was (film_ids)) (.last (.since (.count w 1) now) (frame_on w))
+        (let (id (top_of new) was (top_of old) k (.cur (.p w)) fades (gt (length (photos_in new)) 1) mark (sub (if fades -1002 -2) k))
+          (if (and (or fades (lt id (film_ids))) (eq (.last w) mark))
+              (if (and fades (and (gt id 0) (and (gt was 0) (not (eq id was))))) (wronged w "a clip moved as it was faded from") w)
+              (or fades (lt id (film_ids)))
+              (let w2 (.last (.count (if (lt (.last w) 0) w (clip_ended w)) 0) mark)
+                (shown_too w2 (append (if fades "fade " "still ") (append (digits k) (if (and fades (gt id 0)) " from a clip" "")))))
+              (lt (.last w) 0) (.last (.since (.count w 1) now) (frame_on w))
               (eq id was) w
               (let f (frame_on w)
                 (.last (.count (if (le f (.last w)) (wronged w (append "frame " (append (digits f) (append " after " (digits (.last w)))))) w) (add (.count w) 1)) f)))))))
+
+; Whether no caption in ls has a clip's picture after it.
+(def capped ((ls (list StackedFine))) bool
+  (if (is_empty ls) true
+      (and (gt (.id (.layer (head ls))) (color_id)) (lt (.id (.layer (head ls))) (film_ids))) (is_empty (clip_ids (tail ls)))
+      (capped (tail ls))))
+
 ; The id of the clip's picture in ls, or 0.
 (def top_of ((ls (list StackedFine))) int (let ids (clip_ids ls) (if (is_empty ids) 0 (head ids))))
 (def clip_ended ((w World)) World
@@ -203,12 +220,12 @@
   (let (s (.ks w) now (.now w) ids (clip_ids ls))
     (match (hevc_clips_screen s 7 ids)
       ((Err why)
-        (let (e (.e w) w2 (if (.lost (.hold (.flow s))) w (wronged w (append "a screen refused: " why)))) (.p w2 (film_lost e (.p w2) true why))))
+        (let (e (.e w) w2 (if (.lost (.hold (.flow s))) w (wronged w (append "a screen refused: " why)))) (.p w2 (play_stack_refused e (.p w2) why))))
       ((Ok fs)
         (let (n (add (.given w) 1)
-              old (photos_in (.stack w))
+              old (buffers_in (.stack w))
               w2 (.stack (.on (.given (took w (hevc_clips_accepted s 7 ids now)) n) fs) ls)
-              gone (photos_less old (photos_in ls))
+              gone (photos_less old (buffers_in ls))
               e (.e w2)
               w3 (.p w2 (play_admitted e (.p w2) ls (StackAccepted n (.told w2)) now)))
           (.freed w3 (append gone (.freed w3))))))))
@@ -216,6 +233,9 @@
   (if (is_empty ls) (nil int) (let id (.id (.layer (head ls))) (if (ge id (film_ids)) (cons id (clip_ids (tail ls))) (clip_ids (tail ls))))))
 (def photos_in ((ls (list StackedFine))) (list int)
   (if (is_empty ls) (nil int) (let id (.id (.layer (head ls))) (if (lt id (color_id)) (cons id (photos_in (tail ls))) (photos_in (tail ls))))))
+; The ids of all in ls but clips' pictures.
+(def buffers_in ((ls (list StackedFine))) (list int)
+  (if (is_empty ls) (nil int) (let id (.id (.layer (head ls))) (if (lt id (film_ids)) (cons id (buffers_in (tail ls))) (buffers_in (tail ls))))))
 (def photos_less ((a (list int)) (b (list int))) (list int)
   (if (is_empty a) a (if (any_eq (head a) b) (photos_less (tail a) b) (cons (head a) (photos_less (tail a) b)))))
 
@@ -341,7 +361,7 @@
         (lt (.now w) (.photo w)) w
         (let (q (gate_pool (pool_loaded (gate_pool (pool_load (.pool p) i k)) i true))
               pic (Picture 1000 1000 false 0 (Plane 0 0 0 0 0) (Plane 0 0 0 0 0)))
-          (.photo (.p w (.ready (.pool p q) (Some (Ready k i pic (NoCap))))) -1)))))
+          (.photo (.p w (.ready (.pool p q) (Some (Ready k i pic (CapAt 400 30 760 1015))))) -1)))))
 
 ; The item wanted shown, if it is ready: as play_wanted and play_shown.
 (def turned ((w World)) World
@@ -354,7 +374,7 @@
             (if (not (eq (.k r) k)) (.p w (play_discarded p r))
                 (not (play_can_ask e p)) w
                 (let w2 (closing w (films_moved e p k))
-                  (match (play_turned e (.p w2) r (film_on (.cur (.films p))) now)
+                  (match (play_turned e (.p w2) r (film_over (.cur (.films p))) now)
                     ((Err why) (wronged w2 why))
                     ((Ok q) (let (w3 (stacked (.p w2 q) (play_scene q now)) p3 (.p w3)) (.p w3 (.pool p3 (pool_answered (.pool p3) (.slot r) true)))))))))))))
 
@@ -484,10 +504,10 @@
     (add (right w) (check_str "shown" (shows w) "still 0, still 1, clip 15 47, still 2, clip 19 58, still 1, clip 60 212, still 2, "))))
 
 ; A slide with a clip fades in as its still picture, and the clip begins once
-; that is over; from the clip the next slide is cut to.
+; that is over; the next fades in over its last frame.
 (def test_faded () int
   (let w (run (world (of (a_photo) (a_clip 60) (a_photo)) (fine) 400) 6000)
-    (add (right w) (add (check_str "shown" (shows w) "still 0, fade 1, clip 60 202, still 2, fade 0, still 0, fade 1, ") (check_bool "begun after" (contains (says w) "p1, begun 4") true)))))
+    (add (right w) (add (check_str "shown" (shows w) "still 0, fade 1, clip 60 202, fade 2 from a clip, still 2, fade 0, still 0, fade 1, ") (check_bool "begun after" (contains (says w) "p1, begun 4") true)))))
 
 ; What was said of a clip played. Here is no display to be asked to close it,
 ; which is said too.
@@ -566,3 +586,54 @@
             out (append (rev (.wrong w4)) (append (if stuck "it stopped\n" "") (if (films_over (.films (.p w4))) "" "something was left\n"))))
         (any_wrong (rand_next (add s 17)) (sub n 1) (if (is_empty out) acc (push (append "show " (append (digits n) (append ": " out))) acc))))))
 (def test_any () int (check_str "wrong" (any_wrong 1 40 "") ""))
+
+; A push in and out of a clip, the same; paused, a slide is cut to.
+(def test_pushed () int
+  (let (w0 (world (of (a_photo) (a_clip 60) (a_photo)) (fine) 400)
+        e (.e w0) x (.x e)
+        w (run (.e w0 (.x e (.ways x (array_new 3 (way_left))))) 6000)
+        v (run (key (run (key (run (world (of (a_photo) (a_clip 60) (a_photo)) (fine) 400) 2200) (CmdPause)) 300) (CmdNext)) 500))
+    (add (add (right w) (check_str "shown" (shows w) "still 0, fade 1, clip 60 202, fade 2 from a clip, still 2, fade 0, still 0, fade 1, ")) (add (right v) (check_str "paused" (shows v) "still 0, fade 1, clip 21 97, still 2, ")))))
+
+; ls's ids and places across, and opacities.
+(def lies ((ls (list StackedFine))) (list int)
+  (if (is_empty ls) "" (let l (.layer (head ls)) (append (unwords (numbers_words (cons (.id l) (cons (.x l) (cons (.a l) (nil int)))))) (append " | " (lies (tail ls)))))))
+
+; A slide's caption is over its clip, from its time on. None is on a show
+; that gives no delay.
+(def test_captioned () int
+  (let (w0 (world (of (a_photo) (a_clip 60) (a_photo)) (fine) 0) e (.e w0) x (.x e)
+        w (run (.e w0 (.x e (.delay x 500))) 1400) w2 (run w 400) w3 (run w2 3000))
+    (add (add (check_int "before" (length (.stack w)) 2) (check_str "after" (lies (.stack w2)) "102 460 4095 | 1084 555 4095 | 202 760 4095 | "))
+         (add (right w3) (check_str "shown" (shows w3) "still 0, still 1, clip 60 202, still 2, still 0, ")))))
+
+; The decoder stopping at any time as a clip plays, is faded from or is read
+; for: the show goes on, and the fade with it.
+(def stops_wrong ((n int) (acc (list int))) (list int)
+  (if (gt n 46) acc
+      (let (w (run (world (of (Item 60 1000 0) (a_photo) (Item 45 1000 0)) (.stop (fine) n) 400) 6500)
+            out (append (rev (.wrong w)) (if (contains (shows w) "still 2, fade 0") "" (append (shows w) "\n"))))
+        (stops_wrong (add n 3) (append acc out)))))
+(def test_stops_anywhere () int (check_str "wrong" (stops_wrong 1 "") ""))
+
+; The display refusing a clip's last frame: the fade goes on without it; and
+; refusing a stack with none ends the player.
+(def test_refused_over () int
+  (let (w (run (world (of (a_photo) (a_clip 60) (a_photo)) (fine) 400) 3650) e (.e w) p (.p w)
+        q (play_stack_refused e p "gone") q2 (play_stack_refused e q "gone"))
+    (add (add (check_bool "was there" (is_none (still_over (.from p))) false) (check_bool "left out" (is_none (still_over (.from q))) true))
+         (add (check_bool "fades on" (play_fading q) true) (add (check_int "goes on" (.status (.ending q)) -1) (check_int "ends" (.status (.ending q2)) 1))))))
+(def is_none ((o (Option StackedFine))) bool (match o ((None) true) ((Some l) false)))
+
+; A caption on before its clip begins stays as it does, the slide's time
+; starting again: how often one goes, over a while that takes in the start.
+(def test_caption_stays () int
+  (let (w0 (world (of (Item 0 300 0) (a_clip 60) (a_photo)) (.p1 (fine) 100000) 0) e (.e w0) x (.x e)
+        w (run (.e w0 (.x e (.delay x 100))) 570))
+    (add (check_bool "on already" (is_captioned (.stack w)) true)
+         (add (check_int "not begun" (length (clip_ids (.stack w))) 0) (check_int "gone" (caption_gone w 100 0) 0)))))
+(def is_captioned ((ls (list StackedFine))) bool
+  (if (is_empty ls) false (let id (.id (.layer (head ls))) (if (and (gt id (color_id)) (lt id (film_ids))) true (is_captioned (tail ls))))))
+(def caption_gone ((w World) (n int) (gone int)) int
+  (if (eq n 0) (if (is_empty (clip_ids (.stack w))) -1 gone)
+      (let on (is_captioned (.stack w)) (caption_gone (run w 10) (sub n 1) (if on gone (add gone 1))))))

@@ -703,11 +703,12 @@ scenes against the clips a driver keeps, the real `hevc_clip.l0`, with a
 decoder, a 60 Hz screen and a card pretended. It pins what the screen
 showed, how many frames of each clip and for how long: clips one after
 another, shorter and longer than their slides, paused, moved from and back
-to, and after a fade; and shows whose files are wrong, whose driver
+to, after a fade, faded and pushed from, and under a caption; and shows whose files are wrong, whose driver
 refuses, fails frames, stops for good or answers late, and whose card is
 too slow. Every byte queued is compared with the stream's. Forty shows of
 any kind, with keys at any time, must leave nothing with the driver, show
-no frame before one already shown, and go on. `clipplay_test.l0` pins
+no frame before one already shown and none that moves as it is faded from,
+and go on. `clipplay_test.l0` pins
 which frame is due and which picture is shown for it.
 
 The Pi 5's driver that shows photographs and clips, `hvs-show`, which no emulator

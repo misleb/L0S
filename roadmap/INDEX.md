@@ -52,7 +52,7 @@ move independently, so several can be active at once.
 | [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | active | 3/4 | – | sound.md, display.md, pi5.md |
 | [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | idea | – | 0078 (met) | display.md, slideshow.md, programs.md, pi5.md |
 | [0080](0080-card-of-several-systems.md) A Pi 5 card of several systems, and the way back between them | Pi 5 | ready | 0/4 | – | pi5.md, slideshow.md, programs.md, testing.md |
-| [0084](0084-slideshow-clips.md) A slideshow plays its clips | Display | active | 2/5 | 0074 (met), 0082 (met), 0083 (met) | slideshow.md, programs.md, testing.md |
+| [0084](0084-slideshow-clips.md) A slideshow plays its clips | Display | active | 3/5 | 0074 (met), 0082 (met), 0083 (met) | slideshow.md, programs.md, testing.md |
 
 ## Ready
 
@@ -109,8 +109,8 @@ Pi OS, is ready: first a reader of the card's `autoboot.txt` and
 there is one.
 [0084](0084-slideshow-clips.md), clips in slideshows, is active:
 the display shows them on a Pi 5 ([0083](0083-hevc-decoder.md)), and a
-show's manifest gives them, and `showoff` plays one, by cuts. Fades,
-captions and the menu beside one are next.
+show's manifest gives them, and `showoff` plays one, with fades, captions
+and the menu. A sample clip and a show on a Pi 5 are next.
 Every other goal left is an `idea`, without steps. On the display,
 [0050](0050-hvs-crowded-lines.md) (crowded lines and the whole-screen
 flash at 4K) follows from 0038's runs.

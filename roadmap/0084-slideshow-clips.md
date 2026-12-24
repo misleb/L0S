@@ -35,14 +35,16 @@ The clips are read from the card as they play, so the card must keep up
   lasts its clip; a shorter one cuts it, a longer one holds its last
   frame. The record is checked against the manifest and the stream's
   length.
-- [ ] Fades, pushes and captions beside a clip, a pause, and the slideshows
+- [x] Fades, pushes and captions beside a clip, a pause, and the slideshows
   screen and the menu over one.
 - [ ] A sample clip in `mkshow`'s show, a pattern made by a program.
 - [ ] A Pi 5 plays a show of clips and photographs, looping.
 
 ## Open
 
-- **Fades beside a clip** run at 30 frames a second, not 60.
+- **Fades beside a clip** ran at 30 frames a second, not 60, on a Pi 5 in
+  the project the player came from. Here they run at 60 against a stand-in
+  for the driver; a Pi 5 has yet to show it.
 - **A read of the file that is never answered** has cases that the player
   does not yet recover from.
 - Two faults found on 2026-12-22, an old frame number kept past a clip's
@@ -72,3 +74,7 @@ The clips are read from the card as they play, so the card must keep up
   end is no longer cut, which stood under Open. Whole shows run on the
   host against the driver's own bookkeeping, and `showoff` itself on QEMU
   against a stand-in for the driver, not kept; no board has played one.
+- 2026-12-24: the next slide fades or is pushed in over a clip's last
+  frame, which stands still; captions, a pause, the menu and the
+  slideshows screen work over a clip. Run on QEMU against the same
+  stand-in, also with its decoder stopping under the menu.

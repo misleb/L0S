@@ -23,8 +23,8 @@
 ; screen.
 ;
 ; A slide with a clip is its still picture until the clip can begin, then
-; the clip's frames, by the clock, over it (film.l0, films.l0). It is
-; cut to, and the next slide is cut to from it.
+; the clip's frames, by the clock, over it (film.l0, films.l0). The next
+; slide fades or pushes in over the last frame shown, which stands still.
 
 ; --------------------------------------------------------------- the state
 
@@ -265,14 +265,26 @@
           ((Some o) (push_layers s o (.push p) t (.len p)))
           ((None) (film_scene (.cur (.films p)) (play_frame p t) (scene_layers s (.from p) (fade_m t (.len p)) (cap_shown p t)))))))))
 
-; Stack ls asked of the display at now: the player ended if it refuses, or
-; the clip left out if ls shows one, as the driver may have given it up.
+; Stack ls asked of the display at now.
 (def play_asked ((e Env) (p Play) (ls (list StackedFine)) (now int)) Play
   (let r (if (ge (.stack_client e) 0) (display_stack_numbered (.d e) (.note e) ls (scene_fine ls))
               (play_legacy_stack e ls (StackAccepted (add (.accepted (.frames p)) 1) (.finished (.frames p)))))
     (match r
-      ((Err why) (if (film_on (.cur (.films p))) (film_lost e p true why) (play_over p 1 (append "the display refused " (append (item_text e (.cur p)) (append ": " why))))))
+      ((Err why) (play_stack_refused e p why))
       ((Ok ticket) (play_admitted e p ls ticket now)))))
+
+; The display refused a stack, for why. A clip's picture in it, on the slide
+; or on the one before, is left out, as the driver may have given its
+; decoder up; without one the player ends.
+(def play_stack_refused ((e Env) (p Play) (why (list int))) Play
+  (if (film_on (.cur (.films p))) (film_lost e p true why)
+      (match (still_over (.from p))
+        ((Some l) (.from (play_says p (append "a clip's last frame left out: " why)) (still_bare (.from p))))
+        ((None) (play_over p 1 (append "the display refused " (append (item_text e (.cur p)) (append ": " why))))))))
+
+; The last frame of slide o's clip, if it is there; and o without it.
+(def still_over ((o (Option Still))) (Option StackedFine) (match o ((None) ((None StackedFine))) ((Some s) (.over s))))
+(def still_bare ((o (Option Still))) (Option Still) (match o ((None) o) ((Some s) (Some (.over s ((None StackedFine)))))))
 
 ; The old protocol has no ticket. With one request on its way, the next
 ; frame can stand for that request.
@@ -503,9 +515,11 @@
           ((SetRecvFailed) (play_over p1 1 "the ports were closed"))
           ((SetMessage port m) (menu_play_msg e p1 g i why painted2 noted2 under fw port m))))))
 
-; One message while the menu is up.
+; One message while the menu is up. A decoder given up shows no picture any
+; more, so what is under the menu is left without.
 (def menu_play_msg ((e Env) (p Play) (g MenuGfx) (i int) (why (list int)) (painted bool) (noted bool) (under (list StackedFine)) (fw Fw) (port int) (m Message)) Play
-  (if (eq port (.note e)) (menu_play e (menu_notice p (.d e) m) g i why painted noted under fw)
+  (if (eq port (.note e))
+      (let p2 (menu_notice p (.d e) m) (menu_play e p2 g i why painted noted (if (.on (.films p2)) under (scene_still under)) fw))
       (eq port (.keys e)) (menu_play_key e p g i why painted noted under fw m)
       (eq port (.rd e)) (let p2 (play_replied e p m) (if (ge (.status (.ending p2)) 0) p2 (menu_play e p2 g i why painted noted under fw)))
       (eq port (.line e)) (menu_play_line e p g i why painted noted under fw m)
@@ -561,7 +575,8 @@
 ; is not drawn takes no choice. Esc then ends the lone show.
 (def play_menu ((e Env) (p0 Play)) Play
   (let (ran (not (.paused (.clock p0)))
-        p (if ran (.clock p0 (clock_toggled (.clock p0) (clock_ns))) p0)
+        p1 (if ran (.clock p0 (clock_toggled (.clock p0) (clock_ns))) p0)
+        p (.films p1 (.cur (.films p1) (film_held (.cur (.films p1)))))
         g (menu_made (.d e))
         under (.sent (.frames p))
         blocked (menu_block (menu_gfx_why g) (menu_place (.d e) g (.w e) (.h e) 0 false under)))
@@ -601,7 +616,7 @@
 ; for, through the pool's gate. The buffer it takes the place of is the
 ; display's until no stack names it.
 (def play_shown ((e Env) (p0 Play) (r Ready)) Play
-  (match (play_turned e (films_moved e p0 (.k r)) r (film_on (.cur (.films p0))) (clock_ns))
+  (match (play_turned e (films_moved e p0 (.k r)) r (film_over (.cur (.films p0))) (clock_ns))
     ((Err why) (play_over p0 1 why))
     ((Ok p)
       (let (now (clock_ns)
@@ -611,20 +626,20 @@
 
 ; p with photograph r the slide on the screen from now on, its stack still
 ; to be asked for: alone, or the start of a fade over the slide before, or
-; a push of it, as it last was; or why its buffer may not be shown. While
-; paused, and from a clip, if cut, it is cut to.
-(def play_turned ((e Env) (p Play) (r Ready) (cut bool) (now int)) (Result Play (list int))
+; a push of it, as it last was, over the last frame of its clip; or why r's
+; buffer may not be shown. While paused it is cut to.
+(def play_turned ((e Env) (p Play) (r Ready) (over (Option StackedFine)) (now int)) (Result Play (list int))
   (match (pool_ask (.pool p) (.slot r))
     ((PoolRefused q why) ((Err Play (list int)) why))
     ((PoolGranted q)
       (let (pic (.pic r)
             pan (pan_within (pan_fine (.pan (pan_of e p (.k r))) (pans_fine (.pans (.opts e)) (.k r)) (.zoom e)) (.w pic) (.h pic) (.w e) (.h e))
             at0 (if (gt (pan_ns pan) 0) (Rect 0 0 (.w e) (.h e)) (Rect (div (sub (.w e) (.w pic)) 2) (div (sub (.h e) (.h pic)) 2) (.w pic) (.h pic)))
-            s (Still (.slot r) at0 (.cap r) pan)
+            s (Still (.slot r) at0 (.cap r) pan ((None StackedFine)))
             t (play_time p now)
             d (item_ms e (.k r))
-            len (if (and (.fades e) (not (or cut (.paused (.clock p))))) (fade_len (array_get (.fades (.x e)) (.k r)) d) 0)
-            from (if (gt len 0) (Some (match (.on p) ((None) (still_none)) ((Some o) (still_at o t)))) ((None Still)))
+            len (if (and (.fades e) (not (.paused (.clock p)))) (fade_len (array_get (.fades (.x e)) (.k r)) d) 0)
+            from (if (gt len 0) (Some (match (.on p) ((None) (still_none)) ((Some o) (.over (still_at o t) over)))) ((None Still)))
             u (push_of (array_get (.ways (.x e)) (.k r)) (.w e) (.h e))
             at (match (.cap r) ((NoCap) -1) ((CapAt w h x y) (cap_at_key (.delay (.x e)) len d (.paused (.clock p)))))
             mark (add (.accepted (.frames p)) 1)

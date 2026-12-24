@@ -235,14 +235,21 @@ its slide is its still picture. A slide that pans plays none.
   then on each refresh shows the newest decoded frame that is due: one that
   comes late is passed over, and the clip keeps its time. A slide shorter
   than its clip cuts it, and a longer one holds its last frame.
-- **Cut from**: the next slide does not fade or push in over a clip.
-- **Paused** with the show, on the frame it is at. Asked for again, it
-  plays from the start.
+- **Under its caption**, which comes at its own time, before the clip
+  begins or after, and stays as it does.
+- **Left** by the next slide's fade or push over the last frame shown,
+  which stands still in its place over the still picture, and is let go as
+  the transition ends. The next clip begins after that.
+- **Paused** with the show, on the frame it is at, or the last frame as a
+  transition from it is paused. Asked for again, it plays from the start.
+- **Under the menu** it stands still, as paused, and goes on from there.
+  Esc to the slideshows screen ends it.
 
 A clip that cannot be read, is not what its record says, or is refused by
 the driver is left out from then on, and its slide is its still picture. A
 frame without a picture is passed over. If the driver gives its decoder up
-no clip plays again until the board restarts, and the show goes on. The
+no clip plays again until the board restarts, and the show goes on, a
+transition or the menu then over the still picture alone. The
 state of the clips is `film.l0`'s, pure, and `films.l0` asks and is told.
 
 ## The sample show
@@ -289,7 +296,8 @@ of one slide, is there for the slideshows screen, a grid of the two.
   can share at once, and the player says so and ends.
 - **A show's clips have not been played on a board**, only against stand-ins
   for the driver: on the host, and by `showoff` itself on QEMU.
-- **Nothing fades or is pushed in beside a clip**, and one has no sound.
+- **A clip stands still** as the next slide fades or is pushed in over it,
+  and begins only once its own slide has. It has no sound.
 - **Two clips one after another** begin later than one after a photograph:
   the second is opened, and its first four frames decoded, only once its
   slide is up.
