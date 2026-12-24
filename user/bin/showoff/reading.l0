@@ -1,17 +1,18 @@
 ; reading.l0 -- the next photograph, and its caption, read ahead a message
 ; at a time and handed to the driver.
 
-; How many reads are asked of the file server at once, each of a message;
-; and how many replies nobody wants may be on their way before more is
-; asked. Together they are fewer than the 8 requests fs lets a process have
-; waiting: it refuses one past them at once, before it answers the others,
-; and replies are told apart only by their order.
+; How many reads of a file are asked of the file server at once, each of a
+; message; and how many replies nobody wants may be on their way before the
+; slideshows screen asks for more. Together they are fewer than the 8
+; requests fs lets a process have waiting: it refuses one past them at
+; once, before it answers the others, and replies are told apart only by
+; their order. A show, which reads clips too, counts all of them (owed.l0).
 (def reads_ahead () int 4)
 (def stale_most () int 3)
 
-; l said, or, as a pan moves, kept to be said after it.
+; l said, or, as a pan moves or a clip plays, kept to be said after it.
 (def play_says ((p Play) (l (list int))) Play
-  (if (play_moving p (clock_ns)) (play_noted p l) (let z (told (cons l (nil (list int)))) p)))
+  (if (play_moves p (clock_ns)) (play_noted p l) (let z (told (cons l (nil (list int)))) p)))
 
 ; ------------------------------------------------------------------ reading
 
@@ -22,7 +23,7 @@
 ; The reading of item k begun, into an empty buffer: its pan's photograph,
 ; if it has one, or its fitted one.
 (def play_begun ((e Env) (p Play) (k int)) Play
-  (if (gt (length (.stale p)) (stale_most)) (play_waited e p (clock_ns))
+  (if (not (owed_room (.owed p))) (play_idle e p (clock_ns))
       (let (i (set_to_load (.pool p) (.held p) 0) ref (pan_of e p k) pans (not (is_empty (.path ref))))
         (match (pool_load (.pool p) i k)
           ((PoolRefused q why) (play_over (.pool p q) 1 why))
@@ -33,7 +34,7 @@
 ; The file at path asked to be opened for l, which nothing has been asked
 ; for yet.
 (def play_opening ((e Env) (p Play) (l Load) (path (list int))) Play
-  (if (fs_asked e (fs_open_body path)) (.load p (Some (.out l 1)))
+  (if (fs_asked e (fs_open_body path)) (.owed (.load p (Some (.out l 1))) (owed_more (.owed p) (owed_photo) true))
       (play_unread e p l "the file server took no request")))
 
 ; Whether the file server took request body, its reply to come on e's port.
@@ -45,40 +46,44 @@
     ((SendTooBig) false)))
 
 ; More of l's file asked for, if it is open and few enough reads are on
-; their way; or a message waited for.
+; their way; or something done for the clips, or a message waited for.
 (def play_piece ((e Env) (p Play) (l Load) (now int)) Play
-  (if (or (lt (.h l) 0) (or (ge (.out l) (reads_ahead)) (gt (length (.stale p)) (stale_most)))) (play_waited e p now)
-      (fs_asked e (fs_read_body (.h l) (fs_read_most))) (.load p (Some (.out l (add (.out l) 1))))
+  (if (or (lt (.h l) 0) (or (ge (.out l) (reads_ahead)) (not (owed_room (.owed p))))) (play_idle e p now)
+      (fs_asked e (fs_read_body (.h l) (fs_read_most))) (.owed (.load p (Some (.out l (add (.out l) 1)))) (owed_more (.owed p) (owed_photo) false))
       (play_unread e p l "the file server took no request")))
 
 ; p with nothing being read: l's file closed, and its replies still to come
 ; not wanted. The file server answers in the order it is asked.
 (def load_left ((e Env) (p Play) (l Load)) Play
-  (let (z (if (lt (.h l) 0) 0 (fs_close_told (.fsp e) (.h l)))
-        late (stale_for (lt (.h l) 0) (.out l) (nil bool)))
-    (.load (.stale p (append (.stale p) late)) ((None Load)))))
+  (let q (.owed (.load p ((None Load))) (owed_left (.owed p) (owed_photo)))
+    (if (lt (.h l) 0) q (file_shut e q (.h l)))))
 
 ; n replies nobody wants, an open's or reads', before acc.
 (def stale_for ((open bool) (n int) (acc (list bool))) (list bool)
   (if (le n 0) acc (stale_for open (sub n 1) (cons open acc))))
 
 ; The file server's reply m taken in: one nobody wants, its file closed if
-; it opened one; or the next of what is being read.
-(def play_replied ((e Env) (p Play) (m Message)) Play
+; it opened one; or the next of the photograph's or a clip's that is being
+; read.
+(def play_replied ((e Env) (p0 Play) (m Message)) Play
   (match (fs_read_of m)
     ((FsRead w b i j)
-      (if (not (is_empty (.stale p)))
-          (let z (if (and (head (.stale p)) (ge w 0)) (fs_close_told (.fsp e) w) 0) (.stale p (tail (.stale p))))
-          (match (.load p)
-            ((None) p)
-            ((Some l0)
-              (let l (.out l0 (sub (.out l0) 1))
-                (if (lt w 0) (play_unread e p l (append (if (lt (.h l) 0) "cannot open: code " "read failed: code ") (digits w)))
-                    (lt (.h l) 0) (.load p (Some (.h l w)))
-                    (eq w 0) (play_file_over e p l)
-                    (match (load_put e l (bytes_slice b i j))
-                      ((Err why) (play_unread e p l why))
-                      ((Ok l2) (.load p (Some l2))))))))))))
+      (let os (owed_due (.owed p0))
+        (if (is_empty os) p0
+            (let (o (head os) p (.owed p0 (tail os)))
+              (if (ge (.who o) (owed_film)) (film_reply e p (sub (.who o) (owed_film)) w b i j)
+                  (eq (.who o) (owed_photo)) (match (.load p) ((None) p) ((Some l) (load_replied e p (.out l (sub (.out l) 1)) w b i j)))
+                  (and (.open o) (ge w 0)) (file_shut e p w)
+                  p)))))))
+
+; A reply, w and bytes i up to j of b, taken in for l.
+(def load_replied ((e Env) (p Play) (l Load) (w int) (b bytes) (i int) (j int)) Play
+  (if (lt w 0) (play_unread e p l (append (if (lt (.h l) 0) "cannot open: code " "read failed: code ") (digits w)))
+      (lt (.h l) 0) (.load p (Some (.h l w)))
+      (eq w 0) (play_file_over e p l)
+      (match (load_put e l (bytes_slice b i j))
+        ((Err why) (play_unread e p l why))
+        ((Ok l2) (.load p (Some l2))))))
 
 ; l's file has ended: the photograph or the caption given to the driver, if
 ; it is all there.

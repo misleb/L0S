@@ -692,8 +692,10 @@ writes the second, and gives up what was shown, either way.
   eight of them, 130 by 90 to 1920 by 1080, 14 played in three runs, one
   size after another. Every frame was shown, none late, and they looked
   right. None was larger than the pool first taken, so no board has seen
-  a pool replaced. Only `playclip` asks for one
-  ([programs.md](programs.md)).
+  a pool replaced. Those were `playclip`'s. `showoff`
+  ([slideshow.md](slideshow.md#clips-played)) has shown seven others there,
+  608 to 1920 pixels wide, over and over among photographs, every frame of
+  each that ran to its end.
 - **Opening the first clip takes as long as taking its memory does**, and
   the driver answers nothing else meanwhile: 96 ms on that board, when it
   took no end of frame for 107 ms. Those after it opened in 0.4 to 17 ms.

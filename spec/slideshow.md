@@ -2,10 +2,10 @@
 
 `showoff` ([user/bin/showoff](../user/bin/showoff/showoff.l0)) plays a
 slideshow full screen: photographs one after another, with fades, pushes,
-captions, pans and zooms where the display driver serves them. The show is
-a folder on a volume, a **show bundle**, as ShowOff, an app for the Mac,
-writes one: its photographs are already fitted to the screen, and stored
-as raw pixels, so nothing is decoded or scaled here.
+captions, pans, zooms and videos' clips where the display driver serves
+them. The show is a folder on a volume, a **show bundle**, as ShowOff, an
+app for the Mac, writes one: its photographs are already fitted to the
+screen, and stored as raw pixels, so nothing is decoded or scaled here.
 
 It is a command, not an app of the desktop. It has no window, and is the
 display driver's one client, so it runs in place of `wm`, never beside
@@ -21,16 +21,19 @@ do not start it.
 catalog.json                the shows, the screen they are for, their grid
 shows/ID/show.json          each show's manifest
 assets/xx/DIGEST.raw        the raw images both name
+assets/xx/DIGEST.hevc       a clip's stream
+assets/xx/DIGEST.hvr        that clip's record
 ```
 
-[format/showbundle.l0](../user/lib/format/showbundle.l0) and
+[format/showbundle.l0](../user/lib/format/showbundle.l0),
+[format/showclip.l0](../user/lib/format/showclip.l0) and
 [format/showextras.l0](../user/lib/format/showextras.l0) read the JSON,
 with the program's `files.l0` opening the files. A field not named here is
 passed over. A file is refused if it is not JSON, is over its limit, nests
 deeper than 16, or gives an object the same field twice.
 
-An **asset's path** is `assets/xx/DIGEST.raw`: DIGEST 32 lowercase hex
-digits, `xx` its first two. A **show's ID** is 1 to 64 of `a` to `z`, `0`
+An **asset's path** is `assets/xx/DIGEST.raw`, or `.hevc` or `.hvr` for a
+clip's two files: DIGEST 32 lowercase hex digits, `xx` its first two. A **show's ID** is 1 to 64 of `a` to `z`, `0`
 to `9` and `-`, and its manifest is at `shows/ID/show.json` and nowhere
 else. No other path is taken, so none leads out of the folder. That a
 file's contents have the digest it is named by is not checked: the CRCs in
@@ -71,13 +74,40 @@ and each item:
 | `transition` | `{"kind": "cut"}`; `{"kind": "fade", "durationMs": MS}`; or `{"kind": "push", "durationMs": MS, "direction": D, "easing": "smooth"}`, D `left`, `right`, `up` or `down`; MS at most 10,000 |
 | `caption` | `{"image": ASSET, "x": X, "y": Y}`: an image with its text drawn in it, and where on the screen its top left goes, off the edge if it says so |
 | `panSource` | `{"image": ASSET, "from": VIEW, "to": VIEW, "durationMs": MS, "easing": "linear"}`: a larger photograph, and the part of it on the screen as the slide begins and once MS have gone, a VIEW being `x`, `y`, `width` and `height` in its pixels with at most two decimals. Views the size of the screen pan; others zoom |
+| `kind` | `"video"` for an item that may have a clip; nothing else is asked of it |
+| `clip` | a video's clip, [below](#clips) |
 
 What is wrong in a field of the show, an `image` or a `durationMs` refuses
 the show, with why. What is wrong in a transition, caption or pan leaves
 only that out: the show's own transition, or a cut; no caption; the fitted
-photograph, still. An item's `kind` is not read: a video's `image` is a
-still picture of it, which is shown for the item's time, or for the show's
-`defaultDurationMs` if it gives none.
+photograph, still. A video's `image` is a still picture of it, which is
+shown until its clip plays, and for the item's time if none does. An
+item with no `durationMs` lasts its clip, or, without one, the show's
+`defaultDurationMs`.
+
+### Clips
+
+An item of kind `video` may have a `clip`, H.265 made for a Raspberry Pi
+5's decoder ([display.md](display.md)), beside its `image`:
+
+```json
+"clip": {"stream": "assets/xx/DIGEST.hevc", "frames": "assets/xx/DIGEST.hvr",
+         "width": 810, "height": 1080, "frameCount": 243,
+         "fps": {"num": 30, "den": 1}, "durationMs": 8100}
+```
+
+| Field | Meaning |
+|---|---|
+| `stream` | the asset of its H.265 stream, a `.hevc` |
+| `frames` | the asset of its record, a `.hvr`: `GL0WHVR1`, a header and 64 bytes for each frame, which [media/hevc_record.l0](../user/lib/media/hevc_record.l0) reads |
+| `width`, `height` | the size it is shown at, both even, and no larger than the screen |
+| `frameCount` | its frames, 1 to 108,000 |
+| `fps` | its rate, `num` frames in `den` seconds: more than 0, at most 30 a second, `den` at most 1,000,000 |
+| `durationMs` | how long that is: `frameCount * 1000 * den / num`, rounded down |
+
+A clip that is wrong in any of these is left out, and nothing else is.
+Neither file is opened to check it until it is to play
+([below](#clips-played)).
 
 ## The raw images
 
@@ -177,9 +207,50 @@ those missed, reckoned at 60 a second, and
   left out from then on, and the slide before stays up meanwhile;
 - `caption left out:` and `pan left out:` the same way, the slide shown
   without;
+- `clip: K of N, FILE, begun MS ms into its slide`, and after it how many
+  of its frames were shown, how many had no picture, and the longest time
+  between two refreshes told; and `clip left out:`, with why;
 - `result: PASS`, status 0; `result: FAIL`, 1, a start that failed
   included; `result: BLOCKED-SAFE`, 3, the driver having told no frame for
   2 s, the screen then left as it is.
+
+### Clips played
+
+A clip plays where the driver lists `clip`, `yuv`, `stack`, `alpha` and
+`stackdone`, as `hvs-show` does on a Pi 5 whose decoder came up. Elsewhere
+its slide is its still picture. A slide that pans plays none.
+
+- **Read ahead**, as its slide's photograph is: its record whole, then its
+  stream, into one of two areas of 8 MiB shared with the driver, used as a
+  ring; the other is the playing clip's. The playing clip's reads come
+  first when less than half its area is ahead of what is decoded.
+- **Checked** before a byte of it is given to the driver: the record
+  against itself, against the stream's length, and against the manifest's
+  frames, size and rate.
+- **Opened** once the slide before has no clip left to play, as the driver
+  takes one at a time, and never while a photograph moves.
+- **Begun by a cut**, over the still picture, once its slide is on the
+  screen, no fade is, and four frames are decoded. The slide's time starts
+  again with the first frame, so a clip is not cut by what it waited. From
+  then on each refresh shows the newest decoded frame that is due: one that
+  comes late is passed over, and the clip keeps its time. A slide shorter
+  than its clip cuts it, and a longer one holds its last frame.
+- **Under its caption**, which comes at its own time, before the clip
+  begins or after, and stays as it does.
+- **Left** by the next slide's fade or push over the last frame shown,
+  which stands still in its place over the still picture, and is let go as
+  the transition ends. The next clip begins after that.
+- **Paused** with the show, on the frame it is at, or the last frame as a
+  transition from it is paused. Asked for again, it plays from the start.
+- **Under the menu** it stands still, as paused, and goes on from there.
+  Esc to the slideshows screen ends it.
+
+A clip that cannot be read, is not what its record says, or is refused by
+the driver is left out from then on, and its slide is its still picture. A
+frame without a picture is passed over. If the driver gives its decoder up
+no clip plays again until the board restarts, and the show goes on, a
+transition or the menu then over the still picture alone. The
+state of the clips is `film.l0`'s, pure, and `films.l0` asks and is told.
 
 ## The sample show
 
@@ -191,8 +262,12 @@ of 0, three of them damaged on purpose, a CRC, an end cut short and a byte
 too many. The five others go round until Q. Where the driver serves them,
 their transitions are a cut, fades and a push, three have a caption, the
 one pushed in zooms for 6 s into a larger photograph, and the last pans
-for 6 s across another. A second show, `ramp`,
-of one slide, is there for the slideshows screen, a grid of the two.
+for 6 s across another. A second show, `ramp`, of one slide, and a third,
+`clips`, are there for the slideshows screen, a grid of the three. `clips`
+is two photographs and three videos, whose clip is the pattern the
+decoder's tests use: one plays whole, under a caption, one is pushed in and
+cut, and one, its stream cut short, is left out. On QEMU they are still
+pictures.
 `tests/showoff.sh` ([testing.md](testing.md)) plays `bars`.
 
 ## Limits
@@ -223,7 +298,18 @@ of one slide, is there for the slideshows screen, a grid of the two.
 - **No start on a screen 4096 wide by 2160** where the driver has no
   `yuv`: a photograph's buffer there would be past the 64 MiB a process
   can share at once, and the player says so and ends.
-- **Videos are not played**: their still pictures are.
+- **A clip of more than 65,534 frames**, 36 minutes at 30 a second, is left
+  out as it comes to be opened: its record is past the 4 MiB the display
+  protocol takes.
+- **A read the file server never answers** is waited for without end, so
+  the show goes no further than what it has read.
+- **A clip stands still** as the next slide fades or is pushed in over it,
+  and begins only once its own slide has. It has no sound.
+- **Two clips one after another** begin later than one after a photograph:
+  the second is opened, and its first four frames decoded, only once its
+  slide is up.
+- **A clip on a card too slow for it** passes frames over, and the clip
+  after it is not read ahead meanwhile.
 - **One size of screen.** A show for another size than the display's mode
   is refused, not scaled.
 - **Nothing tells of a volume mounted**, so the folder is looked for every
