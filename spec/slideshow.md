@@ -128,7 +128,7 @@ showoff DIR [slides=N] [zero=MS] [serial=no] [end=restart|off]
 | `zero=MS` | show a slide of duration 0 for MS instead |
 | `serial=no` | leave the serial line to a shell |
 | `end=restart`, `end=off` | restart the board, or stop it as Shut Down does, once the player ends, however it does |
-| `pans=whole`, `pans=compare` | pans by whole pixels, or every other slide's so; by 64ths of one otherwise, where the driver can |
+| `pans=whole`, `pans=compare` | pans and zooms by whole pixels, or every other slide's so; by 64ths of one otherwise, where the driver can |
 | `browse=no` | no slideshows screen |
 | `show=ID` | play that show at once |
 | `start=selected` | open the slideshows screen as if Enter were pressed on the selected show |
@@ -136,8 +136,8 @@ showoff DIR [slides=N] [zero=MS] [serial=no] [end=restart|off]
 It asks the driver what it can do ([The display](display.md)). With
 `stack` and `alpha`, slides fade and push and have captions; with `yuv`
 an NV12 photograph goes to the screen as it is, and with all three slides
-pan, by 64ths of a pixel with `fine`, and zoom with `resize`; with
-`background` the ground is the show's color. Without them slides are cut,
+pan, by 64ths of a pixel with `fine`, and zoom with `resize`, by 64ths
+with `fine` and `zoom`; with `background` the ground is the show's color. Without them slides are cut,
 uncaptioned and still, on black, and NV12 is made packed pixels here.
 
 Where the catalog has a grid and the driver serves `stack`, it opens on
@@ -202,9 +202,11 @@ of one slide, is there for the slideshows screen, a grid of the two.
   of the abilities they need.
 - **A zoom past 2/3 or twice a photograph's size is left out**: the slide
   shows its fitted photograph, still.
-- **A zoom moves its edges by whole pixels of the photograph**, so a slow
-  one stands still for some refreshes: on a Pi 5 one that widens by 320
-  pixels in 9 s showed 297 frames of the 540 there were.
+- **A zoom moves by whole pixels of the photograph** where the driver does
+  not list `zoom`, with `pans=whole`, and where 64ths alone would take it
+  past 2/3 or twice its size, so a slow one stands still for some
+  refreshes: on a Pi 5 one that widens by 320 pixels in 9 s showed 297
+  frames of the 540 there were.
 - **Back to Raspberry Pi OS does not look for one first.** The firmware
   starts the partition the `[tryboot]` section of the card's
   `autoboot.txt` names, where that has `tryboot_a_b=1`, and otherwise what
