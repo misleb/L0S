@@ -1246,12 +1246,13 @@ showoff-initramfs: images root
 
 # The boot cases, then the screen tests, each E2E_JOBS at once (half
 # this machine's CPUs unless set; E2E_JOBS=1 runs one at a time). mkfs
-# is built first, as the tests that make disks would each build it. The
-# screen tests are listed longest first, so the last to start are short.
+# is built first, as the tests that make disks would each build it, and
+# the chime, which usbaudio's cases play. The screen tests are listed
+# longest first, so the last to start are short.
 SCREEN_TESTS := vt files launch responsive disks-create resize status-menu screenshot procmon disks launcher launcher-install \
                 installer agent showoff fontview partitions usb fat hidpi widgets keyboard gpu-screen todo
 
-e2e: images root initramfs screen-initramfs screenshot-initramfs usb-initramfs vt-initramfs disks-initramfs launcher-install-initramfs installer-initramfs agent-screen-initramfs showoff-initramfs $(BUILD)/showoff.img $(BUILD)/mkfs $(PROXY_VENV)/.installed
+e2e: images root initramfs screen-initramfs screenshot-initramfs usb-initramfs vt-initramfs disks-initramfs launcher-install-initramfs installer-initramfs agent-screen-initramfs showoff-initramfs $(BUILD)/showoff.img $(BUILD)/mkfs $(CHIME) $(PROXY_VENV)/.installed
 	tests/e2e.sh
 	tests/screens.sh $(SCREEN_TESTS)
 

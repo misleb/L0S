@@ -388,7 +388,8 @@ Ctrl-C as a person would:
   there; post JSON to `/echo`; and be refused by a port nothing
   listens to, with `virtio-rng` for the keys and `rtc clock` for the
   date;
-- `ssh`, with the host's own OpenSSH `sshd` run as the user on the
+- `ssh`, with the host's own OpenSSH `sshd`, in `/usr/bin`,
+  `/usr/sbin` or on the `PATH`, run as the user on the
   host's loopback ([sshd_config](../tests/e2e/ssh/sshd_config)), its
   host key the case's, in the board's `etc/ssh/known_hosts` for the
   port, and the board's `etc/ssh/id_ed25519` the one key it lets in,
