@@ -524,10 +524,10 @@ registers `display` too, so it runs instead of `hvs`, never beside it:
 
 | Request | In `hvs-show` |
 |---|---|
-| `info` | `display W H scale S hz 0 can stack alpha fine stackdone yuv background` on D0: no pointer, the mode's rate not known, and `stackdone` only where the driver has ends of frame to tell a ticket at. On C0 no `can`, and none of them is served |
+| `info` | `display W H scale S hz 0 can stack alpha fine resize stackdone yuv background` on D0: no pointer, the mode's rate not known, and `stackdone` only where the driver has ends of frame to tell a ticket at. On C0 no `can`, and none of them is served |
 | `buffer`, `forget`, `damage`, `layers`, `frames` | as in `hvs` |
 | `nv12` | a photograph's planes fetched as they are, on D0 |
-| `stack`, `stackfine` | on D0: a layer's part is as large as the layer, as `resize` is not listed, and only an `nv12` buffer's can start within a pixel; any other is refused at an FX and FY but -1 -1 |
+| `stack`, `stackfine` | on D0. Only an `nv12` buffer's layer can be another size than its part, from 2/3 to twice it each way, or start within a pixel: any other scale is refused, as is any other buffer's at an FX and FY but -1 -1 |
 | `premult` | on D0; shown by `layers`, such a buffer is as any other, its alpha not read |
 | `stackdone`, `stackfinedone` | on D0, one client at a time: while one waits for a ticket, another's screen is refused, `another numbered stack is on its way`, and so is its own to be told on another port. Its own `layers` or `stack` finishes its tickets |
 | `background` | written at the next end of frame, the latest asked by then, and told as a frame |
@@ -579,9 +579,16 @@ pixels whose alpha is none, theirs, or, as a `premult` buffer's,
 multiplied in already, on C0 and D0. One that starts within a pixel is 24
 words, its luma going through the HVS's filter too, and it takes the line
 buffer of a pixel more at every step, so that a pan keeps its place there.
-`nv12.l0` can also scale a photograph either way, tested on the host word
-by word, which no request asks for. Each scaling word's phase is where the middle of the first
-pixel shown falls between two samples, worked out from the sizes.
+A scaled one is 24 words too, filtered both ways even if scaled one way,
+so a zoom whose frame at the photograph's own size is asked from 0 and 0
+has planes of one shape throughout; and it takes the line buffer of the
+most it could fetch, half as many pixels again as it is wide, at every
+scale, so a zoom keeps its place there as a pan does. Each scaling word's phase is where
+the middle of the first pixel shown falls between two samples, worked out
+from the sizes. The screen's edge may cut a scaled layer between two of
+the photograph's pixels: the whole ones go in the plane's address and the
+rest in its phase, at the whole layer's scale (`yuv.l0`'s `edge_cut`), so
+that a zoom pushed off the screen does not shake.
 `scaler.l0` has the filter's kernel, a triangle, 11 words of list memory,
 which `hvs-show` writes in its last 11, and the line buffer a plane takes.
 `matrix.l0` has BT.709's full range matrix, ten registers, which it writes
@@ -605,14 +612,15 @@ writes the second, and gives up what was shown, either way.
 
 ## Limits
 
-- **Only `hvs-show` places and fades**, on D0 alone, and no driver
-  scales: `virtio-gpu` and `hvs` list none of the abilities. One program,
+- **Only `hvs-show` places, fades and scales**, on D0 alone, and it
+  scales `nv12` buffers alone: `virtio-gpu` and `hvs` list none of the
+  abilities. One program,
   `showoff`, asks for them, and without them cuts from slide to slide
   ([slideshow.md](slideshow.md#limits)).
 - **`hvs-show` has run on one Pi 5**, a D0, at 1920×1080, where it showed
-  photographs, NV12 and packed, in cuts, fades, pushes and pans, with
+  photographs, NV12 and packed, in cuts, fades, pushes, pans and zooms, with
   captions. No board has been seen to take its fallback, the firmware's
-  lists written over, nor an NV12 photograph cut at an odd pixel, a 4K screen, or C0.
+  lists written over, nor a 4K screen, or C0.
 - **The first list `hvs-show` writes over the firmware's** is the latest
   screen as it was planned, clear of the list pointed at and not of the
   one fetched, which may still be read: until the channel is seen to take

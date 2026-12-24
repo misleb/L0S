@@ -562,8 +562,8 @@ when, so requests, ends of frame, alarms and clients' exits go in, and the
 lists' words, the notices, the line memory and the pages kept come out. The
 cases are cuts, two buffers over the same pages, a list not taken, the
 firmware's lists written over and not seen taken, and a client gone; a
-fade, a push, a caption and a pan as stacks, and the numbered ones'
-tickets, told at the end of the right frame; and 500 runs of 20 to 59
+fade, a push, a caption, a pan and a zoom as stacks, a zoom cut by the
+screen's edge and two fading, and the numbered ones' tickets, told at the end of the right frame; and 500 runs of 20 to 59
 random steps, cuts and stacks, check that no two lists the channel may
 read share line memory, by a rule written apart from the planner's, but
 for the one case [display.md's Limits](display.md#limits) names.

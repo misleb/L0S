@@ -189,8 +189,9 @@ with a show [tools/mkshow](../tools/mkshow) makes on a FAT32 disk,
 `build/showoff.img`: `bars`, eight slides of color bars, one of a duration
 of 0, three of them damaged on purpose, a CRC, an end cut short and a byte
 too many. The five others go round until Q. Where the driver serves them,
-their transitions are a cut, fades and a push, three have a caption, and
-the last pans for 6 s across a larger photograph. A second show, `ramp`,
+their transitions are a cut, fades and a push, three have a caption, the
+one pushed in zooms for 6 s into a larger photograph, and the last pans
+for 6 s across another. A second show, `ramp`,
 of one slide, is there for the slideshows screen, a grid of the two.
 `tests/showoff.sh` ([testing.md](testing.md)) plays `bars`.
 
@@ -199,15 +200,20 @@ of one slide, is there for the slideshows screen, a grid of the two.
 - **On QEMU slides are cut**, with no captions, pans, slideshows screen or
   menu, and on black whatever `background` says: `virtio-gpu` lists none
   of the abilities they need.
-- **On a Pi 5 nothing zooms**: `hvs-show` lists no `resize`, so a slide
-  whose pan does shows its fitted photograph, still.
+- **A zoom past 2/3 or twice a photograph's size is left out**: the slide
+  shows its fitted photograph, still.
+- **A zoom moves its edges by whole pixels of the photograph**, so a slow
+  one stands still for some refreshes: on a Pi 5 one that widens by 320
+  pixels in 9 s showed 297 frames of the 540 there were.
 - **Back to Raspberry Pi OS does not look for one first.** The firmware
-  boots the system the card's `tryboot.txt` names. On a card with none, as
-  `make pi5-card` makes it, it looks on USB, then starts over, and L0S is
-  not booted again until the power is taken off and put back.
+  starts the partition the `[tryboot]` section of the card's
+  `autoboot.txt` names, where that has `tryboot_a_b=1`, and otherwise what
+  `tryboot.txt` says. On a card with neither, as `make pi5-card` makes it,
+  it looks on USB, then starts over, and L0S is not booted again until the
+  power is taken off and put back.
 - **A photograph of 1920×1080 takes some 1.2 s to read from a Pi 5's
   card**, and a pan's source of 1920×3414 some 4 s, so a slide after one
-  timed for less comes late. The others came at most 50 ms after their
+  timed for less comes late. The others came at most 66 ms after their
   time, but for one after damaged files. A pan there now and then holds a
   frame a refresh or two too long.
 - **A photograph of 1920×1080, 3 MB, takes some 7 s to read on QEMU**, so

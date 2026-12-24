@@ -1,6 +1,6 @@
 # 0078: The Pi 5 places, fades and scales: `showoff` as it is meant to look
 
-Track: Display · Status: active · Needs: 0073 (met), 0074 (met) · Spec: display.md, slideshow.md, programs.md, pi5.md, testing.md
+Track: Display · Status: done · Needs: 0073 (met), 0074 (met) · Spec: display.md, slideshow.md, programs.md, pi5.md, testing.md
 
 ## Why
 
@@ -93,15 +93,12 @@ a pure file of its own, `units.l0`.
   and a grid, which QEMU goes on showing as cuts. `pi5/show`'s inittab
   gains `dev /bin/showoff`, for the mailbox the menu asks for Raspberry
   Pi OS through. Run on a Pi 5.
-- [ ] **Scaling**: `resize`, an NV12 layer from 2/3 to twice its size,
+- [x] **Scaling**: `resize`, an NV12 layer from 2/3 to twice its size,
   listed without `hvs-show.resize=try`, the boot argument it has now; the
   sample show gains a zoom. Run on a Pi 5, where a zoom through a
   photograph's own size is watched for a jump, as step 1's phases are its
   own. A layer both made smaller and started within a pixel is past what a
   phase holds: refused, or its whole pixels put in its address.
-- [ ] **The way back**: the menu offers Back to Raspberry Pi OS only where
-  the card has a `tryboot.txt`, or says that it has none, rather than
-  restart a board that then boots nothing until its power is cut.
 
 ## Spec changes
 
@@ -202,3 +199,27 @@ a pure file of its own, `units.l0`.
   was cut. Started again, the menu's box went to each choice and Power off
   turned the board off. Closing the menu, and opening it over a show, are
   still only the host's tests.
+- 2026-12-23: a sixth step, that the menu offer Back to Raspberry Pi OS
+  only where the card has a `tryboot.txt`, is taken out: a card can go by
+  `autoboot.txt` instead. It is [0080](0080-card-of-several-systems.md)'s.
+- 2026-12-23: step 5's driver, its tests and the sample show's zoom are in;
+  the run on a Pi 5 is left. `hvs` builds to the same bytes. The driver
+  that ran before refused a scaled layer the screen's edge cuts, which a
+  slide that zooms and is pushed asks for, and the player ends at a
+  refusal; here it is cut between the photograph's pixels. A phase past
+  what its word holds has a whole pixel put in the address.
+  A review found that two zooms fading at 4K could run out of line buffer,
+  as each step needed another amount: a zoom now has one amount throughout.
+- 2026-12-23: step 5 ran on the same Pi 5, with five shows of seven
+  photographs, and looked good to the eye. Its serial line shows 8 zooms,
+  at 4/5 to 6/5 of a photograph's size, four of the photographs passing
+  through their own size, and one zoom pushed in and out. All 33 fades,
+  1,176 frames, and 11 pushes, 528 frames, missed no refresh, and the
+  slides timed by the clock came at most 66 ms after their time. Nothing
+  was refused, and every buffer was given back. The zooms' edges are whole
+  pixels, so a slow one had no new frame for some refreshes: 297 frames
+  shown in 9 s for one that widens by 320 pixels, 473 for one of 800. That
+  is [0081](0081-finer-zooms.md)'s. In a second run seven zooms that
+  also drift across their photographs had a new frame at every refresh, 540
+  in 9 s, and looked smooth but for perhaps a slight shimmer on the two
+  landscapes, which is 0081's too. The fallback has still not run.
