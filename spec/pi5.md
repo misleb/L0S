@@ -282,6 +282,50 @@ boot should check these, on the debug UART (`dmesg` repeats them):
   network of that lease ([Reaching a model's API](network.md)); `run
   agent` then talks to the model, its home on the card's `data` volume
 
+## The HEVC decoder
+
+The BCM2712 has a decoder for H.265, apart from the VideoCore. `/sbin/hevc-check`
+tries it by itself, and nothing else uses it yet. What it needs of the board
+(`user/lib/media/hevc_hw.l0`):
+
+- **Regions**: its registers at 0x1000800000 (64 KB), its interrupt
+  control at 0x1000840000, and the IOMMU in front of it, `iommu2`, at
+  0x1000005100. With an L0 that does not give them, or on another board,
+  there is no decoder.
+- **Its clock**, the firmware's clock 11, set to the highest rate the
+  firmware names and turned on through the mailbox before any of its
+  registers is read. Its version register must then read 0x202.
+- **Its IOMMU**, of the same kind as the display's and with the same
+  tables. It lets the decoder reach pages only from 40 GB up, each one
+  mapped there by the driver.
+- **Its interrupt**, 130, one for both of its phases. The interrupt
+  control's latches say which has ended.
+
+A frame is decoded in two phases. The first reads the stream by a list of
+register writes and leaves its results in two work buffers; the second
+makes the picture from those, as NV12 in columns 128 bytes wide. Each row
+of coding tree blocks has an equal share of each work buffer, and a row
+that needs more than its share fails the frame, however empty the others
+are.
+
+To try it, put a clip on the slideshow's card and run the check at the
+serial line's shell:
+
+```
+make pi5-card PI5_ETC=pi5/show HEVC_CLIP=user/lib/media/testdata/hevc-pattern
+```
+
+```
+run hevc-check                          # starts it, and says its clock's rate
+run hevc-check /etc/hevc/hevc-pattern   # decodes the clip, and compares each frame
+```
+
+`HEVC_CLIP` is the path of the clip's `.hevc`, `.record` and `.crcs`
+without the extension. They go in `/etc/hevc`. Each frame's line says
+whether it is right, how long each phase took, and how many bytes of its
+share the fullest row wrote in each work buffer; the last lines say the
+most over all the frames, and how many were right.
+
 ## The bootloader's configuration
 
 The Pi 5's bootloader keeps its configuration, `BOOT_ORDER`,
@@ -354,6 +398,19 @@ same library on the host; `tools/pi5-boot --no-build` serves it, and
 the board flashes it as it boots.
 
 ## Limits
+
+- **The HEVC decoder's check has not run on a board.** Its register
+  writes, their order and its buffers' sizes are tested on the host
+  alone.
+- **How large the decoder's work buffers must be is not known.** They are
+  some 8 bytes for each pixel of the picture, which every clip tried so
+  far fits. `hevc-check` says how much of them a clip uses.
+- **A clip's picture may have at most some 11 million pixels**, which
+  3840 by 2160 is within: past that a work buffer is more than the 64 MB
+  a driver is given at once, and `hevc-check` refuses the clip.
+- **Each run of `hevc-check` keeps its memory** until the board restarts,
+  as the kernel frees no driver's DMA pages: under 1 MB for the pattern
+  clip, and some 30 MB for one of 1920 by 1080 that keeps five pictures.
 
 
 - **A board with no battery on its RTC connector is in 1970** after a

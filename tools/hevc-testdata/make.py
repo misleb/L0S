@@ -3,8 +3,8 @@
     python3 make.py OUT
 
 writes to the directory OUT each file of user/lib/media/testdata: for each clip, hevc-pattern and hevc-extended, its
-stream, .hevc, its record, .record, what it holds, .facts, and the command lists of its frames, .list; and the .list of
-the two .facts written by hand, hevc-variants and hevc-large, which it copies. It needs x265 and ffmpeg, which make test
+stream, .hevc, its record, .record, what it holds, .facts, the command lists of its frames, .list, and the CRC-32s of
+its pictures, .crcs, which hevc-check compares on a board; and the .list of the two .facts written by hand, hevc-variants and hevc-large, which it copies. It needs x265 and ffmpeg, which make test
 does not: the files there are the reference, since another x265, or another machine's, may code the pictures otherwise.
 """
 
@@ -12,6 +12,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import zlib
 
 import extend
 import facts
@@ -51,6 +52,25 @@ def pictures(stream):
     if len(raw) != FRAMES * WIDTH * HEIGHT * 3 // 2:
         raise facts.Wrong(f"ffmpeg decodes {len(raw)} bytes of {stream}, not {FRAMES} pictures")
     return raw
+
+
+def crcs_text(name, stream, w, h):
+    """NAME.crcs: each picture ffmpeg decodes, all of it as coded, not only what is shown. yuvj420p is what ffmpeg decodes
+    a clip of the full range to, so it changes no sample on the way; the decoder's chroma is Cb and Cr in turn."""
+    raw = run("ffmpeg", "-v", "error", "-nostdin", "-apply_cropping", "0", "-f", "hevc", "-i", stream,
+              "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuvj420p", "-")
+    size = w * h * 3 // 2
+    if len(raw) != FRAMES * size:
+        raise facts.Wrong(f"ffmpeg decodes {len(raw)} bytes of {stream}, not {FRAMES} pictures of {w} by {h}")
+    lines = [f"# {name}.crcs -- what each picture of {name}.hevc decodes to, for hevc-check to compare on a",
+             "# board: its number, and the CRC-32 of its luma and of its chroma, Cb and Cr in turn, the",
+             "# whole coded picture row by row. Made by tools/hevc-testdata/make.py, from ffmpeg's pictures."]
+    for n in range(FRAMES):
+        luma, cb, cr = (raw[n * size + a:n * size + b] for a, b in ((0, w * h), (w * h, w * h * 5 // 4), (w * h * 5 // 4, size)))
+        chroma = bytearray(2 * len(cb))
+        chroma[0::2], chroma[1::2] = cb, cr
+        lines.append(f"{n} {zlib.crc32(luma)} {zlib.crc32(bytes(chroma))}")
+    return "\n".join(lines) + "\n"
 
 
 def covers(name, clip, frames):
@@ -94,6 +114,7 @@ def finish(name, out, made):
     write(path + ".record", rec)
     write(path + ".facts", text)
     write(path + ".list", oracle.render(text, name + ".facts", b))
+    write(path + ".crcs", crcs_text(name, path + ".hevc", *clip["coded"]).encode())
 
 
 def main(args):

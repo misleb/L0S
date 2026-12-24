@@ -1,0 +1,111 @@
+; hevc-check_test.l0 -- tests of the program that tries the HEVC decoder:
+; a clip and its CRCs read, a picture's CRCs taken from its columns, its
+; buffers, what a wait makes of the latches, and its lines.
+
+; The pattern clip, and what is wrong with a clip of its files where
+; there is something.
+(def base () (list int) "user/lib/media/testdata/hevc-pattern")
+(def why_not ((r (Result Clip (list int)))) (list int) (match r ((Err why) why) ((Ok c) "ok")))
+
+; The file of the pattern clip with extension ext, empty if none.
+(def file ((ext (list int))) bytes
+  (match (read_whole (append (base) ext)) ((Err why) (bytes_from_list "")) ((Ok b) b)))
+
+; Text as bytes.
+(def b_of ((s (list int))) bytes (bytes_from_list s))
+
+; The pattern clip reads, with its 12 pictures' CRCs, the first's and the
+; last's as its file has them.
+(def test_clip () int
+  (match (clip_read (base))
+    ((Err why) (fail_because "read" why))
+    ((Ok c)
+      (add (check_int "pictures" (length (.want c)) 12)
+           (add (check_bool "first" (eq (head (.want c)) (Crcs 3972882943 1928632728)) true)
+                (check_bool "last" (eq (nth (.want c) 11) (Crcs 72749089 3069159422)) true))))))
+
+; A clip with a file missing, one that ends early, and CRCs that are not
+; one line for each frame, in order, are refused.
+(def test_refused () int
+  (let (r (file ".record") s (file ".hevc") c (file ".crcs"))
+    (add (add (check_bool "missing" (eq (why_not (clip_read "no/such")) "ok") false)
+              (check_str "short" (why_not (clip_of r (bytes_slice s 0 12265) c)) "the record's frames cover 12266 bytes of the stream's 12265"))
+         (add (check_str "few" (why_not (clip_of r s (b_of "0 1 2\n1 3 4\n"))) "there is not a line of CRCs for each frame")
+              (add (check_str "order" (why_not (clip_of r s (b_of "1 3 4\n"))) "a line of the CRCs is not a frame's number and two CRCs, in order")
+                   (check_str "words" (why_not (clip_of r s (b_of "0 1 x\n"))) "a line of the CRCs is not a frame's number and two CRCs, in order"))))))
+
+; Byte i of a 136 by 16 picture in two columns of 16 rows: sample x, y of
+; its luma is 7x + 13y, and of its chroma, 8 rows, 5x + 11y + 3.
+(def sample ((i int)) int
+  (if (lt i 4096)
+      (let (x (add (mul 128 (div i 2048)) (mod i 128)) y (div (mod i 2048) 128)) (bit_and (add (mul 7 x) (mul 13 y)) 255))
+      (let (k (sub i 4096) x (add (mul 128 (div k 1024)) (mod k 128)) y (div (mod k 1024) 128))
+        (bit_and (add (add (mul 5 x) (mul 11 y)) 3) 255))))
+(def samples ((i int) (acc (list int))) (list int) (if (lt i 0) acc (samples (sub i 1) (cons (sample i) acc))))
+
+; Its CRCs are those zlib gives for the same samples row by row.
+(def test_picture () int
+  (let c (picture_crcs (b_of (samples 6143 (nil int))) (hevc_sizes 136 16) 136 16)
+    (add (check_int "luma" (.luma c) 3830420441) (check_int "chroma" (.chroma c) 972604820))))
+
+; The pattern clip's buffers: its longest slice data, 2816 bytes, and 64;
+; a page; the work buffers; and 5 pictures.
+(def test_buffers () int
+  (match (clip_read (base))
+    ((Err why) (fail_because "read" why))
+    ((Ok c)
+      (check_str "sizes" (sizes_line (buffer_sizes c (hevc_sizes 136 96)))
+                 "2880 4096 147456 36864 36864 36864 36864 36864 36864 "))))
+(def sizes_line ((ns (list int))) (list int)
+  (if (is_empty ns) "" (append (digits (head ns)) (append " " (sizes_line (tail ns))))))
+
+; What a wait for phase makes of latches, as text.
+(def seen_text ((p1 bool) (p2 bool) (phase int)) (list int)
+  (match (ended_of (HevcSeen (if p1 (Some (HevcP1Ok)) ((None HevcP1End))) p2) phase)
+    ((None) "none")
+    ((Some w) (match w ((Ended1 e) "1") ((Ended2) "2") ((TimedOut) "late")))))
+(def test_ended () int
+  (add (add (check_str "none" (seen_text false false 1) "none") (check_str "1" (seen_text true false 1) "1"))
+       (add (check_str "2" (seen_text false true 2) "2")
+            (add (check_str "both, for 1" (seen_text true true 1) "1") (check_str "both, for 2" (seen_text true true 2) "2")))))
+
+; A frame's line, right and wrong, and not decoded.
+(def test_lines () int
+  (let want (Crcs 1 2)
+    (add (check_str "right" (frame_line 3 (Decoded (Crcs 1 2) 412345 1050000) want) "frame 3: right, phase 1 in 0.41 ms, phase 2 in 1.05 ms")
+         (add (check_str "wrong" (frame_line 0 (Decoded (Crcs 1 9) 0 0) want) "frame 0: WRONG: its chroma, phase 1 in 0.00 ms, phase 2 in 0.00 ms")
+              (check_str "not" (frame_line 0 (Undecoded "phase 1 filled a work buffer" false) want) "frame 0: phase 1 filled a work buffer")))))
+
+; A row's share of 5000 bytes, filled but for a 1 at each of the places
+; given.
+(def share ((at (list int))) bytes (bytes_from_list (share_onto at 4999 (nil int))))
+(def share_onto ((at (list int)) (i int) (acc (list int))) (list int)
+  (if (lt i 0) acc (share_onto at (sub i 1) (cons (if (any_eq i at) 1 165) acc))))
+(def used ((at (list int))) int (used_of (share at) (fill) 5000))
+
+; How much of it was written: none, all, one byte, and up to the last of
+; two, on either side of where the search goes from 4096 at a time to 1.
+(def test_used () int
+  (add (add (check_int "none" (used (nil int)) 0) (check_int "all" (used (cons 4999 (nil int))) 5000))
+       (add (check_int "one" (used (cons 0 (nil int))) 1)
+            (add (check_int "before" (used (cons 7 (cons 903 (nil int)))) 904) (check_int "after" (used (cons 7 (cons 904 (nil int)))) 905)))))
+
+; The rows' line for the pattern clip, 2 rows of CTBs, each with half of
+; 147456 and of 36864 bytes; and the greater of two frames'.
+(def test_fullest () int
+  (let z (hevc_sizes 136 96)
+    (add (check_str "line" (fullest_text (Some (Fullest 900 70)) z)
+                    "its fullest rows have 900 of 73728 bytes of coefficients and 70 of 18432 of units")
+         (check_bool "greater" (eq (fuller (Fullest 5 9) (Fullest 7 2)) (Fullest 7 9)) true))))
+
+; The last line says a failure.
+(def test_end () int
+  (add (check_str "all" (end_line 12 12) "12 of 12 frames right") (check_str "one" (end_line 11 12) "11 of 12 frames right: FAILED")))
+
+; Under an operating system there is no decoder, which is no failure; two
+; clips, or one that is not there, are.
+(def test_no_decoder () int
+  (add (check_int "none" (hevc_check (nil (list int))) 0)
+       (add (check_int "a clip" (hevc_check (cons (base) (nil (list int)))) 0)
+            (add (check_int "two" (hevc_check (cons "a" (cons "b" (nil (list int))))) 1)
+                 (check_int "no file" (hevc_check (cons "no/such" (nil (list int)))) 1)))))

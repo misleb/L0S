@@ -1,0 +1,378 @@
+; hevc-check.l0 -- the Raspberry Pi 5's HEVC decoder tried on a board, by
+; itself, before a display driver shows what it decodes. It is run by
+; hand, and its module must be flagged dev.
+;
+;   hevc-check        starts the decoder and says its clock's rate
+;   hevc-check BASE   decodes the clip BASE.hevc, whose record is
+;                     BASE.record, one frame at a time, and compares each
+;                     picture, every sample of it, with BASE.crcs
+;
+; It also says how full each frame left the two work buffers between the
+; decoder's phases. Each row of CTBs has its own share of them, and the
+; row that fills most of its share is the one that counts; how large
+; they must be is not known (hevc_sizes), and this is to find out.
+;
+; It says each frame as it is done, in the kernel's log, and exits 0 only
+; if every one is as it should be. A display driver that has the decoder
+; keeps its interrupt, so none may be running. The pages the decoder was
+; given are never freed (hevc_hw), so each run takes some of the board's
+; memory for good, under 2 MB for the pattern clip.
+
+; Fails, saying why; and says what is no failure.
+(def complain ((why (list int))) int (fail_as "hevc-check" why))
+(def tell ((what (list int))) int (info_as "hevc-check" what))
+
+; ---------------------------------------------------------------- a clip
+
+; What a picture is to be: the CRC-32 of its luma and of its chroma.
+(data Crcs (Crcs (luma int) (chroma int)))
+
+; A clip read: its record, and the bytes of it; its registers' words; its
+; stream; and what each picture is to be.
+(data Clip (Clip (record HevcRecord) (rec bytes) (words HevcWords) (stream bytes) (want (list Crcs))))
+
+; The clip of the files base names, or why not.
+(def clip_read ((base (list int))) (Result Clip (list int))
+  (match (read_whole (append base ".record"))
+    ((Err why) ((Err Clip (list int)) why))
+    ((Ok rec)
+      (match (read_whole (append base ".hevc"))
+        ((Err why) ((Err Clip (list int)) why))
+        ((Ok stream)
+          (match (read_whole (append base ".crcs"))
+            ((Err why) ((Err Clip (list int)) why))
+            ((Ok crcs) (clip_of rec stream crcs))))))))
+
+; The clip of a record, a stream and the CRCs' text, each checked, and
+; one of each for every frame; or why not.
+(def clip_of ((rec bytes) (stream bytes) (crcs bytes)) (Result Clip (list int))
+  (match (hevc_record_read rec)
+    ((Err why) ((Err Clip (list int)) why))
+    ((Ok r)
+      (match (hevc_record_check rec r (bytes_len stream))
+        ((Err why) ((Err Clip (list int)) why))
+        ((Ok frames)
+          (match (hevc_setup (.stream r))
+            ((HevcRefused why) ((Err Clip (list int)) why))
+            ((HevcTaken words)
+              (match (crcs_of (lines (bytes_to_list crcs)) 0 (nil Crcs))
+                ((None) ((Err Clip (list int)) "a line of the CRCs is not a frame's number and two CRCs, in order"))
+                ((Some want)
+                  (if (eq (length want) (.count r))
+                      ((Ok Clip (list int)) (Clip r rec words stream want))
+                      ((Err Clip (list int)) "there is not a line of CRCs for each frame")))))))))))
+
+; The CRCs lines ls give from frame n on, after acc, reversed. A line
+; that is empty or starts with # is passed over; every other is a
+; frame's number and its two CRCs. None if one is not.
+(def crcs_of ((ls (list (list int))) (n int) (acc (list Crcs))) (Option (list Crcs))
+  (if (is_empty ls) (Some (rev acc))
+      (or (is_empty (head ls)) (eq (head (head ls)) 35)) (crcs_of (tail ls) n acc)
+      (match (word_numbers (split_spaces (head ls)))
+        ((None) ((None (list Crcs))))
+        ((Some ns)
+          (if (and (eq (length ns) 3) (eq (head ns) n))
+              (crcs_of (tail ls) (add n 1) (cons (Crcs (nth ns 1) (nth ns 2)) acc))
+              ((None (list Crcs))))))))
+
+; -------------------------------------------------------------- pictures
+
+; The CRC-32s of the w by h picture in b, NV12 in columns, of sizes z, its
+; samples row by row.
+(def picture_crcs ((b bytes) (z HevcSizes) (w int) (h int)) Crcs
+  (let t (crc32_table)
+    (Crcs (plane_crc b t 0 (.rows z) w h) (plane_crc b t (.luma z) (div (.rows z) 2) w (div h 2)))))
+
+; The CRC-32 of the w bytes of each of h rows of the plane at byte at of
+; b, whose columns have rows rows.
+(def plane_crc ((b bytes) (t (array int)) (at int) (rows int) (w int) (h int)) int
+  (bit_xor (rows_crc b t at rows w h 0 4294967295) 4294967295))
+
+; c, the CRC so far, after rows y up to h.
+(def rows_crc ((b bytes) (t (array int)) (at int) (rows int) (w int) (h int) (y int) (c int)) int
+  (if (ge y h) c (rows_crc b t at rows w h (add y 1) (row_crc b t (add at (mul y 128)) (mul rows 128) w c))))
+
+; c after the row of w bytes whose first column's part is at byte at, the
+; next column's col bytes on, and so each after.
+(def row_crc ((b bytes) (t (array int)) (at int) (col int) (w int) (c int)) int
+  (if (le w 0) c (row_crc b t (add at col) col (sub w 128) (crc32_from t b at (add at (min w 128)) c))))
+
+; -------------------------------------------------------------- decoding
+
+; Pages the decoder was given: where this process sees them, how many,
+; opened, and where the decoder reaches the first.
+(data Given (Given (va int) (n int) (mem IoRegion) (at int)))
+
+; Buffers given, in order, or why one was not.
+(data Gives (Gives (gs (list Given))) (NotGiven (why (list int))))
+
+; A buffer of each size of sizes, in bytes, mapped for the decoder one
+; after another from page of its aperture, after acc, reversed.
+(def given ((hw HevcHw) (sizes (list int)) (page int) (acc (list Given))) Gives
+  (if (is_empty sizes)
+      (Gives (rev acc))
+      (let n (pages_for (head sizes))
+        (if (gt (add page n) (aperture_pages))
+            (NotGiven "the clip's buffers do not fit the decoder's aperture")
+            (match (hevc_pages n)
+              ((HevcNoPages why) (NotGiven why))
+              ((HevcPages va mem addrs)
+                (if (hevc_mapped hw page addrs)
+                    (given hw (tail sizes) (add page n) (cons (Given va n mem (aperture_address page)) acc))
+                    (NotGiven "the decoder's IOMMU did not take the clip's buffers"))))))))
+
+; The sizes of a clip's buffers: its slice data, its command list, the
+; coefficients, the prediction units, then a picture for each slot. The
+; slice data has 64 bytes more than the longest, since the decoder reads
+; in 64s; a list is at most a page.
+(def buffer_sizes ((c Clip) (z HevcSizes)) (list int)
+  (let (r (.record c) slots (.max_dec_pics (.sps (.stream r))))
+    (cons (add (hevc_longest_slice (.rec c) (.count r)) 64)
+          (cons (page_size) (cons (.coeffs z) (cons (.units z) (repeat slots (.picture z))))))))
+
+; The clip being decoded: the decoder, the clip and its sizes, and its
+; buffers, the pictures' by slot.
+(data Job
+  (Job (hw HevcHw) (clip Clip) (z HevcSizes) (slice Given) (commands Given) (coeffs Given) (units Given) (pictures (list Given))))
+
+; The job of clip c with the buffers gs, as buffer_sizes orders them.
+(def job_of ((hw HevcHw) (c Clip) (z HevcSizes) (gs (list Given))) Job
+  (Job hw c z (nth gs 0) (nth gs 1) (nth gs 2) (nth gs 3) (drop gs 4)))
+
+; Where a job's work is, as the decoder reaches it.
+(def work_of ((j Job)) HevcWork (HevcWork (.at (.commands j)) (.at (.coeffs j)) (.at (.units j))))
+
+; Where the decoder reaches each reference of refs, by its slot.
+(def refs_at ((pictures (list Given)) (refs (list HevcRef))) (list HevcAt)
+  (if (is_empty refs)
+      (nil HevcAt)
+      (let k (.slot (head refs))
+        (cons (HevcAt k (.at (nth pictures k))) (refs_at pictures (tail refs))))))
+
+; What came of a frame: its picture's CRCs, and how long each phase took,
+; in nanoseconds; or why it was not decoded, and whether the decoder may
+; still be at it.
+(data Outcome (Decoded (got Crcs) (p1 int) (p2 int)) (Undecoded (why (list int)) (stuck bool)))
+
+; Frame n decoded: its slice data and its command list written, and phase
+; 1 started on them.
+(def frame_decoded ((j Job) (n int)) Outcome
+  (let (c (.clip j)
+        f (hevc_record_frame (.rec c) n)
+        s (.slice j)
+        k (.commands j)
+        es (hevc_list (.stream (.record c)) f (.at s))
+        b (hevc_list_bytes es))
+    (if (gt (bytes_len b) (page_size))
+        (Undecoded "its command list is more than a page" false)
+        (let (a (put_bytes_range (.mem s) 0 (.stream c) (.slice_at f) (add (.slice_at f) (.slice_len f)))
+              l (put_bytes_range (.mem k) 0 b 0 (bytes_len b)))
+          (if (not (and (hevc_synced (.va s) (.n s) (dma_to_device)) (hevc_synced (.va k) (.n k) (dma_to_device))))
+              (Undecoded "its slice data and commands did not leave the caches" false)
+              (let (t (clock_ns)
+                    w (hevc_written (.regs (.hw j)) (hevc_phase1 (.z j) (work_of j) (length es))))
+                (match (waited (.hw j) 1 (add t (hevc_p1_limit)))
+                  ((TimedOut) (Undecoded "phase 1 did not end in time" true))
+                  ((Ended2) (Undecoded "phase 2's end came during phase 1" true))
+                  ((Ended1 end)
+                    (match end
+                      ((HevcP1Exhausted) (Undecoded "phase 1 filled a work buffer" false))
+                      ((HevcP1Stopped at) (Undecoded (append "phase 1 stopped after " (append (digits at) " commands")) false))
+                      ((HevcP1Ok) (frame_finished j f (sub (clock_ns) t))))))))))))
+
+; Frame f after its phase 1, which took p1: phase 2 started, its picture
+; in its slot's buffer, then the picture read.
+(def frame_finished ((j Job) (f HevcRecFrame) (p1 int)) Outcome
+  (let (out (nth (.pictures j) (.slot f))
+        r (.record (.clip j))
+        t (clock_ns)
+        w (hevc_written (.regs (.hw j))
+                        (hevc_phase2 (.z j) (work_of j) (.words (.clip j)) (.poc f) (.at out) (refs_at (.pictures j) (.refs f)))))
+    (match (waited (.hw j) 2 (add t (hevc_p2_limit)))
+      ((TimedOut) (Undecoded "phase 2 did not end in time" true))
+      ((Ended1 end) (Undecoded "phase 1's end came during phase 2" true))
+      ((Ended2)
+        (let p2 (sub (clock_ns) t)
+          (if (hevc_synced (.va out) (.n out) (dma_from_device))
+              (Decoded (picture_crcs (get_bytes_in (.mem out) 0 (.picture (.z j))) (.z j) (.coded_w r) (.coded_h r)) p1 p2)
+              (Undecoded "its picture could not be read past the caches" false)))))))
+
+; What a wait for a phase came to.
+(data Waited (Ended1 (end HevcP1End)) (Ended2) (TimedOut))
+
+; What ended by the time until: phase 1 or 2, whichever the decoder's
+; interrupt says, or neither.
+(def waited ((hw HevcHw) (phase int) (until int)) Waited
+  (let a (alarm_at (.port hw) until) (wait_more hw phase until)))
+
+; The wait, a message at a time. An alarm left from the phase before is
+; passed over, and so is an interrupt with no latch set.
+(def wait_more ((hw HevcHw) (phase int) (until int)) Waited
+  (let m (port_receive (.port hw))
+    (if (is_irq_notice m (hevc_irq))
+        (match (ended_of (hevc_ended hw) phase)
+          ((None) (wait_more hw phase until))
+          ((Some e) e))
+        (ge (clock_ns) until)
+        (TimedOut)
+        (match m ((RecvFailed) (TimedOut)) ((Message from b) (wait_more hw phase until))))))
+
+; What the latches s say to one waiting for phase: that it ended, if it
+; did, else that the other did, or nothing.
+(def ended_of ((s HevcSeen) (phase int)) (Option Waited)
+  (match (.p1 s)
+    ((None) (if (.p2 s) (Some (Ended2)) ((None Waited))))
+    ((Some end) (if (and (.p2 s) (eq phase 2)) (Some (Ended2)) (Some (Ended1 end))))))
+
+; ---------------------------------------------------------- how full
+
+; The most bytes any row of CTBs has written of its share, of the
+; coefficients and of the prediction units.
+(data Fullest (Fullest (coeffs int) (units int)))
+
+; The greater of each.
+(def fuller ((a Fullest) (b Fullest)) Fullest
+  (Fullest (max (.coeffs a) (.coeffs b)) (max (.units a) (.units b))))
+
+; What a work buffer is filled with before a frame, 4096 bytes of 0xA5,
+; so that what the decoder then writes shows.
+(def fill () bytes (bytes_from_list (repeat 4096 165)))
+
+; Both work buffers filled, and out of the caches for the decoder to
+; write: whether they are.
+(def work_filled ((j Job)) bool
+  (let f (fill) (and (buffer_filled (.coeffs j) f 0) (buffer_filled (.units j) f 0))))
+
+; Buffer g filled with f a page at a time, from page i on.
+(def buffer_filled ((g Given) (f bytes) (i int)) bool
+  (if (ge i (.n g))
+      (hevc_synced (.va g) (.n g) (dma_to_device))
+      (let w (put_bytes_range (.mem g) (mul i 4096) f 0 4096) (buffer_filled g f (add i 1)))))
+
+; How full the frame just decoded left the work buffers; none if they
+; could not be read past the caches.
+(def fullest_of ((j Job)) (Option Fullest)
+  (let (c (.coeffs j) u (.units j) z (.z j))
+    (if (not (and (hevc_synced (.va c) (.n c) (dma_from_device)) (hevc_synced (.va u) (.n u) (dma_from_device))))
+        ((None Fullest))
+        (let f (fill)
+          (Some (Fullest (rows_used (.mem c) f (row_bytes z (.coeffs z)) 0 (.ctb_rows z) 0)
+                         (rows_used (.mem u) f (row_bytes z (.units z)) 0 (.ctb_rows z) 0)))))))
+
+; The bytes of a row's share of a work buffer of n.
+(def row_bytes ((z HevcSizes) (n int)) int (mul 64 (hevc_row_share z n)))
+
+; The most that rows i up to count have written of their share bytes
+; each in m, or most if that is more.
+(def rows_used ((m IoRegion) (f bytes) (share int) (i int) (count int) (most int)) int
+  (if (ge i count) most (rows_used m f share (add i 1) count (max most (used_of (get_bytes_in m (mul i share) share) f share)))))
+
+; How many of the first n bytes of b are up to the last that is not as f
+; filled it, looked for from the end, by 4096 and then by 1. A last byte
+; written that happens to be the fill's own is not seen.
+(def used_of ((b bytes) (f bytes) (n int)) int
+  (if (le n 0) 0
+      (and (ge n 4096) (eq (bytes_slice b (sub n 4096) n) f)) (used_of b f (sub n 4096))
+      (not (eq (bytes_get b (sub n 1)) 165)) n
+      (used_byte b (sub n 1))))
+(def used_byte ((b bytes) (n int)) int
+  (if (le n 0) 0 (eq (bytes_get b (sub n 1)) 165) (used_byte b (sub n 1)) n))
+
+; --------------------------------------------------------------- the lines
+
+; ns nanoseconds in milliseconds, to a hundredth.
+(def ms_text ((ns int)) (list int)
+  (let h (div ns 10000)
+    (append (digits (div h 100)) (append "." (append (pad_left_with 48 (digits (mod h 100)) 2) " ms")))))
+
+; Whether outcome o is the picture wanted.
+(def is_right ((o Outcome) (want Crcs)) bool
+  (match o ((Decoded got p1 p2) (eq got want)) ((Undecoded why stuck) false)))
+
+; Frame n's line: o, what came of it, against the picture wanted.
+(def frame_line ((n int) (o Outcome) (want Crcs)) (list int)
+  (append "frame " (append (digits n) (append ": "
+    (match o
+      ((Undecoded why stuck) why)
+      ((Decoded got p1 p2)
+        (append (if (eq got want) "right" (append "WRONG: " (wrong_text got want)))
+                (append ", phase 1 in " (append (ms_text p1) (append ", phase 2 in " (ms_text p2)))))))))))
+
+; Which of a picture's planes are not as wanted.
+(def wrong_text ((got Crcs) (want Crcs)) (list int)
+  (if (eq (.luma got) (.luma want)) "its chroma" (eq (.chroma got) (.chroma want)) "its luma" "its luma and its chroma"))
+
+; How full the fullest rows were, of a clip of sizes z: the bytes of a
+; share written, and its size.
+(def fullest_text ((o (Option Fullest)) (z HevcSizes)) (list int)
+  (match o
+    ((None) "its work buffers could not be read")
+    ((Some f)
+      (append "its fullest rows have " (append (part_text (.coeffs f) (row_bytes z (.coeffs z)))
+        (append " bytes of coefficients and " (append (part_text (.units f) (row_bytes z (.units z))) " of units")))))))
+(def part_text ((n int) (of int)) (list int) (append (digits n) (append " of " (digits of))))
+
+; The last line: right of count frames were right.
+(def end_line ((right int) (count int)) (list int)
+  (append (digits right) (append " of " (append (digits count) (append " frames right" (if (eq right count) "" ": FAILED"))))))
+
+; --------------------------------------------------------------- the program
+
+; hevc-check with the arguments as: its exit status. No decoder on the
+; board is no failure.
+(def hevc_check ((as (list (list int)))) int
+  (if (is_empty as)
+      (match (started) ((None) 1) ((Some s) (match s ((NoDecoder) 0) ((Started hw) (hevc_let_go hw)))))
+      (not (is_empty (tail as)))
+      (complain "usage: hevc-check [BASE]")
+      (match (clip_read (head as))
+        ((Err why) (complain why))
+        ((Ok c)
+          (match (started) ((None) 1) ((Some s) (match s ((NoDecoder) 0) ((Started hw) (clip_checked hw c)))))))))
+
+; The decoder started, or none on the board.
+(data Started (Started (hw HevcHw)) (NoDecoder))
+
+; The IOMMU cache opened and the decoder started, each said; none if it
+; did not start.
+(def started () (Option Started)
+  (match (open_region (iommuc_base) (iommu_bytes))
+    ((IoRegionFailed fault why) (let a (tell "no HEVC decoder on the board") (Some (NoDecoder))))
+    ((IoRegionOpened cache)
+      (match (hevc_start cache)
+        ((HevcAbsent) (let a (tell "no HEVC decoder on the board") (Some (NoDecoder))))
+        ((HevcDown why) (let a (complain (append "the decoder did not start: " why)) ((None Started))))
+        ((HevcUp hw)
+          (let a (tell (append "the decoder at 0x1000800000, irq 130, its clock at " (append (digits (div (.rate hw) 1000000)) " MHz")))
+            (Some (Started hw))))))))
+
+; Clip c given its buffers and decoded: the exit status.
+(def clip_checked ((hw HevcHw) (c Clip)) int
+  (let z (hevc_sizes (.coded_w (.record c)) (.coded_h (.record c)))
+    (match (given hw (buffer_sizes c z) 0 (nil Given))
+      ((NotGiven why) (let a (hevc_let_go hw) (complain why)))
+      ((Gives gs) (frames_checked (job_of hw c z gs) 0 (.want c) 0 (Fullest 0 0))))))
+
+; Frames n on decoded and compared with want, right of those before
+; having been, and most the fullest they left the work buffers: the exit
+; status. A decoder that may still be at a frame is given no other.
+(def frames_checked ((j Job) (n int) (want (list Crcs)) (right int) (most Fullest)) int
+  (if (is_empty want)
+      (let (a (hevc_let_go (.hw j))
+            f (tell (append "over all the frames, " (fullest_text (Some most) (.z j))))
+            t (end_line right n))
+        (if (eq right n) (tell t) (complain t)))
+      (let (o (if (work_filled j) (frame_decoded j n) (Undecoded "its work buffers did not leave the caches" false))
+            ok (is_right o (head want))
+            t (frame_line n o (head want)))
+        (if (is_stuck o)
+            (let (a (warn_as "hevc-check" t) b (hevc_let_go (.hw j)))
+              (complain "the decoder may still be running: restart the board before it is used again"))
+            (let (full (fullest_of j)
+                  line (append t (append "; " (fullest_text full (.z j))))
+                  a (if ok (tell line) (warn_as "hevc-check" line))
+                  most2 (match full ((None) most) ((Some f) (fuller most f))))
+              (frames_checked j (add n 1) (tail want) (if ok (add right 1) right) most2))))))
+
+; Whether the decoder may still be at the frame of outcome o.
+(def is_stuck ((o Outcome)) bool (match o ((Decoded got p1 p2) false) ((Undecoded why stuck) stuck)))

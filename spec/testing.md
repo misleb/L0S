@@ -185,6 +185,21 @@ whether the first write of `BFCONTROL` has the start within 64 bytes,
 which the description does not say. The test leaves those bits out of
 that write only. They are 0 when the slice data starts on 64 bytes.
 
+`hevc_job_test.l0` pins a clip's sizes and every kind of register write
+that starts a phase, against values worked out in Python from a map of
+the registers. It checks over the sizes a decoder takes that no work
+buffer is smaller than the smallest that every clip has been decoded with
+on a board. `hevc_hw_test.l0` pins what clears the decoder's interrupt,
+what the firmware is asked and what is made of its answers, and the
+IOMMU's setup. `hevc-check_test.l0` reads the pattern clip with its
+`.crcs`, one line a picture: the CRC-32 of its luma and of its chroma as
+`ffmpeg` decodes them, all of the coded picture, which
+`tools/hevc-testdata/make.py` writes. It takes the CRCs of a picture laid
+out in columns and compares them with zlib's of the same samples in rows,
+and pins how much of a work buffer is said to be used. The decoder itself
+is a board's to try, with `hevc-check` ([The HEVC
+decoder](pi5.md#the-hevc-decoder)).
+
 `user/sbin/fs/turns_test.l0` pins the order `fs` serves what waits on
 its port in: notices before every request, and an exited pid's
 requests dropped; a `stat` behind another pid's run of 64 KB writes
@@ -580,7 +595,8 @@ on a board with no disk, `fs_nodisk` the file server there,
 `virtio-net_nocard` the network's driver on a board with no card, and
 `inet_nocard` the stack with no driver, `virtio-rng_nodev` the
 entropy device's driver on a board with none, `hvs_nohvs` and
-`hvs-show_nohvs` the Pi 5's display drivers on a board with no HVS, and `gem_norp1` its network
+`hvs-show_nohvs` the Pi 5's display drivers on a board with no HVS,
+`hevc-check_nodev` its HEVC decoder's check on a board with none, and `gem_norp1` its network
 driver on a board with no RP1, none of which is a failure.
 `eeprom_nombox` asks for the Pi 5's bootloader configuration on a board
 with no mailbox, and `eeprom_show` reads a file that is no bootloader

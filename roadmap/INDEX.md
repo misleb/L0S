@@ -52,7 +52,7 @@ move independently, so several can be active at once.
 | [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | active | 3/4 | – | sound.md, display.md, pi5.md |
 | [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | idea | – | 0078 (met) | display.md, slideshow.md, programs.md, pi5.md |
 | [0080](0080-card-of-several-systems.md) A Pi 5 card of several systems, and the way back between them | Pi 5 | ready | 0/4 | – | pi5.md, slideshow.md, programs.md, testing.md |
-| [0083](0083-hevc-decoder.md) H.265 clips decoded on the Pi 5, for the display to show | Display | active | 4/8 | 0073 (met), 0078 (met), probes/media/REQUEST-pi5-hevc.md | display.md, programs.md, pi5.md, testing.md |
+| [0083](0083-hevc-decoder.md) H.265 clips decoded on the Pi 5, for the display to show | Display | active | 5/8 | 0073 (met), 0078 (met), probes/media/REQUEST-pi5-hevc.md | display.md, programs.md, pi5.md, testing.md |
 | [0084](0084-slideshow-clips.md) A slideshow plays its clips | Display | blocked | 0/5 | 0074 (met), 0082 (met), 0083 | slideshow.md, programs.md, testing.md |
 
 ## Ready
@@ -111,8 +111,9 @@ there is one.
 [0083](0083-hevc-decoder.md), H.265 clips decoded on the Pi 5, is active:
 L0's change is merged in its own repository, the code to move has been
 compared with Linux's driver, its pure parts are here with two test
-clips, and `hvs-show` shows NV12 in columns. The decoder's device code is
-next.
+clips, `hvs-show` shows NV12 in columns, and `hevc-check` tries the
+decoder by itself, though not yet on a board. The display protocol's
+requests for clips are next.
 [0084](0084-slideshow-clips.md), clips in slideshows, has its steps and
 waits for it.
 Every other goal left is an `idea`, without steps. On the display,

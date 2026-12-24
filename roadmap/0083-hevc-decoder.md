@@ -67,7 +67,7 @@ it is opened.
   those.
 - [x] `hvs-show` shows NV12 in columns: the ability `columns` and its
   request.
-- [ ] The decoder's device code, and a program to try it on a board that
+- [x] The decoder's device code, and a program to try it on a board that
   compares the pattern clip's frames. What the comparison lists for this
   step is written again first.
 - [ ] The ability `clip` and its requests in the display protocol: a clip
@@ -78,9 +78,14 @@ it is opened.
 
 ## Open
 
-- **The decoder's work buffers** are four times the least size. At the
-  least size every frame of some clips failed. How large they must be is
-  not known.
+- **The decoder's work buffers** are at least four times the size first
+  tried, at which every frame of some clips failed. Each row of coding
+  tree blocks has an equal share, so one busy row can overflow its own
+  with the rest empty. How large they must be is not known.
+  `hevc-check` says how much of its share the fullest row of each frame
+  wrote: run on clips of several sizes and rates, it says whether they
+  can be smaller. At 1920 by 1080 a set is some 15 MB, and playing
+  takes three.
 - **A Pi 5 stopped twice at one clip of 1440×1080**, and not in the runs
   of 2026-12-22. Those never replaced the pool of picture buffers, which
   is one suspect: a show that starts with a small clip would try it.
@@ -89,7 +94,7 @@ it is opened.
 
 - display.md: the ability `clip` with its requests and notice, how `hvs-show` shows a clip's frames, and what it refuses.
 - programs.md: `hvs-show`'s row and the new libraries.
-- pi5.md: the decoder's clock, power, interrupt and IOMMU.
+- pi5.md: that `hvs-show` holds the decoder.
 - testing.md: the libraries' tests, the pattern clips and the bench.
 
 ## Not here
@@ -111,3 +116,8 @@ it is opened.
 - 2026-12-23: `hvs-show` shows NV12 in columns, at its own size: the
   ability `columns`, and `nv12col`. Host tests alone; the board's turn is
   the last step's. `hvs` builds to the same bytes.
+- 2026-12-23: the decoder's device code, `hevc_job.l0` and `hevc_hw.l0`,
+  and `hevc-check`, which decodes a clip and compares every picture with
+  `ffmpeg`'s. The buffers' sizes and the order of the writes are written
+  again. Host tests alone: it has not run on a board, which needs the L0
+  that gives the decoder's regions.

@@ -43,7 +43,8 @@
 #                    and what l0 card writes for its SD card's boot
 #                    partition. PI5_RAM_GB=N for a board of more than
 #                    2 GB, here and for pi5-netboot; PI5_ETC=pi5/show
-#                    for one that plays a slideshow (spec/pi5.md)
+#                    for one that plays a slideshow, and HEVC_CLIP=PATH
+#                    for a clip hevc-check decodes (spec/pi5.md)
 #   make pi5-release-card  build/pi5-release-card: the same, but its
 #                    initramfs only the first stage, what mounts the
 #                    system volume (make pi5-stage1), as the release has
@@ -358,9 +359,12 @@ RAWIMAGE   := $(CRC32) user/lib/format/rawimage.l0
 SHOWBUNDLE := $(JSON) user/lib/format/showbundle.l0 user/lib/format/showextras.l0
 # The Raspberry Pi 5's HEVC decoder, its pure parts (roadmap 0083): a
 # slice's CABAC state, a clip's settings as its registers' words, its two
-# phases scheduled, a clip's record, a frame's command list, and who
-# holds each output buffer. No program links them yet.
-HEVC       := $(addprefix user/lib/media/,hevc_cabac.l0 hevc_setup.l0 hevc_sched.l0 hevc_record.l0 hevc_list.l0 hevc_hold.l0)
+# phases scheduled, a clip's record, a frame's command list, who holds
+# each output buffer, and a frame's job, as the registers that start it.
+HEVC       := $(addprefix user/lib/media/,hevc_cabac.l0 hevc_setup.l0 hevc_sched.l0 hevc_record.l0 hevc_list.l0 hevc_hold.l0 hevc_job.l0)
+# The decoder's device, with the words of iommu4's registers and tables,
+# which its own IOMMU's are alike.
+HEVCHW     := user/sbin/hvs/iommu.l0 user/lib/media/hevc_hw.l0
 
 # SHA-256, which the Pi 5's bootloader checks its updates by.
 
@@ -408,6 +412,7 @@ LIBS_hvs        := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER) $(MAILBOX)
 # end, hvs.l0 and capture.l0, and main.l0.
 HVS_HW          := $(filter-out %_test.l0 %/hvs.l0 %/capture.l0 %/main.l0,$(sort $(wildcard user/sbin/hvs/*.l0)))
 LIBS_hvs-show   := $(LIBS_hvs) $(HVS_HW)
+LIBS_hevc-check := $(CRC32) $(MAILBOX) $(HEVC) $(HEVCHW)
 LIBS_virtio-input := $(VIRTIO) $(KEYMAP)
 LIBS_pcie       := $(PCILIB)
 LIBS_xhci       := $(USBLIB) $(PCILIB) $(RP1)
@@ -746,7 +751,8 @@ $(call l0_test,$(BASE) $(NTPLIB) user/lib/format/ntp_test.l0)
 $(call l0_test,$(BASE) $(RAWIMAGE) user/lib/format/rawimage_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showbundle_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showextras_test.l0)
-$(foreach t,cabac setup sched record hold,$(call l0_test,$(BASE) $(HEVC) user/lib/media/hevc_$(t)_test.l0))
+$(foreach t,cabac setup sched record hold job,$(call l0_test,$(BASE) $(HEVC) user/lib/media/hevc_$(t)_test.l0))
+$(call l0_test,$(ULIB) $(MAILBOX) $(HEVC) $(HEVCHW) user/lib/media/hevc_hw_test.l0)
 $(call l0_test,$(BASE) $(CLI) $(HEVC) user/lib/media/hevc_list_test.l0)
 $(call l0_test,$(BASE) $(CLI) $(CRC32) $(HEVC) user/lib/media/hevc_fixtures_test.l0)
 $(call l0_test,$(BASE) $(SSE) user/lib/format/sse_test.l0)
@@ -1363,6 +1369,9 @@ PI5_ETC             ?= pi5/etc
 # Programs of its inittab's and system's start lines left out, as
 # PI5_NO="/sbin/hvs /sbin/gem".
 PI5_NO              ?=
+# A clip put in /etc/hevc for hevc-check to decode, by its files' path
+# without an extension: user/lib/media/testdata/hevc-pattern.
+HEVC_CLIP           ?=
 PI5_RAM_GB          ?= 2
 PI5_KERNEL_HEAP_MB  ?= $(shell r=$$(( 64 + 72 * $(PI5_RAM_GB) )); [ $$r -gt 1008 ] && r=1008; echo $$r)
 PI5_KERNEL_STACK_MB ?= 16
@@ -1422,6 +1431,7 @@ pi5-initramfs: images root $(ETC_DEPS) $(CHIME) $(BUILD)/kernel-pi5.img $(PI5_DT
 	$(call stage_etc,$(BUILD)/pi5-etc)
 	@$(call stage_agent,$(BUILD)/pi5-etc)
 	@$(call stage_ssh,$(BUILD)/pi5-etc)
+	$(if $(HEVC_CLIP),mkdir -p $(BUILD)/pi5-etc/hevc && cp $(foreach e,hevc record crcs,$(HEVC_CLIP).$(e)) $(BUILD)/pi5-etc/hevc/)
 	rm -rf $(BUILD)/pi5-root && mkdir -p $(BUILD)/pi5-root/boot && cp -Rp $(ROOT)/. $(BUILD)/pi5-root/
 	cp $(PI5_DTBS) $(BUILD)/pi5-root/boot/
 	printf x | $(L0) card $(BUILD)/kernel-pi5.img $(BUILD)/pi5-root/boot
