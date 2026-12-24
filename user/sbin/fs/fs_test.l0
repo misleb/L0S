@@ -291,14 +291,233 @@
 (def test_read_whole_replies () int
   (check_str "4092s" (.text (counts (big_open 12300) 2 (nil int))) "4092 4092 4092 24 0"))
 
-; A file of ten clusters read in order: each cluster read from the disk
-; once, though eleven replies take it, and the bytes as written.
+; Ten neighbouring 4 KB clusters read in order: a run of eight, then two,
+; though eleven replies take them. The bytes are as written.
 (def test_read_a_cluster_once () int
   (let (f (big_open 40960)
         r (requests f)
         g (.fs (counts f 2 (nil int))))
-    (add (check_int "reads" (sub (requests g) r) 10)
+    (add (check_int "reads" (sub (requests g) r) 2)
          (check_true "the same" (eq (read_back f "/Volumes/data/big") (pattern 40960))))))
+
+; Reserve every other FAT cluster so the file's neighbours are scattered.
+(def ahead_reserve ((tab (array (array int))) (c int) (end int)) (array (array int))
+  (if (ge c end) tab (ahead_reserve (fat_set tab c (fat_end)) (add c 2) end)))
+
+; A small in-memory FAT32 fixture with a chosen cluster size in sectors.
+(def ahead_fat ((spc int) (scattered bool)) Fs
+  (let (sectors (add 40 (mul 300 spc))
+        fat (fat_new (FatGeom sectors spc 32 2 4 2 300 1 1 6) 0 "data" 0)
+        volume (if scattered
+                   (.free (.tab fat (ahead_reserve (.tab fat) 4 302)) 150)
+                   fat))
+    (fs_new (StoreMem ((MapEmpty int (list int))) sectors 0 0) 7
+            (vols_array (cons (FsVol 0 0 "" (FvFat volume)) (nil FsVol))))))
+
+; Write big in one operation, then open it for reading on handle 2.
+(def ahead_file ((f Fs) (body bytes)) Fs
+  (let (opened (after (obey f 5 "open 2 /Volumes/data/big"))
+        written (after (do_write opened 5 1 body 0)))
+    (.fs (run written (reqs2 "close 1" "open 1 /Volumes/data/big")))))
+
+; A complete read's bytes and the server after it.
+(data AheadRead (AheadRead (fs Fs) (body bytes)))
+
+; read_upto serves both normal replies and the 64 KB window path.
+(def ahead_read ((f Fs) (n int) (left int) (acc (list bytes))) AheadRead
+  (match (read_upto f 5 2 n)
+    ((Answered g code text) (AheadRead g (bytes_from_list "")))
+    ((AnsweredData g count b)
+      (if (eq count 0) (AheadRead g (bytes_concat (rev acc)))
+          (eq left 0) (AheadRead g (bytes_from_list ""))
+          (ahead_read g n (sub left 1) (cons b acc))))))
+
+; Read 64 KB plus one byte. Both client sizes must see the same data and
+; the same disk request count, including the one-byte final cluster.
+(def ahead_check ((spc int) (scattered bool) (want int)) int
+  (let (body (bytes_from_list (pattern 65537))
+        f (ahead_file (ahead_fat spc scattered) body)
+        before (requests f)
+        small (ahead_read f 4092 17 (nil bytes))
+        large_file (ahead_file (ahead_fat spc scattered) body)
+        large_before (requests large_file)
+        large (ahead_read large_file 65536 2 (nil bytes)))
+    (add (check_int "4092-byte reads" (sub (requests (.fs small)) before) want)
+         (add (check_int "64 KB reads" (sub (requests (.fs large)) large_before) want)
+              (check_true "complete contents" (and (eq (.body small) body) (eq (.body large) body)))))))
+
+; Two 32 KB runs and one last sector, irrespective of cluster size.
+(def test_ahead_fat_neighbours_512 () int (ahead_check 1 false 3))
+; The same with eight sectors per cluster.
+(def test_ahead_fat_neighbours_4k () int (ahead_check 8 false 3))
+; Each cluster already fills a disk request.
+(def test_ahead_fat_neighbours_32k () int (ahead_check 64 false 3))
+
+; At a gap, the next cluster starts a new request: ceil(65537 / 512).
+(def test_ahead_fat_scattered_512 () int (ahead_check 1 true 129))
+; ceil(65537 / 4096) requests.
+(def test_ahead_fat_scattered_4k () int (ahead_check 8 true 17))
+; ceil(65537 / 32768) requests.
+(def test_ahead_fat_scattered_32k () int (ahead_check 64 true 3))
+
+; L0FS also serves an odd-length file through two 32 KB runs and a tail.
+(def test_ahead_l0fs_64k () int
+  (let (body (bytes_from_list (pattern 65537))
+        f (ahead_file (two) body)
+        before (requests f)
+        read (ahead_read f 65536 2 (nil bytes)))
+    (add (check_int "two full runs and one sector" (sub (requests (.fs read)) before) 3)
+         (check_true "complete contents" (eq (.body read) body)))))
+
+; Read from an explicit offset through the same path that serves the cursor.
+(def ahead_at ((f Fs) (at int) (n int)) Answered
+  (match (handle_of f 5 2)
+    ((None) (word f -5))
+    ((Some x) (read_from_offset f 2 x at n))))
+
+; The bytes retained for this handle, or zero if it holds only a place.
+(def ahead_kept ((f Fs) (h int)) int
+  (match (handle_of f 5 h)
+    ((None) 0)
+    ((Some x) (match x ((Handle p vi r off mode held) (held_bytes held))))))
+
+; Jumps read one cluster on a miss and reuse it on a hit. The final
+; jump reads the partly used last cluster, keeping only its 17 bytes.
+(def test_ahead_jumps () int
+  (let (f (big_open 16401)
+        before (requests f)
+        last (ahead_at f 16390 11)
+        middle (ahead_at (after last) 4097 37)
+        same (ahead_at (after middle) 4200 37)
+        first (ahead_at (after same) 9 37)
+        body (pattern 16401))
+    (add (check_int "one request per miss" (sub (requests (after first)) before) 3)
+         (add (check_int "only the final cluster" (ahead_kept (after last) 2) 17)
+              (check_true "jump contents"
+                (and (eq (answer_bytes last) (drop_n body 16390))
+                     (and (eq (answer_bytes middle) (take (drop_n body 4097) 37))
+                          (and (eq (answer_bytes same) (take (drop_n body 4200) 37))
+                               (eq (answer_bytes first) (take (drop_n body 9) 37))))))))))
+
+; f with the sector that holds byte at of handle 2's file gone bad.
+(def ahead_bad ((f Fs) (at int)) Fs
+  (match (handle_of f 5 2)
+    ((None) f)
+    ((Some x)
+      (match x
+        ((Handle p vi r off mode held)
+          (match (fv_read_span (fs_vol f vi) r at 1 (vol_at_none))
+            ((None) f)
+            ((Some span)
+              (match span
+                ((VolSpan c in count)
+                  (ahead_bad_at f vi (add (fv_cluster_sector (fs_vol f vi) (fs_start f vi) c) (div in 512))))))))))))
+
+; f with a sector of volume vi's disk gone bad.
+(def ahead_bad_at ((f Fs) (vi int) (sector int)) Fs
+  (match (vol_store f vi)
+    ((StoreMem m n r fl) (with_vol_store f vi (StoreMem (map_put m sector (nil int)) n r fl)))
+    ((StoreDisk d b) f)
+    ((StoreRam m n p) f)))
+
+; The last of 64 clusters bad: one run fails, then each cluster is read
+; alone, 63 good and the bad one, and what came before it is given. The
+; next read, at the bad one, fails, and asks for it once.
+(def test_ahead_bad_sector () int
+  (let (body (pattern 32768)
+        f (ahead_bad (ahead_file (ahead_fat 1 false) (bytes_from_list body)) 32256)
+        before (requests f)
+        a (read_upto f 5 2 65536)
+        g (after a)
+        r (requests g)
+        b (read_upto g 5 2 65536))
+    (add (check_int "requests" (sub r before) 65)
+         (add (check_true "up to the bad sector" (eq (answer_bytes a) (take body 32256)))
+              (add (check_int "then a failure" (answer_word b) -5)
+                   (check_int "asked once" (sub (requests (after b)) r) 1))))))
+
+; Set an existing writer's position to exercise an in-place overwrite.
+(def ahead_writer_at ((f Fs) (h int) (at int)) Fs
+  (match (handle_of f 5 h)
+    ((None) f)
+    ((Some x)
+      (match x
+        ((Handle p vi r off mode held)
+          (.handles f (map_put (.handles f) h (Handle p vi r at mode held))))))))
+
+; A separate writer changes cluster three of the reader's retained run.
+(def test_ahead_overwrite () int
+  (let (body (pattern 12288)
+        f (after (obey (two) 5 "open 2 /Volumes/data/big"))
+        g (after (do_write f 5 1 (bytes_from_list body) 0))
+        first (.fs (run g (reqs2 "open 1 /Volumes/data/big" "read 2 4092")))
+        changed (obey (ahead_writer_at first 1 8192) 5 "write 1 NEW")
+        rest (append (take (drop_n body 4092) 4100) (append "NEW" (drop_n body 8195))))
+    (add (check_int "write succeeded" (answer_word changed) 3)
+         (add (check_int "run dropped" (ahead_kept (after changed) 2) 0)
+              (check_str "new bytes past first cluster" (read_all (after changed) 2 (nil int)) rest)))))
+
+; Truncation clears the old chain position as well as the old data.
+(def test_ahead_truncate () int
+  (let (first (after (obey (big_open 12288) 5 "read 2 4092"))
+        emptied (after (obey first 5 "open 2 /Volumes/data/big"))
+        eof (obey emptied 5 "read 2 8")
+        g (after (do_write (after eof) 5 3 (bytes_from_list (append (zeros 4092) "new")) 0)))
+    (add (check_int "empty file" (answer_word eof) 0)
+         (check_str "same reader on new chain" (answer_text (obey g 5 "read 2 8")) "3:new"))))
+
+; The file and its run survive a rename that moves its directory entry.
+(def test_ahead_move () int
+  (let (f (.fs (run (big_open 12288) (reqs2 "mkdir /Volumes/data/a" "read 2 4092")))
+        moved (obey f 5 "rename /Volumes/data/big /Volumes/data/a/moved")
+        g (after moved)
+        r (requests g)
+        read (read_upto g 5 2 8196))
+    (add (check_int "moved" (answer_word moved) 0)
+         (add (check_int "served from the run" (sub (requests (after read)) r) 0)
+              (check_true "same contents" (eq (answer_bytes read) (drop_n (pattern 12288) 4092)))))))
+
+; Removal refuses an open reader. After close and reuse, a new reader
+; only sees the new file.
+(def test_ahead_remove () int
+  (let (f (after (obey (big_open 12288) 5 "read 2 1"))
+        refused (obey f 5 "remove /Volumes/data/big")
+        g (.fs (run (after refused) (reqs4 "close 2" "remove /Volumes/data/big" "open 2 /Volumes/data/big" "write 3 new"))))
+    (add (check_int "refused" (answer_word refused) -4)
+         (check_str "replacement" (read_back g "/Volumes/data/big") "new"))))
+
+; Exiting releases the run and handle. Reopening begins at byte zero.
+(def test_ahead_exit () int
+  (let (f (after (obey (big_open 12288) 5 "read 2 4092"))
+        g (forget_pid f 5)
+        held (held_total (map_values (.handles g)) 0)
+        gone (match (handle_of g 5 2) ((None) true) ((Some x) false))
+        opened (obey g 5 "open 1 /Volumes/data/big"))
+    (add (check_true "old handle gone" gone)
+         (add (check_int "no held bytes" held 0)
+              (check_str "new cursor" (answer_bytes (read_upto (after opened) 5 (answer_word opened) 8))
+                         (pattern 8))))))
+
+; Fill the shared budget by opening readers and reading one byte each.
+(def ahead_fill ((f Fs) (left int)) Fs
+  (if (le left 0) f
+      (let a (obey f 5 "open 1 /Volumes/data/big")
+        (ahead_fill (after (read_upto (after a) 5 (answer_word a) 1)) (sub left 1)))))
+
+; Thirty-two 32 KB runs use 1 MiB. The next reader proceeds without
+; holding bytes, and can retain its run once another handle closes.
+(def test_ahead_budget () int
+  (let (first (after (read_upto (big_open 32768) 5 2 1))
+        full (ahead_fill first 32)
+        total (held_total (map_values (.handles full)) 0)
+        last (ahead_kept full 34)
+        g (after (obey full 5 "close 2"))
+        a (read_upto g 5 34 1))
+    (add (check_int "cap" total 1048576)
+         (add (check_int "last reader keeps no bytes" last 0)
+              (check_true "reader advances and can keep bytes again"
+                          (and (eq (answer_bytes a) (drop_n (pattern 2) 1))
+                               (eq (ahead_kept (after a) 34) 32768)))))))
 
 ; Small reads in order take what is held: a cluster read once for 100
 ; reads of 10.
@@ -324,8 +543,10 @@
   (let (f (big_open 5000)
         g (after (obey f 5 "read 2 4092"))
         h (after (obey g 5 "read 2 4092"))
+        held (ahead_kept h 2)
         i (.fs (run h (reqs2 "open 3 /Volumes/data/big" (append "write 3 " (pattern 9000))))))
-    (check_true "the rest" (eq (read_all i 2 (nil int)) (pattern 9000)))))
+    (add (check_int "run held at EOF" held 5000)
+         (check_true "the rest" (eq (read_all i 2 (nil int)) (pattern 9000))))))
 
 ; A file written in order, 40 writes of 4000 bytes, each walking on from
 ; the cluster the last ended in: read back as written, and once closed,
@@ -710,6 +931,21 @@
          (check_str "closed" (.text (run (serving both both) (reqs3 "open 2 /Volumes/data/a" "close 1" "rescan")))
                     "1:|0:|2:data\nscratch\n"))))
 
+; A rescan refuses while the run's reader is open. Once closed, a
+; new handle on the scanned volume reads its bytes from the disk.
+(def test_ahead_rescan () int
+  (let (both (vols2 (data_vol) (scratch_vol))
+        f (ahead_file (serving both both) (bytes_from_list (pattern 12288)))
+        g (after (read_upto f 5 2 4092))
+        refused (do_rescan g)
+        closed (after (obey (after refused) 5 "close 2"))
+        held (ahead_kept closed 2)
+        scanned (do_rescan closed))
+    (add (check_int "refused with reader" (answer_word refused) -4)
+         (add (check_int "old run released" held 0)
+              (check_true "bytes after rescan"
+                          (eq (read_back (after scanned) "/Volumes/data/big") (pattern 12288)))))))
+
 (def test_rescan_words () int
   (check_str "takes none" (answers (reqs1 "rescan /Volumes/data")) "-5:"))
 
@@ -835,6 +1071,23 @@
   (let (a (obey (blank_fs) 5 "partition disk0 500")
         b (obey (after a) 5 (append "mkfs " (append (answer_bytes a) " kept"))))
     (check_str "rescanned" (rescan_text (rescan (after b))) "1:kept\n||")))
+
+; mkfs cannot replace the served volume. Adding another partition's
+; volume leaves the open reader on its original entry and data.
+(def test_ahead_mkfs () int
+  (let (both (vols2 (data_vol) (scratch_vol))
+        f (ahead_file (serving (cons (data_vol) (nil FsVol)) both) (bytes_from_list (pattern 12288)))
+        g (after (read_upto f 5 2 4092))
+        refused (do_mkfs g (uuid_text (test_uuid 1)) "other" false)
+        made (do_mkfs (after refused) (uuid_text (test_uuid 2)) "new" false)
+        result (answer_text made)
+        r (requests (after made))
+        read (read_upto (after made) 5 2 8196))
+    (add (check_int "served volume refused" (answer_word refused) -4)
+         (add (check_str "new volume" result "0:new")
+              (check_true "original run stays available"
+                          (and (eq (requests (after read)) r)
+                               (eq (answer_bytes read) (drop_n (pattern 12288) 4092))))))))
 
 ; ------------------------------------------------------------ two disks
 
