@@ -64,7 +64,8 @@ protocol, at step 6, and takes `hevc_job.l0`'s then.
 
 The order of writes and the buffers' sizes are what a board run
 checks, so both are new to the Pi 5 when they move: the pattern clip is
-decoded again after, with `hevc-check`. That has not been done yet.
+decoded again after, with `hevc-check`. It was, on 2026-12-24, and every
+frame was right.
 
 ## File by file
 

@@ -111,8 +111,8 @@ there is one.
 [0083](0083-hevc-decoder.md), H.265 clips decoded on the Pi 5, is active:
 L0's change is merged in its own repository, the code to move has been
 compared with Linux's driver, its pure parts are here with two test
-clips, `hvs-show` shows NV12 in columns, and `hevc-check` tries the
-decoder by itself, though not yet on a board. The display protocol's
+clips, `hvs-show` shows NV12 in columns, and on a Pi 5 `hevc-check`
+decoded the pattern clip with every sample right. The display protocol's
 requests for clips are next.
 [0084](0084-slideshow-clips.md), clips in slideshows, has its steps and
 waits for it.

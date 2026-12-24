@@ -121,3 +121,9 @@ it is opened.
   `ffmpeg`'s. The buffers' sizes and the order of the writes are written
   again. Host tests alone: it has not run on a board, which needs the L0
   that gives the decoder's regions.
+- 2026-12-24: `hevc-check` on a Pi 5, with L0 at `3050d5b` for the
+  kernel: the decoder started, at 910 MHz, and all 12 frames of the
+  pattern clip were right, six runs of six, `hvs-show` and `showoff`
+  running beside it. Each phase took 0.02 to 0.14 ms. The fullest rows
+  wrote 8064 of 73728 bytes of coefficients and 1984 of 18432 of
+  prediction units, too small a clip to size the work buffers by.
