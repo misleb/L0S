@@ -688,12 +688,15 @@ writes the second, and gives up what was shown, either way.
   lists written over, nor a 4K screen, or C0.
 - **An `nv12col` buffer has not been shown on a board by `hvs-show`**: its
   planes' words are checked on the host alone. Nothing here asks for one.
-- **`hvs-show`'s clips have not run on a board**: they are tested on the
-  host alone, on a bench in the decoder's place. No program here asks for
-  one.
+- **`hvs-show`'s clips have been shown on one Pi 5**, a D0, at 1920×1080:
+  eight of them, 130 by 90 to 1920 by 1080, 14 played in three runs, one
+  size after another. Every frame was shown, none late, and they looked
+  right. None was larger than the pool first taken, so no board has seen
+  a pool replaced. Only `playclip` asks for one
+  ([programs.md](programs.md)).
 - **Opening the first clip takes as long as taking its memory does**, and
-  the driver answers nothing else meanwhile. It says how long that was;
-  no board has said yet.
+  the driver answers nothing else meanwhile: 96 ms on that board, when it
+  took no end of frame for 107 ms. Those after it opened in 0.4 to 17 ms.
 - **The first list `hvs-show` writes over the firmware's** is the latest
   screen as it was planned, clear of the list pointed at and not of the
   one fetched, which may still be read: until the channel is seen to take

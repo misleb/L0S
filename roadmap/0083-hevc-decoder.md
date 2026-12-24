@@ -1,6 +1,6 @@
 # 0083: H.265 clips decoded on the Pi 5, for the display to show
 
-Track: Display · Status: active · Needs: 0073 (met), 0078 (met), probes/media/REQUEST-pi5-hevc.md · Spec: display.md, programs.md, pi5.md, testing.md
+Track: Display · Status: done · Needs: 0073 (met), 0078 (met), probes/media/REQUEST-pi5-hevc.md (met) · Spec: display.md, programs.md, pi5.md, testing.md
 
 ## Why
 
@@ -73,10 +73,12 @@ it is opened.
 - [x] The ability `clip` and its requests in the display protocol: a clip
   opened, a frame queued, a clip closed, and the notice of what is done.
 - [x] `hvs-show` serves them, with the bench.
-- [ ] A Pi 5 plays the pattern clip, and clips of several sizes one after
+- [x] A Pi 5 plays the pattern clip, and clips of several sizes one after
   another.
 
 ## Open
+
+Both are Limits in the spec now.
 
 - **The decoder's work buffers** are at least four times the size first
   tried, at which every frame of some clips failed. Each row of coding
@@ -94,12 +96,13 @@ it is opened.
   `hvs-show`'s pool now has room for 1920 by 1080 from the first clip, so
   only a clip larger than that replaces it.
   `hevc-check` decoded four clips of 1440 by 1080 with no stop, but it
-  neither shows a picture nor replaces a pool.
+  neither shows a picture nor replaces a pool. `hvs-show` then played
+  the four, seven times in all, after smaller clips and each other, with
+  no stop. Why it stopped is not known, nor has a board replaced a pool.
 
 ## Spec changes
 
-- display.md: what a Pi 5 showed of `hvs-show`'s clips, in place of the two
-  Limits that say none has.
+All moved: display.md, programs.md, pi5.md and testing.md.
 
 ## Not here
 
@@ -151,3 +154,8 @@ it is opened.
   pool, and the decoder with the bench that stands in for it. It lists
   `clip` where the decoder came up. Host tests alone; `hvs` builds to the
   same bytes.
+- 2026-12-24: `playclip`, which plays clips one after another through the
+  display protocol, and a Pi 5 playing with it: the pattern clip; the
+  seven of a camera's; then six of the eight in another order. All 1,484 frames were shown, none
+  late, with no more than 16.6 ms between two refreshes, and they looked
+  right to the person watching. The pool took 96 ms, once.

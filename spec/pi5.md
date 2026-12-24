@@ -333,6 +333,17 @@ whether it is right, how long each phase took, and how many bytes of its
 share the fullest row wrote in each work buffer; the last lines say the
 most over all the frames, and how many were right.
 
+To see clips on the screen, build the card with no player and play them
+at the shell, `hvs-show` running:
+
+```
+make pi5-card PI5_ETC=pi5/show PI5_NO=/bin/showoff HEVC_CLIP=user/lib/media/testdata/hevc-pattern
+```
+
+```
+run playclip /etc/hevc/hevc-pattern /Volumes/SHOW/clips/one /Volumes/SHOW/clips/two
+```
+
 ## The bootloader's configuration
 
 The Pi 5's bootloader keeps its configuration, `BOOT_ORDER`,
@@ -409,8 +420,9 @@ the board flashes it as it boots.
 - **The HEVC decoder has been tried with eight clips alone**, on one Pi 5
   with its clock at 910 MHz: the pattern clip, 136 by 96, and seven of a
   camera's, 608, 816, 1440 and 1920 by 1080, of 59 to 150 frames and up
-  to 38 Mb/s. Every frame came out as `ffmpeg` decodes it. They were
-  decoded a frame at a time, compared and not shown.
+  to 38 Mb/s. Every frame came out as `ffmpeg` decodes it, decoded a
+  frame at a time and compared. `hvs-show` has shown the same eight,
+  their samples then not compared.
 - **How large the decoder's work buffers must be is not known.** They are
   some 8 bytes for each pixel of the picture, which every clip tried so
   far fits. `hevc-check` says how much of them a clip uses: of those

@@ -447,6 +447,7 @@ LIBS_rtc        := $(CLOCK) $(MAILBOX)
 LIBS_eeprom     := $(CLOCK) $(SHA256) $(BOOTLOADER)
 LIBS_hdmi-audio := $(AUDIODEV) $(MAILBOX)
 LIBS_play       := $(AUDIOLIB) $(WAV)
+LIBS_playclip   := $(RECT) $(DISPLAY) $(HEVC)
 LIBS_rec        := $(AUDIOLIB) $(WAV)
 LIBS_listen     := $(TRANSCRIBE)
 LIBS_speak      := $(AUDIOLIB) $(WAV) $(PIPER) user/lib/speech/phonemes.l0

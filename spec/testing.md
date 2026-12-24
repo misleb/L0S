@@ -198,7 +198,9 @@ IOMMU's setup. `hevc-check_test.l0` reads the pattern clip with its
 out in columns and compares them with zlib's of the same samples in rows,
 and pins how much of a work buffer is said to be used. The decoder itself
 is a board's to try, with `hevc-check` ([The HEVC
-decoder](pi5.md#the-hevc-decoder)).
+decoder](pi5.md#the-hevc-decoder)), and clips on the screen with
+`playclip`, whose test pins which frame is due at each refresh, which
+picture is shown for it, when a clip starts and is over, and its line.
 
 `display_clip_test.l0` pins what each of a clip's requests is read as and
 refused for, at the bounds, and its notice's bytes, which
@@ -611,6 +613,8 @@ entropy device's driver on a board with none, `hvs_nohvs` and
 `hvs-show_nohvs` the Pi 5's display drivers on a board with no HVS,
 `hevc-check_nodev` its HEVC decoder's check on a board with none, and `gem_norp1` its network
 driver on a board with no RP1, none of which is a failure.
+`playclip_noclips` asks `virtio-gpu` for a clip, which it does not play:
+`playclip` says so and fails.
 `eeprom_nombox` asks for the Pi 5's bootloader configuration on a board
 with no mailbox, and `eeprom_show` reads a file that is no bootloader
 image, both of which fail, saying why. `virtio-blk_ro` has `disk` write to a read-only disk, which the
