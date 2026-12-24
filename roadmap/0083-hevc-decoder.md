@@ -1,0 +1,97 @@
+# 0083: H.265 clips decoded on the Pi 5, for the display to show
+
+Track: Display · Status: active · Needs: 0073 (met), 0078 (met), probes/media/REQUEST-pi5-hevc.md · Spec: display.md, programs.md, pi5.md, testing.md
+
+## Why
+
+A slideshow has short clips beside its photographs. The Pi 5's decoder
+writes frames of NV12 in columns 128 bytes wide, which the HVS can show
+where they lie. The decoder is to be part of `hvs-show`, since a frame's
+buffer is the decoder's until it is decoded and the HVS's until it has
+left the screen, and one program then knows both.
+
+The project the slideshow player came from has this written: some 3,300
+lines of libraries for the decoder, 1,900 more in `hvs-show`, the
+protocol's requests, and their tests. A pattern clip's 12 frames came
+out of a Pi 5 as `ffmpeg` decodes them, in every sample. What moves here
+is that, a part at a time.
+
+**L0 gives a program no way to the decoder today.** Its registers, its
+interrupt control and the IOMMU in front of it are no regions, and its
+interrupt is not one L0 gives.
+[REQUEST-pi5-hevc.md](../probes/media/REQUEST-pi5-hevc.md) asks L0 for
+them, and the change is L0's, in its own repository. The steps before the
+decoder's device code do not need it.
+
+**Where it came from is checked first.** The decoder has no public data
+sheet. What its registers mean was learned by reading Raspberry Pi's
+Linux driver, `drivers/media/platform/raspberrypi/hevc_dec/`, which is
+under the GPL. Facts about hardware may be used; that driver's code may
+not. So nothing moves until each part has been compared with it, and what
+follows it too closely has been written again.
+
+The decoder takes little on purpose: 8 bits, 4:2:0, blocks of 64, one
+slice a frame, I and P frames, and no tiles, wavefronts, scaling lists,
+PCM, asymmetric partitions, temporal motion prediction or weighted
+prediction. A clip is made that way beforehand. Any other is refused as
+it is opened.
+
+## Done when
+
+- A record of the comparison with Linux's driver says, file by file,
+  what was compared and what was rewritten.
+- The pattern clip decodes on a Pi 5 with every sample as `ffmpeg` gives
+  it, and plays through `hvs-show` with its frames in order, none torn
+  and none blank.
+- Every pure part is tested on the host against values that share none of
+  its code, and the bench runs whole clips.
+- `info` lists `clip` only where a decoder came up; `virtio-gpu` and
+  `hvs` list and serve nothing new, and `hvs.img` is the same bytes.
+- What stands under Open below is settled, or is a Limit in the spec.
+
+## Steps
+
+- [x] The request to L0, for three regions and an interrupt, with
+  `want.l0`, which opens the three and says how many it was given.
+- [ ] The comparison with Linux's driver, before any code moves.
+- [ ] The pure parts, as libraries: a clip's record read and checked, its
+  settings as register words, a frame's command list, the scheduler of
+  the decoder's two phases, and who holds each buffer. With them two
+  small pattern clips, made by a program, as test data.
+- [ ] `hvs-show` shows NV12 in columns: the ability `columns` and its
+  request.
+- [ ] The decoder's device code, and a program to try it on a board that
+  compares the pattern clip's frames.
+- [ ] The ability `clip` and its requests in the display protocol: a clip
+  opened, a frame queued, a clip closed, and the notice of what is done.
+- [ ] `hvs-show` serves them, with the bench.
+- [ ] A Pi 5 plays the pattern clip, and clips of several sizes one after
+  another.
+
+## Open
+
+- **The decoder's work buffers** are four times the least size. At the
+  least size every frame of some clips failed. How large they must be is
+  not known.
+- **A Pi 5 stopped twice at one clip of 1440×1080**, and not in the runs
+  of 2026-12-22. Those never replaced the pool of picture buffers, which
+  is one suspect: a show that starts with a small clip would try it.
+
+## Spec changes
+
+- display.md: the abilities `columns` and `clip` with their requests and
+  notice, how `hvs-show` shows a clip's frames, and what it refuses.
+- programs.md: `hvs-show`'s row and the new libraries.
+- pi5.md: the decoder's clock, power, interrupt and IOMMU.
+- testing.md: the libraries' tests, the pattern clips and the bench.
+
+## Not here
+
+- Sound with a clip.
+- Clips scaled or panned, 10-bit color, and any other format.
+- `hvs`, the desktop's driver
+  ([0079](0079-one-pi5-display-driver.md)).
+
+## Log
+
+- 2026-12-23: written, and the request to L0. None of the three opens yet.
