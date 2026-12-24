@@ -50,9 +50,15 @@ move independently, so several can be active at once.
 | [0075](0075-hid-report-descriptors.md) Keyboards that describe their reports: remotes and media keys | Pi 5 | active | 2/3 | – | devices.md, pi5.md, programs.md, testing.md |
 | [0076](0076-usb-input-holds-up.md) USB input that holds up: a lost answer, and keys on two keyboards | Pi 5 | idea | – | – | devices.md |
 | [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | active | 3/4 | – | sound.md, display.md, pi5.md |
+| [0078](0078-hvs-stacks.md) The Pi 5 places, fades and scales: `showoff` as it is meant to look | Display | ready | 0/5 | 0073 (met), 0074 (met) | display.md, slideshow.md, programs.md, pi5.md, testing.md |
+| [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | idea | – | 0078 | display.md, slideshow.md, programs.md, pi5.md |
 
 ## Ready
 
+[0078](0078-hvs-stacks.md), the display driver's side of 0073 on a Pi 5,
+so that `showoff` fades, captions and pans there, is ready: a second
+driver, `hvs-show`, run in place of `hvs`, until
+[0079](0079-one-pi5-display-driver.md) makes them one.
 [0060](0060-speech-to-text.md), Whistle in L0, is active: its
 container, tokenizer, front end, stem, encoder and decoder are in,
 checked against the reference rebuilt from `whistle.cact` (the same
@@ -144,6 +150,9 @@ graph LR
   0048 --> 0071[0071 SSH client]
   0047 --> 0071
   0073[0073 display stacks] --> 0074[0074 slideshow player]
+  0073 --> 0078[0078 Pi 5 stacks]
+  0074 --> 0078
+  0078 --> 0079[0079 one Pi 5 driver]
 ```
 
 ## Done
