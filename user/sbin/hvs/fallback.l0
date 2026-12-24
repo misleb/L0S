@@ -1,0 +1,95 @@
+; fallback.l0 -- a list the channel does not take, written over the
+; firmware's two instead, where the channel may not be seen to take that
+; either: then nothing is taken to be read no more. For the driver that
+; shows photographs (roadmap 0078), in place of bringup.l0's list_switched
+; and fw_lists_written, which hvs keeps, and which write the second of the
+; firmware's lists and give up what was shown whether or not the channel
+; was seen on the first (roadmap 0079).
+
+; Where a list was seen taken: in half 0 or 1, or -1, over the firmware's
+; lists; or not seen taken at all.
+(data Synced (SyncedAt (half int)) (Unsynced))
+
+; Where a list switched to was seen taken, and the ends of frame after.
+(data ListSwitch (ListSwitch (synced Synced) (frames Frames)))
+
+; A list seen taken, or not, at k.
+(def synced_of ((seen bool) (k int)) Synced
+  (if seen (SyncedAt k) (Unsynced)))
+
+; HDMI0's channel pointed at the list ws, written from word start in half
+; half, and waited for, by the ends of frame f, up to 50 ms: where the
+; channel was seen to take it, and f after. If it did not, that is said,
+; and ws is written over the firmware's lists (fw_lists_tried).
+(def list_switch_tried ((f Frames) (d IoRegion) (g HvsGen) (start int) (half int) (ws (list int))) ListSwitch
+  (let (l (region_get32 d (disp_lptrs g (hdmi0_channel)))
+        w (region_set32 d (disp_lptrs g (hdmi0_channel)) (lptrs_with_head l start)))
+    (match (taken_by_ended f d g start)
+      ((TakenBy ok f2)
+        (if ok
+            (ListSwitch (SyncedAt half) f2)
+            (let b (warn_as "hvs-show" (untaken_line start (region_get32 d (disp_lptrs g (hdmi0_channel)))
+                                                     (region_get32 d (disp_dl g (hdmi0_channel)))
+                                                     (region_get32 d (disp_status g (hdmi0_channel)))))
+              (match (fw_lists_tried f2 d g ws)
+                ((TakenBy fw f3) (ListSwitch (synced_of fw -1) f3)))))))))
+
+; ws written over the firmware's lists (bringup.l0's fw_list_a), each while
+; the channel was last seen on the other, as the HVS reads a list through
+; its frame: the one it is not on (fw_first), then, once it is seen to take
+; that, waited for up to 50 ms by the ends of frame f, the other
+; (fw_second). Not seen to, it may still be on the other, or stalled on a
+; list of the driver's, so nothing more is written: whether it was seen,
+; and f after. The firmware may still move the channel between a look and
+; the end of the write after it, as under hvs. The second write, when an
+; end of frame showed the first taken, follows it by some 2 ms, so has most
+; of a frame to finish in; the first may come at any moment.
+(def fw_lists_tried ((f Frames) (d IoRegion) (g HvsGen) (ws (list int))) TakenBy
+  (let (first (fw_first (dl_active (region_get32 d (disp_dl g (hdmi0_channel)))))
+        a (words_written d first ws))
+    (match (taken_by_ended f d g first)
+      ((TakenBy ok f2)
+        (let (second (fw_second first ok)
+              b (if (lt second 0) 0 (words_written d second ws)))
+          (TakenBy ok f2))))))
+
+; The firmware's list to write first, the channel's list starting at word
+; live: whichever of the two it is not on.
+(def fw_first ((live int)) int (if (eq live (fw_list_b)) (fw_list_a) (fw_list_b)))
+
+; The firmware's list to write once first was written: the other, only if
+; the channel was seen to take first and so has left it; else -1, none.
+(def fw_second ((first int) (seen bool)) int
+  (if (not seen) -1
+      (eq first (fw_list_a)) (fw_list_b)
+      (fw_list_a)))
+
+; ------------------------------------------------------- the pipeline
+
+; Screen s written over the firmware's lists, and the channel not seen to
+; take it: nothing is known to be read no more, so nothing is retired. The
+; lists go on as written and waited for (-1); the list fetched, the one
+; before it and the one pointed at are all kept, with their pages; and s
+; is kept as the screen wanted, to be tried again (lists_retry_ns) until
+; the channel is seen to take it, when pending.l0's lists_synced gives up
+; the rest. A screen wanted before s was written there too, and may be
+; what the channel shows, so its pages stay read, with those of the list
+; before the one fetched: each once, however often s is tried. Its buffers
+; are not among those lists_synced says are released, so a driver that
+; tells releases keeps account of them itself. Until then pending.l0's
+; lists_took, lists_ended and lists_overdue are not to be asked: the list
+; pointed at is kept for its pages, not to be taken, and its time is up. So
+; a driver asks lists_unconfirmed first, at an end of frame and an alarm.
+(def lists_unsynced ((ls Lists) (s Listed)) ListsStep
+  (let kept (ids_onto (option_vas (.want ls)) (.prev ls))
+    (lists_still (.prev (.want (.half ls -1) (Some s)) kept))))
+
+; Whether a screen waits to be seen taken over the firmware's lists:
+; lists_unsynced's state, which only a write seen taken leaves.
+(def lists_unconfirmed ((ls Lists)) bool
+  (and (lists_synced_only ls) (match (.want ls) ((Some w) true) ((None) false))))
+
+; How often a screen not seen taken over the firmware's lists is written
+; and waited for again: each try waits up to 50 ms, so a second apart
+; leaves the driver free for requests most of the time.
+(def lists_retry_ns () int 1000000000)

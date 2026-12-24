@@ -528,6 +528,21 @@ BT.709's full range matrix, ten registers. The places of all these words
 and fields are as Linux's `vc4` driver gives them; the kernel, the
 phases and the matrix's factors are worked out here.
 
+**Taking a list, more strictly than `hvs` does.** Two more files no
+program calls yet, tested on the host, change nothing of what `hvs` does.
+`dated.l0` tells frames by `STATUS`'s `MODE` as well as its count, which
+goes on about 0.1 ms after a frame ends: the frame counted has ended only
+while `MODE` is 3, and runs while it is 2. A list seen taken once the next
+frame runs is then noted in the frame that shows it, where `hvs`, by the
+count alone, notes it a refresh late. Both lose count after about a second
+with no end of frame taken, `dated.l0` after 62 frames and `hvs` after 63.
+`fallback.l0` writes the second of
+the firmware's two lists only once the channel is seen on the first. If it
+is not, every list, its pages and the screen wanted are kept, nothing is
+given up, and the screen is to be written again each second until the
+channel is seen to take it. `hvs` writes the second, and gives up what was
+shown, either way.
+
 ## Limits
 
 - **No driver places, fades or scales.** Neither `virtio-gpu` nor `hvs`

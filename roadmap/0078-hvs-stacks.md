@@ -70,14 +70,15 @@ for each.
   layout or a size may be known from Linux's driver, as `hvs`'s are, but
   no code or table is copied from it; the kernel here is a triangle and
   the matrix BT.709's own factors.
-- [ ] **When a list is taken**: for `hvs-show` alone, beside what `hvs`
-  uses. A list is dated by the end of frame being handled, not by a count
-  read later, which on a Pi 5 told 413 screens of 492 a refresh late. And
-  in the fallback, where the channel does not take the driver's list and
-  the firmware's two are written over, the second is written, and buffers
-  released, only once the channel is seen on the first. No board has yet
-  been seen to take that path, so its tests are the host's. `hvs` has the
-  same two faults, and keeps them until 0079.
+- [x] **When a list is taken**: for `hvs-show` alone, beside what `hvs`
+  uses, in `dated.l0` and `fallback.l0`. A list is dated by whether
+  `STATUS`'s frame runs or has ended, not by its count alone, which on a
+  Pi 5 told 413 screens of 492 a refresh late. And in the fallback, where the channel
+  does not take the driver's list and the firmware's two are written over,
+  the second is written, and buffers released, only once the channel is
+  seen on the first. No board has yet been seen to take that path, so its
+  tests are the host's. `hvs` has the same two faults, and keeps them
+  until 0079.
 - [ ] **Photographs**: `hvs-show`, in its modules, serving `info`,
   `buffer`, `forget`, `damage`, `frames`, `layers`, `background` and
   `nv12`, its releases, and what a client's exit gives up; its own UPM,
@@ -143,3 +144,16 @@ for each.
   Pi 5 at a photograph's own size. The new phases have not been on a
   board; step 5 runs them. The luma's line buffer, which never needs more
   than the chroma's, is no longer counted apart.
+- 2026-12-23: step 2. Two new files call `hvs`'s functions as they are, and
+  take the place of five: 0079 can put `frames_taken_ended`,
+  `taken_by_ended`, `frames_changed_at`, `list_switch_tried` and
+  `fw_lists_tried` where `hvs` calls `frames_taken`, `taken_by`,
+  `frames_changed_now`, `list_switched` and `fw_lists_written`. `hvs`
+  builds to the same bytes. A fault found on the way in: a screen tried
+  again each second over a stalled channel kept its pages once more each
+  time, so the pages kept grew for as long as the stall lasted. Each is
+  now kept once. For step 3: while a screen waits to be seen on the
+  firmware's lists (`lists_unconfirmed`), an end of frame and an alarm must
+  not go through `pending.l0`'s steps, which would take the old list as
+  taken; that needs a test of the whole driver. The dating has run on a Pi 5 as first written, not yet as
+  it is here; step 3 runs it.
