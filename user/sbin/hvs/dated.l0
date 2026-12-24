@@ -1,0 +1,84 @@
+; dated.l0 -- which frame an end of frame ended, and which a list was
+; taken in, told by whether STATUS's frame runs or has ended. For the
+; driver that shows photographs (roadmap 0078), in place of frames.l0's
+; frames_taken, taken_by and frames_changed_now, which hvs keeps, and
+; which take the frame STATUS counts to have ended (roadmap 0079).
+;
+; STATUS's count goes on as a frame begins, a little after the end of the
+; one before: about 0.1 ms on a Pi 5 at 1080p60. Until then MODE says the
+; frame counted has ended, 3; from then it runs, 2, and the last to end is
+; the one before it.
+;
+; The count is 6 bits, so both functions below are right only while no more
+; than 62 ends of frame have gone uncounted, about a second at 60 Hz; after
+; more, they are 64 frames short.
+
+; The frames ended, n of them counted before, as STATUS st reads at an end
+; of frame: the frame it counts, if that has ended; else the one before,
+; as the driver came to the end only once the next had begun. Never fewer
+; than n; and where MODE is neither, the fewer, so that no change is told
+; before its frame ends.
+(def frames_ended ((n int) (st int)) int
+  (let now (frame_extended n (status_frames st))
+    (if (eq (status_mode st) 3) now (max n (sub now 1)))))
+
+; The count to note a list taken at that is seen taken (DL), n frames
+; counted, STATUS st read after it was seen: its frame's end is the next
+; after. The channel takes a list only as a frame begins, so one seen
+; before a frame is read running is in that frame or an earlier one, and
+; the count is the frame before it. With the frame counted ended, another
+; may have begun since DL was read, so the count itself, as where MODE is
+; neither: a frame late if STATUS is read at once, later by as many frames
+; as pass between the two reads, and never early.
+(def frames_taken_at ((n int) (st int)) int
+  (let now (frame_extended n (status_frames st))
+    (if (eq (status_mode st) 2) (max n (sub now 1)) now)))
+
+; A STATUS that counts frame n, for frames.l0's functions, which read its
+; count alone.
+(def status_counting ((n int)) int (bit_shl (bit_and n 63) 16))
+
+; An end of frame taken, STATUS st read at it, as frames.l0's frames_taken
+; takes one, but counted to the frames ended.
+(def frames_taken_ended ((f Frames) (st int)) Frames
+  (frames_taken f (status_counting (frames_ended (frames_count f) st))))
+
+; f with a change made, such as a damage's clean, STATUS st read after it,
+; noted at the count frames_taken_at gives and shown after more frames; so
+; a driver held up since its last end of frame does not tell the change
+; before a whole frame has followed it. With no ends of frame, told at
+; once.
+(def frames_changed_at ((f Frames) (st int) (after int)) Frames
+  (frames_changed_now f (status_counting (frames_taken_at (frames_count f) st)) after))
+
+; The end of frame n, as pending.l0's lists_ended, but the list pointed at,
+; if taken, taken at frame count at: n, or later if the driver was held up
+; before it saw so. The pages of the list before it are then kept until
+; the end of the frame after at.
+(def lists_ended_at ((ls Lists) (taken bool) (n int) (at int) (now int) (held (list int))) ListsStep
+  (match (lists_took ls taken at now)
+    ((ListsStep ls2 wr took rel none)
+      (match (lists_ended ls2 false n now held)
+        ((ListsStep ls3 w t r free) (ListsStep ls3 wr took rel free))))))
+
+; Whether HDMI0's channel fetches the list from word start, waited for as
+; frames.l0's taken_by waits, by ends of frame up to 50 ms, each counted to
+; the frames ended.
+(def taken_by_ended ((f Frames) (d IoRegion) (g HvsGen) (start int)) TakenBy
+  (let port (frames_port f)
+    (if (lt port 0)
+        (taken_by f d g start)
+        (let (due (add (clock_ns) 50000000)
+              a (alarm_at port due))
+          (frames_awaited_ended f d g start due)))))
+
+; taken_by_ended's wait on f's port until due, as frames.l0's
+; frames_awaited.
+(def frames_awaited_ended ((f Frames) (d IoRegion) (g HvsGen) (start int) (due int)) TakenBy
+  (let m (port_receive (frames_port f))
+    (if (is_irq_notice m (disp_intr_irq))
+        (let f2 (frames_taken_ended f (region_get32 d (disp_status g (hdmi0_channel))))
+          (if (list_taken d g start 2) (TakenBy true f2) (frames_awaited_ended f2 d g start due)))
+        (and (is_alarm_notice m) (ge (clock_ns) due))
+        (TakenBy (list_taken d g start 0) (frames_unanswered f))
+        (frames_awaited_ended f d g start due))))

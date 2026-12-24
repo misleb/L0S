@@ -1,0 +1,234 @@
+; owners_test.l0 -- the pool's model tests. Every event sequence here is
+; made up to drive the model, as the display protocol allows notices to
+; come, not recorded from a display.
+
+; What the client tells the pool, and what it receives: a paint of slot
+; I with pattern P, a layers request for slot I, its reply (ok or not),
+; a release of buffer ID, and frame N.
+(data Event
+  (EvPaint int int)
+  (EvAsk int)
+  (EvReply int bool)
+  (EvRelease int)
+  (EvFrame int))
+
+; The first slot that is the client's, to paint next; -1 if every
+; buffer is the display's, so a release must come first.
+(def pool_next ((p Pool)) int (next_mine p 0))
+
+; pool_next's loop, from slot i on.
+(def next_mine ((p Pool) (i int)) int
+  (if (ge i (pool_size p)) -1
+      (pool_mine p i) i
+      (next_mine p (add i 1))))
+
+; The pool after event ev: a paint or a request through its gate (a
+; refusal counted), a reply, a notice.
+(def pool_step ((p Pool) (ev Event)) Pool
+  (match ev
+    ((EvPaint i pat) (gate_pool (pool_paint p i pat)))
+    ((EvAsk i) (gate_pool (pool_ask p i)))
+    ((EvReply i ok) (pool_answered p i ok))
+    ((EvRelease id) (pool_released p id))
+    ((EvFrame n) (pool_frame p n))))
+
+; The pool after each of evs, in order: the model the tests drive with
+; sequences of events, real and made up.
+(def pool_run ((p Pool) (evs (list Event))) Pool
+  (if (is_empty evs) p (pool_run (pool_step p (head evs)) (tail evs))))
+
+; Two buffers, 101 and 102, both the client's.
+(def two () Pool (pool_new (cons 101 (cons 102 (nil int)))))
+
+; One present of slot i with pattern pat: painted, asked for, answered.
+(def present ((i int) (pat int)) (list Event)
+  (cons (EvPaint i pat) (cons (EvAsk i) (cons (EvReply i true) (nil Event)))))
+
+; The events of a present of slot i with pattern pat, as virtio-gpu tells
+; them (spec/display.md): the reply, then the release of the buffer the
+; layers left out, if any (id, or -1 for none), and the frame n.
+(def switched ((i int) (pat int) (released int) (n int)) (list Event)
+  (append (present i pat)
+    (if (lt released 0)
+        (cons (EvFrame n) (nil Event))
+        (cons (EvRelease released) (cons (EvFrame n) (nil Event))))))
+
+; ------------------------------------------------------------- the pool
+
+(def test_new_pool_is_the_clients () int
+  (add (check_str "text" (pool_text (two)) "101:owned:p- 102:owned:p-; frames=0 last=0 stale=0 releases=0 unknown=0 early=0 repeat=0 refused=0")
+       (check_int "next" (pool_next (two)) 0)))
+
+(def test_index () int
+  (add (check_int "102" (pool_index (two) 102) 1)
+       (check_int "none" (pool_index (two) 7) -1)))
+
+; A loader loan blocks acquisition, repaint, publication and cleanup until completion.
+(def test_loader_reservation () int
+  (let (top (pool_run (two) (present 0 0)) filling (gate_pool (pool_load top 1 1))
+        after_release (pool_released filling 102)
+        ready (gate_pool (pool_loaded filling 1 true)))
+    (add (check_int "no slot while worker writes" (pool_next filling) -1)
+         (add (check_true "keep worker's slot" (not (pool_may_free filling 1)))
+              (add (check_true "reject paint" (pool_is (gate_pool (pool_paint filling 1 2)) 1 (BufFilling)))
+                   (add (check_true "reject ask" (pool_is (gate_pool (pool_ask filling 1)) 1 (BufFilling)))
+                        (add (check_true "release cannot take the loan" (pool_is after_release 1 (BufFilling)))
+                             (check_true "only a complete load is publishable" (pool_is (gate_pool (pool_ask ready 1)) 1 (BufAsked))))))))))
+
+; A corrupt or interrupted load returns writable memory without a publishable image.
+(def test_loader_failure () int
+  (let (top (pool_run (two) (present 0 0)) filling (gate_pool (pool_load top 1 1))
+        failed (gate_pool (pool_loaded filling 1 false)))
+    (add (check_true "slot writable" (pool_may_free failed 1))
+         (add (check_true "cannot publish failed load" (pool_is (gate_pool (pool_ask failed 1)) 1 (BufOwned)))
+              (check_true "completion cannot release scanout" (pool_is (gate_pool (pool_loaded filling 0 true)) 0 (BufShown)))))))
+
+; ------------------------------------------------- normal alternation
+
+; The first present: 101 on the screen, 102 the client's to paint next.
+(def test_first_present () int
+  (let p (pool_run (two) (switched 0 0 -1 1))
+    (add (check_str "text" (slots_text p 0 (nil (list int))) "101:shown:p0 102:owned:p-")
+         (check_int "next" (pool_next p) 1))))
+
+; The second: 102 shown, 101 leaving until its release, then the
+; client's again.
+(def test_second_present_releases_the_first () int
+  (let p (pool_run (two) (append (switched 0 0 -1 1) (present 1 1)))
+    (add (check_str "before the release" (slots_text p 0 (nil (list int))) "101:leaving:p0 102:shown:p1")
+         (add (check_int "nothing to paint" (pool_next p) -1)
+              (check_str "after" (slots_text (pool_released p 101) 0 (nil (list int))) "101:owned:p0 102:shown:p1")))))
+
+; Alternation over n presents, from present k on.
+(def alternated ((p Pool) (k int) (n int)) Pool
+  (if (ge k n)
+      p
+      (let i (pool_next p)
+        (alternated (pool_run p (switched i (mod k 4) (if (eq k 0) -1 (.id (pool_slot p (sub 1 i)))) (add k 1))) (add k 1) n))))
+
+; 1,001 presents, 1,000 switches, alternate without a refusal: every
+; switch releases the buffer before, and the pool stays sound.
+(def test_thousand_switches () int
+  (let p (alternated (two) 0 1001)
+    (add (check_str "tally" (tally_text (.tally p)) "frames=1001 last=1001 stale=0 releases=1000 unknown=0 early=0 repeat=0 refused=0")
+         (add (check_true "sound" (pool_sound p))
+              (check_str "slots" (slots_text p 0 (nil (list int))) "101:shown:p0 102:owned:p3")))))
+
+(def test_paints_and_shows_counted () int
+  (let s (pool_slot (alternated (two) 0 11) 0)
+    (add (check_int "paints" (.paints s) 6) (check_int "shows" (.shows s) 6))))
+
+; ------------------------------------------------- premature reuse
+
+; Painting the buffer on the screen is refused, and so is painting the
+; one leaving before its release: the slot keeps its pattern.
+(def test_paint_shown_refused () int
+  (let p (pool_run (two) (switched 0 0 -1 1))
+    (match (pool_paint p 0 2)
+      ((PoolGranted q) (fail_because "paint" "a shown buffer was granted"))
+      ((PoolRefused q why)
+        (add (check_str "why" why "paint of buffer 101 refused: it is shown")
+             (add (check_int "counted" (.refused (.tally q)) 1)
+                  (check_int "pattern kept" (.pattern (pool_slot q 0)) 0)))))))
+
+(def test_paint_leaving_refused () int
+  (let p (pool_run (two) (append (switched 0 0 -1 1) (present 1 1)))
+    (match (pool_paint p 0 2)
+      ((PoolGranted q) (fail_because "paint" "a leaving buffer was granted"))
+      ((PoolRefused q why) (check_str "why" why "paint of buffer 101 refused: it is leaving")))))
+
+(def test_paint_asked_refused () int
+  (let p (pool_run (two) (cons (EvPaint 0 0) (cons (EvAsk 0) (nil Event))))
+    (match (pool_paint p 0 1)
+      ((PoolGranted q) (fail_because "paint" "an asked buffer was granted"))
+      ((PoolRefused q why) (check_str "why" why "paint of buffer 101 refused: it is asked")))))
+
+(def test_paint_no_slot_refused () int
+  (match (pool_paint (two) 2 0)
+    ((PoolGranted q) (fail_because "paint" "slot 2 was granted"))
+    ((PoolRefused q why) (check_str "why" why "paint of no buffer: slot 2"))))
+
+; A request for a buffer not painted is refused, so nothing unpainted is
+; ever asked to be shown.
+(def test_ask_unpainted_refused () int
+  (match (pool_ask (two) 0)
+    ((PoolGranted q) (fail_because "ask" "an owned buffer was asked"))
+    ((PoolRefused q why) (check_str "why" why "ask of buffer 101 refused: it is owned"))))
+
+(def test_free_only_mine () int
+  (let p (pool_run (two) (append (switched 0 0 -1 1) (present 1 1)))
+    (add (check_true "leaving" (not (pool_may_free p 0)))
+         (add (check_true "shown" (not (pool_may_free p 1)))
+              (check_true "released" (pool_may_free (pool_released p 101) 0))))))
+
+; ------------------------------------------------- delayed and missing
+
+; A release that comes frames late still gives the buffer back, and
+; nothing before it does.
+(def test_delayed_release () int
+  (let p (pool_run (two) (append (switched 0 0 -1 1) (append (present 1 1) (cons (EvFrame 3) (cons (EvFrame 4) (nil Event))))))
+    (add (check_int "still waiting" (pool_next p) -1)
+         (check_int "then" (pool_next (pool_released p 101)) 0))))
+
+; ------------------------------------------------- stale and irrelevant
+
+; A release of a buffer the pool does not have (the wallpaper's, say)
+; changes nothing.
+(def test_unknown_release () int
+  (let p (pool_released (pool_run (two) (switched 0 0 -1 1)) 1000001)
+    (add (check_int "unknown" (.unknown_releases (.tally p)) 1)
+         (check_str "slots" (slots_text p 0 (nil (list int))) "101:shown:p0 102:owned:p-"))))
+
+; A release of the buffer on the screen, before any layers left it out,
+; is early: it stays shown, and painting it is still refused.
+(def test_early_release_of_shown () int
+  (let p (pool_released (pool_run (two) (switched 0 0 -1 1)) 101)
+    (add (check_int "early" (.early_releases (.tally p)) 1)
+         (check_true "still shown" (pool_is p 0 (BufShown))))))
+
+; A release of a buffer asked for but not yet answered is early too.
+(def test_early_release_of_asked () int
+  (let p (pool_released (pool_run (two) (cons (EvPaint 0 0) (cons (EvAsk 0) (nil Event)))) 101)
+    (add (check_int "early" (.early_releases (.tally p)) 1)
+         (check_true "still asked" (pool_is p 0 (BufAsked))))))
+
+; The same release twice: the second is a repeat, and changes nothing.
+(def test_repeated_release () int
+  (let p (pool_run (two) (append (switched 0 0 -1 1) (append (switched 1 1 101 2) (cons (EvRelease 101) (nil Event)))))
+    (add (check_int "releases" (.releases (.tally p)) 1)
+         (check_int "repeat" (.repeat_releases (.tally p)) 1))))
+
+; A repeated release after the buffer is painted again does not take the
+; client's new pixels to the screen or change its state.
+(def test_repeated_release_after_paint () int
+  (let p (pool_run (two) (append (switched 0 0 -1 1) (append (switched 1 1 101 2) (cons (EvPaint 0 2) (cons (EvRelease 101) (nil Event))))))
+    (add (check_true "still painted" (pool_is p 0 (BufPainted)))
+         (check_int "repeat" (.repeat_releases (.tally p)) 1))))
+
+; Frames out of order or again are stale and counted apart.
+(def test_stale_frames () int
+  (let p (pool_run (two) (cons (EvFrame 5) (cons (EvFrame 3) (cons (EvFrame 5) (cons (EvFrame 6) (nil Event))))))
+    (check_str "tally" (tally_text (.tally p)) "frames=2 last=6 stale=2 releases=0 unknown=0 early=0 repeat=0 refused=0")))
+
+; A reply for a buffer not asked for is ignored.
+(def test_reply_not_asked () int
+  (check_str "slots" (slots_text (pool_answered (two) 0 true) 0 (nil (list int))) "101:owned:p- 102:owned:p-"))
+
+; ------------------------------------------------- refused requests
+
+; A layers refused leaves the buffer lost, never the client's again,
+; and the screen's buffer shown.
+(def test_refused_layers_loses_the_buffer () int
+  (let p (pool_run (two) (append (switched 0 0 -1 1) (cons (EvPaint 1 1) (cons (EvAsk 1) (cons (EvReply 1 false) (nil Event))))))
+    (add (check_str "slots" (slots_text p 0 (nil (list int))) "101:shown:p0 102:lost:p1")
+         (add (check_int "nothing to paint" (pool_next p) -1)
+              (check_true "not freed" (not (pool_may_free p 1)))))))
+
+; A release of a lost buffer does not give it back.
+(def test_lost_not_released () int
+  (let p (pool_run (two) (append (switched 0 0 -1 1) (cons (EvPaint 1 1) (cons (EvAsk 1) (cons (EvReply 1 false) (cons (EvRelease 102) (nil Event)))))))
+    (check_true "still lost" (pool_is p 1 (BufLost)))))
+
+(def test_sound () int
+  (add (check_true "two" (pool_sound (two)))
+       (check_true "after" (pool_sound (alternated (two) 0 9)))))

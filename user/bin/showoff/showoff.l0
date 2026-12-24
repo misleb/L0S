@@ -1,0 +1,224 @@
+; showoff.l0 -- plays a slideshow a ShowOff export holds
+; (spec/slideshow.md), from a folder on a volume, on a display driver
+; that is this program's alone, with no compositor beside it:
+;
+;   showoff DIR [slides=N] [zero=MS] [serial=no] [end=restart|off]
+;           [pans=whole|compare] [browse=no] [show=ID] [start=selected]
+;
+; DIR     the folder holding catalog.json
+; slides  stop once the Nth slide shown has had its time; 0, for no end, unless
+;         given
+; zero    how long a slide that waits for a key is shown instead, in ms,
+;         for a run with nobody there; 0, it waits, unless given
+; serial  no: the serial line is left to the shell, for a player started
+;         at boot beside one; the keyboard alone commands the show
+; end     restart: the board restarts once the player has ended, however
+;         it ended, a failed start too, so that nobody is left at an empty
+;         screen. off: the board powers off instead, at the same moments.
+;         The menu's choices do that themselves, and end= is not applied
+;         again
+; pans    whole: pans go by whole pixels; compare: the first slide's, the
+;         third's and so on do, the others' by 64ths, to see them side by
+;         side. Unless given, all go by 64ths where the display lists fine
+; browse  no: the slideshows screen stays closed and the selected show
+;         plays, as it does when the catalog has no grid
+; show    ID: that show plays at once, with no slideshows screen. It wins
+;         over start=selected
+; start   selected: when the slideshows screen would open, its first act
+;         is Enter on the catalog's selected show. Esc from the show comes
+;         back to that screen, the box on that show. With no grid, or
+;         browse=no, the word changes nothing
+;
+; It ends with PLAYER result: PASS (status 0), FAIL (1), or BLOCKED-SAFE
+; (3: the display stopped telling). This file reads the words, finds the
+; display and chooses what plays; show.l0 sets one show up, player.l0
+; plays it, reading.l0 reads its photographs, browse.l0 is the
+; slideshows screen and menu.l0 the menu.
+
+; What was asked: the folder, the slides to show, what replaces a duration
+; of 0, in ms, whether the serial line commands the show, whether the
+; board restarts or powers off at the end, how pans go, whether the
+; slideshows screen opens, whether a show returns to it, the show to play
+; at once without that screen (show=ID, or empty), and whether that screen
+; starts by playing the selected show.
+(data Opts (Opts (dir (list int)) (slides int) (zero int) (serial bool) (restart bool) (pans Pans) (browse bool) (back bool) (show (list int)) (start bool)))
+
+; How pans go: by 64ths of a pixel, by whole pixels, or by turns, the first
+; slide's by whole ones.
+(data Pans (PansFine) (PansWhole) (PansCompare))
+
+; Whether item k's pan goes by 64ths.
+(def pans_fine ((how Pans) (k int)) bool
+  (match how ((PansFine) true) ((PansWhole) false) ((PansCompare) (eq (mod k 2) 1))))
+
+; The parts ws said as one line: 0.
+(def told ((ws (list (list int)))) int
+  (say (append "PLAYER " (append (join_with "" ws) "\n"))))
+
+; ns as whole ms.
+(def ms_text ((ns int)) (list int) (append (digits (div ns 1000000)) " ms"))
+
+; A size in words.
+(def size_text ((w int) (h int)) (list int) (append (digits w) (append "x" (digits h))))
+
+; Item k as the lines name it: its place in the show and its file.
+(def item_text ((e Env) (k int)) (list int)
+  (append (digits (add k 1)) (append " of " (append (digits (.n e)) (append ", " (base_name (nth (.assets (.show e)) k)))))))
+
+; Picture p in words.
+(def picture_text ((p Picture)) (list int)
+  (append (size_text (.w p) (.h p)) (if (.yuv p) " NV12" " packed")))
+
+; The player, and then what ends it. end=off powers the board off.
+; end=restart restarts it. A menu choice does that choice, and end= is
+; not applied as well. The word is looked for by itself, so that a start
+; that fails on another word ends the board too.
+(def showoff () int
+  (let s (player_run)
+    (if (eq s (menu_off)) (powered_off 0)
+        (eq s (menu_restart)) (restarted 0)
+        (eq s (menu_os)) (restarted 0)
+        (off_asked (args)) (powered_off s)
+        (restart_asked (args)) (restarted s)
+        s)))
+
+; Whether the words ws ask for a restart at the end.
+(def restart_asked ((ws (list (list int)))) bool (any_eq "end=restart" ws))
+
+; Whether the words ws ask for the board to power off at the end.
+(def off_asked ((ws (list (list int)))) bool (any_eq "end=off" ws))
+
+; The board stopped, by ending pid 1, as wm's Shut Down does; or, where it
+; cannot be, why, and the status s.
+(def powered_off ((s int)) int
+  (let (z (told (cons "powering the board off" (nil (list int))))
+        k (proc_kill 1)
+        z2 (told (cons "not powered off: " (cons (kill_text k) (nil (list int))))))
+    s))
+
+; What proc_kill answered, in words.
+(def kill_text ((k Kill)) (list int)
+  (match k
+    ((Killed) "pid 1 was ended, but the board went on")
+    ((KillNoProc) "there is no pid 1")
+    ((KillDenied) "ending pid 1 was refused")))
+
+; The board restarted; or, where it cannot be, why, and the status s.
+(def restarted ((s int)) int
+  (let (z (told (cons "restarting the board" (nil (list int))))
+        why (board_restart)
+        z2 (told (cons "not restarted: " (cons why (nil (list int))))))
+    s))
+
+; The player's words read, the show read, the display found, the show
+; played and its end said; the status.
+(def player_run () int
+  (let z (told (cons "started: pid " (cons (digits (l0s_pid)) (cons ", arguments: " (cons (if (is_empty (args)) "none" (unwords (args))) (nil (list int)))))))
+    (match (opts_of (args))
+      ((Err why) (failed_start why))
+      ((Ok o)
+        (let path (append (.dir o) "/catalog.json")
+          (if (not (opened_by path (add (clock_ns) 20000000000)))
+              (failed_start (append path " cannot be opened within 20 s"))
+              (match (catalog_open (.dir o))
+                ((Err why) (failed_start why))
+                ((Ok cat) (player_screen o cat)))))))))
+
+; The player could not start: said, status 1.
+(def failed_start ((why (list int))) int
+  (let z (told (cons "result: FAIL: could not start: " (cons why (nil (list int))))) 1))
+
+; The options words ws ask for, or why not.
+(def opts_of ((ws (list (list int)))) (Result Opts (list int))
+  (if (or (is_empty ws) (not (starts_with (head ws) "/")))
+      ((Err Opts (list int)) "expected showoff /FOLDER [slides=N] [zero=MS] [serial=no] [end=restart|off] [pans=whole|compare] [browse=no] [show=ID] [start=selected]")
+      (opts_words (Opts (head ws) 0 0 true false (PansFine) true false "" false) (tail ws))))
+
+; o with each of ws taken in, or the first not understood.
+(def opts_words ((o Opts) (ws (list (list int)))) (Result Opts (list int))
+  (if (is_empty ws)
+      ((Ok Opts (list int)) o)
+      (let (w (head ws)
+            k (up_to 61 w)
+            v (match (word_number (drop_n w (add (length k) 1))) ((Some n) n) ((None) -1)))
+        (if (eq w "serial=no") (opts_words (.serial o false) (tail ws))
+            (eq w "browse=no") (opts_words (.browse o false) (tail ws))
+            (eq w "start=selected") (opts_words (.start o true) (tail ws))
+            (eq w "end=restart") (opts_words (.restart o true) (tail ws))
+            (eq w "end=off") (opts_words (.restart o true) (tail ws))
+            (eq w "pans=whole") (opts_words (.pans o (PansWhole)) (tail ws))
+            (eq w "pans=compare") (opts_words (.pans o (PansCompare)) (tail ws))
+            (and (ge v 0) (eq k "slides")) (opts_words (.slides o v) (tail ws))
+            (and (eq k "show") (gt (length w) 5)) (opts_words (.show o (drop_n w 5)) (tail ws))
+            (and (and (ge v 0) (le v 86400000)) (eq k "zero")) (opts_words (.zero o v) (tail ws))
+            ((Err Opts (list int)) (append "not understood: " w))))))
+
+; Whether path opens before deadline: tried every 100 ms, while the card's
+; volume is mounted. It sleeps between tries, as boot does, because the
+; kernel tells no port of a mount, so there is nothing to wait on.
+(def opened_by ((path (list int)) (deadline int)) bool
+  (match (open_in path)
+    ((IoOpened f) (let c (file_close f) true))
+    ((IoFailed fault why)
+      (if (gt (clock_ns) deadline) false (let z (sleep_ns 100000000) (opened_by path deadline))))))
+
+; The display found and asked its size, which must be the export's, and
+; what it can do. A good grid opens the slideshows screen. Anything else
+; plays the selected show.
+(def player_screen ((o Opts) (cat Catalog)) int
+  (match (display_open)
+    ((NoDisplay why) (failed_start (append "no display: " why)))
+    ((Display port rp pid s)
+      (match (display_info (Display port rp pid s))
+        ((NoInfo why) (failed_start (append "the display's info: " why)))
+        ((Info d0 i)
+          (let (d (display_at_scale d0 1)
+                can (match (display_abilities d) ((Some a) (.can a)) ((None) (nil (list int)))))
+            (if (and (eq (.w i) (.width cat)) (eq (.h i) (.height cat)))
+                (player_choose o cat d can)
+                (failed_start (append "the show is for " (append (size_text (.width cat) (.height cat))
+                  (append ", the screen is " (size_text (.w i) (.h i)))))))))))))
+
+; The slideshows screen, or the selected show, with a bad grid said.
+; The slide sets are made once here and given back once, when this returns.
+(def player_choose ((o Opts) (cat Catalog) (d Display) (can (list (list int)))) int
+  (let why (if (is_empty (.show o)) (browse_why o cat can) "selected")
+    (match (sets_made d (.width cat) (.height cat) (any_eq "yuv" can))
+      ((Err why2) (failed_start why2))
+      ((Ok slides)
+        (let s (if (is_empty why) (browse_main o cat d can slides) (chosen_show o d can slides why))
+          (exit_status s (sets_back d slides)))))))
+
+; The selected show, or the one show=ID named. why is "selected", or the
+; grid that was refused.
+; A show the sets were not made for is refused.
+(def chosen_show ((o Opts) (d Display) (can (list (list int))) (slides SlideSets) (why (list int))) int
+  (let z (if (eq why "selected") 0 (told (cons "grid refused: " (cons why (nil (list int))))))
+    (match (chosen_open o)
+      ((Err why2) (failed_start why2))
+      ((Ok c)
+        (let (b (.bundle c) why3 (size_refused (.width b) (.height b) (.w slides) (.h slides)))
+          (if (not (is_empty why3)) (failed_start why3)
+              (match (player_show o b (.id c) d can slides (show_in_new))
+                ((ShowOut s kp held late) s))))))))
+
+; A bundle to play, and the ID its extras are read by.
+(data Chosen (Chosen (bundle Bundle) (id (list int))))
+
+; The bundle chosen_show plays, and the ID it hands to playback: the
+; one show=ID named, or empty for the selected show.
+(def chosen_open ((o Opts)) (Result Chosen (list int))
+  (match (if (is_empty (.show o)) (bundle_open (.dir o)) (bundle_open_id (.dir o) (.show o)))
+    ((Err why) ((Err Chosen (list int)) why))
+    ((Ok b) ((Ok Chosen (list int)) (Chosen b (.show o))))))
+
+; A pass or a return to the slideshows screen fails when any buffer stayed.
+(def exit_status ((s int) (kept int)) int
+  (if (menu_end s) s
+      (and (gt kept 0) (or (eq s 0) (eq s 4))) 1
+      s))
+
+; Why a show of w by h cannot use sets made for sw by sh. Empty when it can.
+(def size_refused ((w int) (h int) (sw int) (sh int)) (list int)
+  (if (and (eq w sw) (eq h sh)) ""
+      (append "the show is " (append (size_text w h) (append ", the slides are " (size_text sw sh))))))

@@ -1,0 +1,146 @@
+; scene.l0 -- what is on the screen at a moment of a show: ShowOff's fades,
+; pushes and captions, as spec/slideshow.md has them, as a stack of layers
+; for the display to blend. Pure. Times are nanoseconds on the slide's own
+; clock, which starts as its fade does.
+
+; The ids of the player's buffers: a photograph's and its caption's, for
+; each slot, and the one filled with the show's color.
+(def photo_id ((slot int)) int (add 101 slot))
+(def cap_id ((slot int)) int (add 201 slot))
+(def color_id () int 110)
+
+; A slide's caption: its size, and where its top left pixel goes; or none.
+(data Cap (NoCap) (CapAt (w int) (h int) (x int) (y int)))
+
+; A slide as it is shown: its slot, -1 for the show's color alone, where its
+; photograph is on the screen, its caption, and how the photograph lies
+; behind that place.
+(data Still (Still (slot int) (at Rect) (cap Cap) (pan Pan)))
+
+; The screen before the first slide: the show's color.
+(def still_none () Still (Still -1 (Rect 0 0 0 0) (NoCap) (PanNone)))
+
+; A fade's opacity t into len, of 4095: ShowOff's fadeOpacity, kept to it.
+(def fade_m ((t int) (len int)) int
+  (if (or (le len 0) (ge t len)) 4095 (div (mul 4095 (max 0 t)) len)))
+
+; How long the transition into a slide lasts, in ms: f, but no longer than
+; the slide, d, if it ends.
+(def fade_len ((f int) (d int)) int (if (gt d 0) (min f d) f))
+
+; When a slide's caption appears, ms into it: after the show's delay, and
+; not before its fade, len, has ended; -1 for never: no delay given, or a
+; slide, d, that ends by then.
+(def cap_at_ms ((delay int) (len int) (d int)) int
+  (let at (max delay len)
+    (if (or (lt delay 0) (and (gt d 0) (le d at))) -1 at)))
+
+; The same for a slide that comes while paused: at once, 0, since stepping
+; through a paused show is reading it; -1 still for a show without captions.
+(def cap_at_key ((delay int) (len int) (d int) (paused bool)) int
+  (if paused (if (lt delay 0) -1 0) (cap_at_ms delay len d)))
+
+; Buffer id over rectangle r, at opacity a, from its first pixel.
+(def layer_at ((id int) (r Rect) (a int)) StackedFine
+  (match r ((Rect x y w h) (StackedFine (Stacked id x y w h a 0 0 w h) -1 -1))))
+
+; Slide s's photograph over rectangle r at opacity a, from a part as large
+; as r, or from its zoom's part, which is shown scaled to r. Filtered if
+; its pan is fine. A zoom stays on whole pixels. When zoom_unity is set and
+; this frame's part is exactly r, the layer is filtered at offsets 0 0.
+; A scaled frame of that zoom stays at -1 -1. Offsets 0 0 are a whole
+; pixel, so the refusal of a scaled layer that starts within a pixel does
+; not apply.
+(def photo_layer ((s Still) (r Rect) (a int)) StackedFine
+  (let (x64 (pan_x (.pan s)) y64 (pan_y (.pan s)) fine (pan_is_fine (.pan s)) sw (pan_sw (.pan s)) sh (pan_sh (.pan s)))
+    (match r ((Rect x y w h)
+      (let unity (and (zoom_unity (.pan s)) (and (eq sw w) (eq sh h)))
+        (StackedFine (Stacked (photo_id (.slot s)) x y w h a (div x64 64) (div y64 64) (if (gt sw 0) sw w) (if (gt sh 0) sh h))
+                     (if fine (mod x64 64) unity 0 -1) (if fine (mod y64 64) unity 0 -1)))))))
+
+; Whether the display is to filter any of ls, and ls without its 64ths, for
+; a display asked for none.
+(def scene_fine ((ls (list StackedFine))) bool
+  (if (is_empty ls) false (ge (.fx (head ls)) 0) true (scene_fine (tail ls))))
+(def scene_whole ((ls (list StackedFine))) (list Stacked)
+  (if (is_empty ls) (nil Stacked) (cons (.layer (head ls)) (scene_whole (tail ls)))))
+
+; Slide s with its pan stopped where it is t ns in, at the nearest frame.
+(def still_at ((s Still) (t int)) Still (let p (pan_at (.pan s) (push_time t)) (.pan s p)))
+
+; Each of rs in the show's color at opacity a, before ls.
+(def color_layers ((rs (list Rect)) (a int) (ls (list StackedFine))) (list StackedFine)
+  (if (is_empty rs) ls (cons (layer_at (color_id) (head rs) a) (color_layers (tail rs) a ls))))
+
+; The slide on, its caption if cap, alone or fading in at opacity m over
+; from. The whole screen of on fades in, its color with it: where from's
+; photograph shows past on's, the color is laid over it at m too, so the
+; two dissolve with no jump as the fade ends. Neither has a caption then.
+(def scene_layers ((on Still) (from (Option Still)) (m int) (cap bool)) (list StackedFine)
+  (match from
+    ((Some o)
+      (let news (cons (photo_layer on (.at on) m) (nil StackedFine))
+        (if (lt (.slot o) 0)
+            news
+            (cons (photo_layer o (.at o) 4095)
+              (color_layers (rects_minus (cons (.at o) (nil Rect)) (cons (.at on) (nil Rect))) m news)))))
+    ((None)
+      (cons (photo_layer on (.at on) 4095)
+        (match (.cap on)
+          ((NoCap) (nil StackedFine))
+          ((CapAt w h x y) (if cap (cons (layer_at (cap_id (.slot on)) (Rect x y w h) 4095) (nil StackedFine)) (nil StackedFine))))))))
+
+; Where a push to a slide takes the one before: its whole way across the
+; screen, in pixels right and down; 0, 0 for a fade.
+(data Push (Push (dx int) (dy int)))
+
+; The push way is, on a screen w by h.
+(def push_of ((way int) (w int) (h int)) Push
+  (if (eq way (way_left)) (Push (sub 0 w) 0) (eq way (way_right)) (Push w 0)
+      (eq way (way_up)) (Push 0 (sub 0 h)) (eq way (way_down)) (Push 0 h) (Push 0 0)))
+
+; Whether u is a push at all, and no fade.
+(def push_is ((u Push)) bool (or (not (eq (.dx u) 0)) (not (eq (.dy u) 0))))
+
+; How far a push has gone of size pixels, t into len, both in one unit:
+; ShowOff's pushOffset, size (3uu - 2uuu) for u = t / len, rounded down. In
+; thirds of a ms it fits 64 bits for 10 s and 8192 pixels.
+(def push_offset ((t int) (len int) (size int)) int
+  (if (or (le len 0) (ge t len)) size (le t 0) 0
+      (div (mul (mul size (mul t t)) (sub (mul 3 len) (mul 2 t))) (mul len (mul len len)))))
+
+; The same along a, its sign kept.
+(def push_along ((t int) (len int) (a int)) int
+  (if (lt a 0) (sub 0 (push_offset t len (sub 0 a))) (push_offset t len a)))
+
+; The time in thirds of a ms of the frame nearest t ns: a frame is 50 of
+; them, so a push goes by even steps though it is asked a little early or
+; late, and a frame missed is made up for.
+(def push_time ((t int)) int (mul 50 (div (add (mul t 60) 500000000) 1000000000)))
+
+; Rectangle r moved by x, y.
+(def rect_by ((r Rect) (x int) (y int)) Rect
+  (match r ((Rect x0 y0 w h) (Rect (add x0 x) (add y0 y) w h))))
+
+; The slide on pushing from off the screen by u, t ns into len ns: both
+; whole screens moved together, edge to edge, with no caption. Past their
+; photographs is the display's background, the show's color.
+(def push_layers ((on Still) (from Still) (u Push) (t int) (len int)) (list StackedFine)
+  (let (k (push_time t)
+        n (div (mul len 3) 1000000)
+        x (push_along k n (.dx u))
+        y (push_along k n (.dy u))
+        news (cons (photo_layer on (rect_by (.at on) (sub x (.dx u)) (sub y (.dy u))) 4095) (nil StackedFine)))
+    (if (lt (.slot from) 0) news
+        (cons (photo_layer from (rect_by (.at from) x y) 4095) news))))
+
+; The buffers ls names that are not photographs, each true, onto m: held by
+; the display until it says release.
+(def held_by ((ls (list StackedFine)) (m (Map int bool))) (Map int bool)
+  (if (is_empty ls) m
+      (let id (.id (.layer (head ls))) (held_by (tail ls) (if (lt id (color_id)) m (map_put m id true))))))
+
+; ls for a display that serves layers alone: each at its place.
+(def scene_placed ((ls (list StackedFine))) (list Placed)
+  (if (is_empty ls) (nil Placed)
+      (let l (.layer (head ls)) (cons (Placed (.id l) (.x l) (.y l) 0) (scene_placed (tail ls))))))

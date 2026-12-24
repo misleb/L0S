@@ -1,0 +1,171 @@
+; browse_test.l0 -- the slideshows screen's handoff, without a display
+; or a file server.
+
+; A page, a catalog and the ports the handoff tests name. No driver is open.
+(def review_env () BEnv
+  (let raw (GridRaw 4 3 120 168 384 216 432 264 (cons "first" (cons "second" (nil (list int)))))
+    (BEnv (NoDisplay "none") 1 2 3 4 5 6 -1
+          (Opts "" 0 0 false false (PansFine) true false "" false)
+          (Catalog 1920 1080 "one" (cons "one" (cons "two" (nil (list int)))) (GridHave raw))
+          raw (grid_of raw) true 7 (nil (list int)) (crc32_table)
+          (array_from (nil Mem) (Mem 0 (IoRegion 0) 0 0))
+          (array_from (nil Mem) (Mem 0 (IoRegion 0) 0 0))
+          (slides_none))))
+
+; A page on the first tile, with a keyboard already known.
+(def review_view () View
+  (View 0 -1 -1 (array_new 2 (slot_new (Mem 0 (IoRegion 0) 0 0)))
+        ((None Read)) (nil bool) 0 0 7 0 -1 "" 0 false 0))
+
+; A read of page, handle and out replies still to come, picture pic.
+(def review_read ((page int) (handle int) (out int) (pic (Option Picture))) Read
+  (Read page 0 handle out (bytes_from_list (nil int)) pic (Stream 2 0 0) 0))
+
+; One end of a file, as the file server tells it.
+(def review_eof () Message
+  (message_new 6 (u32_le 0)))
+
+; A clear is done only once every release came, and a numbered stack
+; told its end. A legacy clear has no end to wait for.
+(def test_clear_done () int
+  (add (check_bool "numbered, no end" (clear_done 7 (nil int) false) false)
+       (add (check_bool "numbered, ended" (clear_done 7 (nil int) true) true)
+            (add (check_bool "legacy" (clear_done -1 (nil int) false) true)
+                 (check_bool "a release missed" (clear_done 7 (cons 401 (nil int)) true) false)))))
+
+; A clear that fails after a choice does not replace that choice.
+; Before any choice it is status 1. A quit stays a quit.
+(def test_clear_keeps_choice () int
+  (let (picked (clear_kept (.status (review_view) 5) "no clear" (nil int))
+        open (clear_kept (review_view) "no clear" (nil int))
+        quit (clear_kept (.why (.status (review_view) 0) "quit asked") "no clear" (nil int))
+        os (clear_kept (.why (.status (review_view) (menu_os)) "Back to Raspberry Pi OS") "no clear" (nil int)))
+    (add (check_int "show picked" (.status (.v picked)) 5)
+         (add (check_int "none yet" (.status (.v open)) 1)
+              (add (check_int "quit stays" (.status (.v quit)) 0)
+                   (add (check_str "quit words" (.why (.v quit)) "quit asked")
+                        (add (check_str "tryboot words" (.why (.v os)) "Back to Raspberry Pi OS")
+                             (check_int "tryboot" (.status (.v os)) (menu_os)))))))))
+
+; A quit stays status 0 when buffers remain. A menu choice stays. Any
+; other end with buffers still held fails.
+(def test_kept_status () int
+  (add (check_int "quit with buffers" (kept_status 0 2) 0)
+       (add (check_int "quit clean" (kept_status 0 0) 0)
+            (add (check_int "restart with buffers" (kept_status (menu_restart) 1) (menu_restart))
+                 (add (check_int "fail with buffers" (kept_status 4 1) 1)
+                      (check_int "fail clean" (kept_status 4 0) 4))))))
+
+; A line is asked only when the console is there and none is waiting, so
+; one reader is not put ahead of the other.
+(def test_line_due () int
+  (add (check_bool "ask" (line_due 5 false) true)
+       (add (check_bool "already waiting" (line_due 5 true) false)
+            (check_bool "no console" (line_due -1 false) false))))
+
+; The keyboard after a show. One the show found is kept. The page's own
+; is kept when the show never looked.
+(def test_key_after () int
+  (add (check_int "found during the show" (key_after 9 (no_keyboard)) 9)
+       (add (check_int "the page's own" (key_after (no_keyboard) 4) 4)
+            (add (check_int "still none" (key_after (no_keyboard) (no_keyboard)) (no_keyboard))
+                 (check_int "listen still open" (key_after (keyboard_asked) (no_keyboard)) (keyboard_asked))))))
+
+; Enter keeps the tile it boxed. A key after it does not move the box.
+(def test_enter_keeps_its_tile () int
+  (let (e (review_env)
+        enter (view_key e (review_view) (message_new 7 (key_notice (KeyEvent 28 1 0 0))))
+        right (view_key e enter (message_new 7 (key_notice (KeyEvent 106 1 0 0)))))
+    (add (check_int "Enter snapshots its tile" (.tile right) 0)
+         (check_int "Enter stands" (.status right) 5))))
+
+; The page's end closes nothing of the next open. A trailing end is not
+; taken as the next file's handle.
+(def test_page_eof_keeps_trailing_replies () int
+  (let (pic (Picture 1920 1080 false 0 (Plane 0 0 0 0 0) (Plane 0 0 0 0 0))
+        first (.load (review_view) (Some (review_read 0 11 2 (Some pic))))
+        done (read_reply (review_env) first (review_eof))
+        next (.load done (Some (review_read 1 -1 1 ((None Picture)))))
+        after (read_reply (review_env) next (review_eof)))
+    (match (.load after)
+      ((None) (check_int "next open still pending" -2 -1))
+      ((Some r) (check_int "next open still pending" (.file r) -1)))))
+
+; ids as words, a space between. Empty when ids is.
+(def ids_said ((ids (list int))) (list int)
+  (unwords (numbers_words ids)))
+
+; What a clear waits for. Nothing before the first stack, and nothing
+; on the way back from a show: the clear asks the display for neither.
+; The page and the gold while the stack is up. A page still leaving
+; is waited for on its own, and with the page and the gold.
+(def test_releases_owed () int
+  (let (before (review_view)
+        back (show_back (review_view) (no_keyboard) false (nil bool))
+        up (.on (.intro (review_view) 1) 0)
+        sb (array_get (.slots back) 1)
+        su (array_get (.slots up) 1)
+        said_before (ids_said (shown_ids before))
+        said_back (ids_said (shown_ids back))
+        said_up (ids_said (shown_ids up))
+        early (view_clear (review_env) before)
+        home (view_clear (review_env) back)
+        leaving (page_put back 1 (.hold sb 3))
+        both (page_put up 1 (.hold su 3)))
+    (match early
+      ((Cleared ve he)
+        (match home
+          ((Cleared vh hh)
+            (add (check_str "before the first stack" said_before "")
+                 (add (check_int "before, still open" (.status ve) -1)
+                      (add (check_bool "before, nothing held" (is_empty he) true)
+                           (add (check_str "back from a show" said_back "")
+                                (add (check_int "back, still open" (.status vh) -1)
+                                     (add (check_bool "back, nothing held" (is_empty hh) true)
+                                          (add (check_str "the stack is up" said_up "401 301 302 303 304")
+                                               (add (check_str "still leaving" (ids_said (shown_ids leaving)) "402")
+                                                    (check_str "page, gold, and one leaving" (ids_said (shown_ids both)) "401 301 302 303 304 402")))))))))))))))
+
+; A remote's OK and Play/Pause play the boxed show, as Enter does.
+(def test_remote_ok_plays () int
+  (let (e (review_env)
+        ok (view_key e (review_view) (message_new 7 (key_notice (KeyEvent 353 1 0 0))))
+        play (view_key e (review_view) (message_new 7 (key_notice (KeyEvent 164 1 0 0)))))
+    (add (check_int "OK plays" (.status ok) 5)
+         (check_int "Play/Pause plays" (.status play) 5))))
+
+; start=selected's first act is Enter on the selected show. Without the
+; option the screen does nothing, and the box stays on that show.
+(def test_browse_first () int
+  (let (ids (cons "alpha" (cons "beta" (nil (list int))))
+        raw (GridRaw 4 3 120 168 384 216 432 264 (cons "p" (cons "q" (nil (list int)))))
+        cat (Catalog 1920 1080 "beta" ids (GridHave raw))
+        e (.cat (review_env) cat)
+        tile (show_at ids (.selected cat) 0)
+        v (.tile (review_view) tile)
+        started (Opts "" 0 0 false false (PansFine) true false "" true)
+        off (act_done e v (browse_first (.o e)))
+        on (act_done (.o e started) v (browse_first started)))
+    (add (check_bool "nothing" (eq (browse_first (.o e)) (ActNone)) true)
+         (add (check_int "still waiting" (.status off) -1)
+              (add (check_str "box on the selected" (show_named ids (.tile off)) "beta")
+                   (add (check_bool "enter" (eq (browse_first started) (ActEnter)) true)
+                        (add (check_int "enter taken" (.status on) 5)
+                             (check_str "enter on the selected" (show_named ids (.tile on)) "beta"))))))))
+
+; A catalog of two shows, and grid.
+(def catalog_with ((grid GridGot)) Catalog
+  (Catalog 1920 1080 "a" (cons "a" (cons "b" (nil (list int)))) grid))
+
+; A good grid opens the slideshows screen. browse=no, a display with no
+; stacks, no grid, and one that cannot be used each play the selected show.
+(def test_browse_why () int
+  (let (on (Opts "/a" 0 0 true false (PansFine) true false "" false)
+        off (.browse on false)
+        good (catalog_with (GridHave (GridRaw 4 3 120 168 384 216 432 264 (cons "p" (nil (list int))))))
+        stack (cons "stack" (nil (list int))))
+    (add (add (check_str "open" (browse_why on good stack) "")
+              (check_str "browse=no" (browse_why off good stack) "selected"))
+         (add (check_str "no stack" (browse_why on good (nil (list int))) "selected")
+              (add (check_str "no grid" (browse_why on (catalog_with (GridOff)) stack) "selected")
+                   (check_str "bad grid" (browse_why on (catalog_with (GridBad "why")) stack) "why"))))))

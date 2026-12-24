@@ -47,8 +47,20 @@ move independently, so several can be active at once.
 | [0069](0069-audio-server.md) An audio server: drivers that only move frames, and one place that mixes | Desktop | active | 6/7 | – | sound.md, devices.md, programs.md, demo.md, pi5.md, testing.md |
 | [0070](0070-screenshots.md) Screenshots as GNOME takes them: the screen, a window, Print Screen, a notice | Desktop | idea | – | – | desktop.md, display.md, programs.md, testing.md |
 | [0071](0071-ssh-client.md) An SSH client: a shell, a command and a file on another machine | Network | active | 8/10 | 0048 (met), 0047 | network.md, programs.md, testing.md |
+| [0075](0075-hid-report-descriptors.md) Keyboards that describe their reports: remotes and media keys | Pi 5 | active | 2/3 | – | devices.md, pi5.md, programs.md, testing.md |
+| [0076](0076-usb-input-holds-up.md) USB input that holds up: a lost answer, and keys on two keyboards | Pi 5 | idea | – | – | devices.md |
+| [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | active | 3/4 | – | sound.md, display.md, pi5.md |
+| [0078](0078-hvs-stacks.md) The Pi 5 places, fades and scales: `showoff` as it is meant to look | Display | active | 2/5 | 0073 (met), 0074 (met) | display.md, slideshow.md, programs.md, pi5.md, testing.md |
+| [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | idea | – | 0078 | display.md, slideshow.md, programs.md, pi5.md |
+
 ## Ready
 
+[0078](0078-hvs-stacks.md), the display driver's side of 0073 on a Pi 5,
+so that `showoff` fades, captions and pans there, is active: a second
+driver, `hvs-show`, run in place of `hvs`, until
+[0079](0079-one-pi5-display-driver.md) makes them one. The planes it
+shows and how it takes a list are in, tested on the host; the driver
+itself, showing photographs in cuts, is next.
 [0060](0060-speech-to-text.md), Whistle in L0, is active: its
 container, tokenizer, front end, stem, encoder and decoder are in,
 checked against the reference rebuilt from `whistle.cact` (the same
@@ -87,6 +99,15 @@ Python) and the connection protocol are in, and `ssh` runs a command
 and a shell, and `scp` copies a file both ways, on QEMU against the
 host's own `sshd` (the `ssh` e2e case); a password to a real server
 from QEMU, then the Pi 5, are next.
+[0075](0075-hid-report-descriptors.md), keyboards that describe their
+reports, is active: `usb-hid` reads a keyboard that is not a boot
+interface by its report descriptor, its consumer keys as Linux's codes,
+and a G20S Pro remote's keys have been seen on a Pi 5; a mouse that is
+not a boot mouse, the remote's own, is next.
+[0077](0077-hdmi-sound-firmware-mode.md), HDMI sound at the firmware's
+own mode, is active: `hvs` turns the clocks on itself, and a Pi 5 on a
+1920x1080 monitor chimed with no blink; a run with a monitor whose mode
+`hvs` sets is next.
 Every
 other goal left is an `idea`, without steps. On
 the display,
@@ -130,6 +151,10 @@ graph LR
   0047[0047 Pi 5 random] --> 0048
   0048 --> 0071[0071 SSH client]
   0047 --> 0071
+  0073[0073 display stacks] --> 0074[0074 slideshow player]
+  0073 --> 0078[0078 Pi 5 stacks]
+  0074 --> 0078
+  0078 --> 0079[0079 one Pi 5 driver]
 ```
 
 ## Done
@@ -185,6 +210,9 @@ graph LR
 | [0056](0056-time-zones.md) Time zones: the clock in UTC, shown in US Pacific time | Desktop | 2026-10-30 |
 | [0058](0058-agent-reach.md) The agent's reach: where a prompt came from, and the desktop, the files and the clock | Agent | 2026-10-31 |
 | [0059](0059-usb-microphone.md) A USB microphone | Pi 5 | 2026-11-01 |
+| [0072](0072-hvs-bring-up.md) `hvs`'s display lists pinned by tests, and its bring-up in a file of its own | Display | 2026-12-23 |
+| [0073](0073-display-stacks.md) The display protocol says what a driver can do, and places, fades and scales | Display | 2026-12-23 |
+| [0074](0074-slideshow-player.md) A slideshow player, with a sample show, on QEMU | Display | 2026-12-23 |
 
 ## Template
 

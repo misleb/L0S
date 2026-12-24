@@ -29,7 +29,7 @@
 ; listening to keyboard and 21 to pointer.
 (def kbd () Hid
   (Hid (ports) 11 3 (cons 20 (nil int)) (cons 21 (nil int))
-       (cons (Board (Keyboards) 7 129 (held_none)) (cons (Board (Mice) 7 130 (held_none)) (nil Board)))
+       (cons (Board (Keyboards) 7 129 (held_none) ((None HidKeys))) (cons (Board (Mice) 7 130 (held_none) ((None HidKeys))) (nil Board)))
        0 (NoRepeat) (nil Message)))
 
 ; A report of device 7's endpoint ep, from the usb server, on its own port.
@@ -47,7 +47,7 @@
 (def boards_text ((h Hid)) (list int)
   (match h ((Hid ps usb pid kls pls bs mods r kept) (boards_line bs))))
 (def boards_line ((bs (list Board))) (list int)
-  (if (is_empty bs) "" (match (head bs) ((Board k d e held) (append (digits d) (append ":" (append (digits e) (append " " (boards_line (tail bs))))))))))
+  (if (is_empty bs) "" (match (head bs) ((Board k d e held keys) (append (digits d) (append ":" (append (digits e) (append " " (boards_line (tail bs))))))))))
 
 (def test_protocols () int
   (add (check_bool "keyboard" (eq (kind_of_protocol 1) (Some (Keyboards))) true)
@@ -142,6 +142,63 @@
             (add (check_bool "another's HID" (eq (kind_of_interface 1133 3 0 0) ((None Kind))) true)
                  (check_bool "audio" (eq (kind_of_interface 1575 1 1 0) ((None Kind))) true)))))
 
+; A HID keyboard that is not a boot interface (protocol 1, subclass 0) is
+; a keyboard whoever made it, 0x4842 the G20S Pro's vendor. A mouse that
+; is not a boot mouse is none.
+(def test_report_keyboard_kind () int
+  (add (check_bool "report keyboard" (eq (kind_of_interface 18498 3 0 1) (Some (Keyboards))) true)
+       (add (check_bool "non-boot mouse" (eq (kind_of_interface 18498 3 0 2) ((None Kind))) true)
+            (check_bool "a reserved subclass" (eq (kind_of_interface 18498 3 2 1) ((None Kind))) true))))
+
+; A keyboard read from its descriptor: report 1 the modifiers' bits, then
+; one usage, and report 2 one consumer usage.
+(def report_keys_new () HidKeys
+  (match (usb_unhex "8501050719e029e7150025017501950881021900296525657508950181008502050c190029ea25ea8100")
+    ((None) (HidKeys (HidMap false (nil HidRep)) (nil HidDown)))
+    ((Some d)
+      (match (hid_parse d 8)
+        ((Ok m) (HidKeys m (nil HidDown)))
+        ((Err why) (HidKeys (HidMap false (nil HidRep)) (nil HidDown)))))))
+
+; kbd with device 7's endpoint 0x83 such a keyboard's.
+(def report_kbd () Hid
+  (.bs (kbd) (cons (Board (Keyboards) 7 131 (held_none) (Some (report_keys_new))) (.bs (kbd)))))
+
+; h after the report of bytes a, b and c from that keyboard.
+(def said ((h Hid) (a int) (b int) (c int)) Hid
+  (on_own h (report_at 131 (cons a (cons b (cons c (nil int)))))))
+
+; Shift and a: the modifiers say shift, and a repeats; let go, neither.
+(def test_report_keyboard_keys () int
+  (let (h (said (report_kbd) 1 2 4) h2 (said h 1 0 0))
+    (add (check_int "left shift" (.mods h) 1)
+         (add (check_int "a repeats" (repeat_code h) 30)
+              (add (check_int "no shift" (.mods h2) 0)
+                   (check_int "no repeat" (repeat_code h2) 0))))))
+
+; What it held is kept from report to report, and its other report's
+; key, mute, does not let a go; nor does a report it has no id for.
+(def test_report_keyboard_kept () int
+  (let h (said (said (report_kbd) 1 0 4) 2 226 0)
+    (add (check_int "mute repeats" (repeat_code h) 113)
+         (add (check_int "no such report" (repeat_code (said h 9 0 0)) 113)
+              (check_int "a held too" (match (board_among (.bs h) 7 131)
+                                         ((Some b) (match (.keys b) ((Some k) (length (hid_let_go k))) ((None) -1)))
+                                         ((None) -2)) 2)))))
+
+; Unplugged with shift and a held: both let go, and its boards forgotten.
+(def test_report_keyboard_unplugged () int
+  (let h (on_own (said (report_kbd) 1 2 4) (message_new 3 (usb_detach_notice 7)))
+    (add (check_int "no shift" (.mods h) 0)
+         (add (check_int "no repeat" (repeat_code h) 0)
+              (check_str "forgotten" (boards_text h) "")))))
+
+; The boot keyboard and the mouse beside it are heard as before.
+(def test_report_keyboard_beside () int
+  (let h (said (report_kbd) 1 0 4)
+    (add (check_int "b, on the boot keyboard" (repeat_code (on_own h (report_msg (keys 5 0)))) 48)
+         (check_int "the mouse" (repeat_code (on_own h (report_at 130 (keys 5 0)))) 30))))
+
 ; A tablet is driven by a driver of mice, served as pointer.
 (def test_tablet_driven () int
   (let h (Hid (HidPorts 10 12 13 (cons (Keyboards) (nil Kind))) 11 3 (nil int) (nil int) (nil Board) 0 (NoRepeat) (nil Message))
@@ -152,7 +209,7 @@
 ; A tablet's report keeps its listeners: under no kernel a send is -3,
 ; a full queue, which listeners_tell keeps.
 (def test_tablet_report () int
-  (let (h (Hid (ports) 11 3 (nil int) (cons 21 (nil int)) (cons (Board (Tablets) 3 129 (held_none)) (nil Board)) 0 (NoRepeat) (nil Message))
+  (let (h (Hid (ports) 11 3 (nil int) (cons 21 (nil int)) (cons (Board (Tablets) 3 129 (held_none) ((None HidKeys))) (nil Board)) 0 (NoRepeat) (nil Message))
         report (cons 0 (cons 0 (cons 64 (cons 0 (cons 64 (cons 1 (nil int)))))))
         m (message_new 3 (usb_report_notice (UsbReport 3 129 report))))
     (check_str "pointer's" (ports_text (.pls (handled_on h 10 m))) "21 ")))

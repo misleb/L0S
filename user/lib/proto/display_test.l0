@@ -51,3 +51,130 @@
 ; No display: frames is refused, saying so.
 (def test_frames_no_display () int
   (check_str "refused" (display_frames (NoDisplay "none here") 5) "none here"))
+
+; ------------------------------------------------------------- abilities
+
+; What abilities_of reads from a reply: the rate, then each ability; or
+; none.
+(def abilities_text ((r (list int))) (list int)
+  (match (abilities_of r)
+    ((Some a) (unwords (cons (digits (.mhz a)) (.can a))))
+    ((None) "none")))
+
+; Every ability, and one this library does not know, is read; and info_of
+; reads the longer reply as it does the shorter.
+(def test_abilities () int
+  (add (check_str "all" (abilities_text "display 1920 1080 scale 1 hz 59940 can stack alpha sparkle") "59940 stack alpha sparkle")
+       (check_str "info_of" (info_text "display 1920 1080 cursor scale 2 hz 59940 can stack alpha") "1920 1080 cursor 2")))
+
+; Today's drivers say none, and an error is no info.
+(def test_abilities_none () int
+  (add (check_str "virtio-gpu" (abilities_text "display 3840 2160 cursor scale 2") "0")
+       (check_str "an error" (abilities_text "error: no screen") "none")))
+
+; Only words after can are abilities, hz is read only before it, and a
+; rate that is no number is 0.
+(def test_abilities_order () int
+  (add (check_str "before can" (abilities_text "display 1280 800 cursor stack hz 60000") "60000")
+       (add (check_str "hz after can" (abilities_text "display 1280 800 can hz 5") "0 hz 5")
+            (check_str "no number" (abilities_text "display 1280 800 hz fast can stack") "0 stack"))))
+
+(def test_can_do () int
+  (let a (Abilities 60000 (split_spaces "stack background"))
+    (add (check_bool "stack" (can_do a "stack") true) (check_bool "alpha" (can_do a "alpha") false))))
+
+; ----------------------------------------------------------------- stack
+
+; A photograph whole, half a pixel on, and over it a caption half seen,
+; not filtered.
+(def photo_layer () Stacked (Stacked 7 0 0 1920 1080 4095 5 0 1920 1080))
+(def caption_layer () Stacked (Stacked 8 100 900 600 80 2048 0 0 600 80))
+(def fine_layers () (list StackedFine)
+  (cons (StackedFine (photo_layer) 32 0) (cons (StackedFine (caption_layer) -1 -1) (nil StackedFine))))
+
+; At scale 2 places and sizes double, and the parts of buffers do not.
+(def test_stack_nums () int
+  (let ls (cons (photo_layer) (cons (caption_layer) (nil Stacked)))
+    (add (check_strs "scale 1" (numbers_words (stack_nums ls 1 (nil int)))
+           (split_spaces "7 0 0 1920 1080 4095 5 0 1920 1080 8 100 900 600 80 2048 0 0 600 80"))
+         (check_strs "scale 2" (numbers_words (stack_nums ls 2 (nil int)))
+           (split_spaces "7 0 0 3840 2160 4095 5 0 1920 1080 8 200 1800 1200 160 2048 0 0 600 80")))))
+
+; A fine stack's two after each layer's ten, the same at scale 2, being of
+; its buffer; and not fine, stack's own numbers.
+(def test_stack_fine_nums () int
+  (add (check_strs "fine" (numbers_words (stack_fine_nums (fine_layers) 2 true (nil int)))
+         (split_spaces "7 0 0 3840 2160 4095 5 0 1920 1080 32 0 8 200 1800 1200 160 2048 0 0 600 80 -1 -1"))
+       (check_strs "not fine" (numbers_words (stack_fine_nums (fine_layers) 1 false (nil int)))
+         (split_spaces "7 0 0 1920 1080 4095 5 0 1920 1080 8 100 900 600 80 2048 0 0 600 80"))))
+
+; A numbered request whole: its name, the port, then the layers.
+(def test_numbered_request () int
+  (let ls (cons (StackedFine (caption_layer) 32 1) (nil StackedFine))
+    (add (check_str "fine" (numbered_request 5 ls 1 true) "stackfinedone 5 8 100 900 600 80 2048 0 0 600 80 32 1")
+         (check_str "not fine" (numbered_request 5 ls 1 false) "stackdone 5 8 100 900 600 80 2048 0 0 600 80"))))
+
+; A numbered stack's reply: its ticket and the last finished, or why not.
+(def ticket_text ((r (list int))) (list int)
+  (match (stack_ticket_of r)
+    ((Ok a) (unwords (numbers_words (cons (.ticket a) (cons (.through a) (nil int))))))
+    ((Err why) why)))
+
+(def test_ticket () int
+  (add (check_str "the first" (ticket_text "stack 1 0") "1 0")
+       (add (check_str "the last" (ticket_text "stack 4294967295 4294967294") "4294967295 4294967294")
+            (check_str "refused" (ticket_text "error: no such buffer") "no such buffer"))))
+
+; Replies with no ticket in them, and tickets no driver should give: none
+; is taken as accepted.
+(def test_ticket_unread () int
+  (add (check_str "ok" (ticket_text "ok") "the display gave no ticket")
+       (add (check_str "0" (ticket_text "stack 0 0") "the display gave a ticket out of order")
+            (check_str "finished already" (ticket_text "stack 5 5") "the display gave a ticket out of order"))))
+
+(def test_ticket_unread_words () int
+  (add (check_str "one number" (ticket_text "stack 5") "the display said stack 5")
+       (add (check_str "a word" (ticket_text "stack five 0") "the display said stack five 0")
+            (check_str "past a u32" (ticket_text "stack 4294967296 0") "the display gave a ticket out of order"))))
+
+; The notice stk, pid 7, ticket 258, its u32s least byte first: read by
+; that client, and by no other; and a frame's notice is none.
+(def stk_notice () Message
+  (message_new 3 (append "stk" (cons 7 (cons 0 (cons 0 (cons 0 (cons 2 (cons 1 (cons 0 (cons 0 (nil int))))))))))))
+
+(def test_stack_done () int
+  (add (check_int "its own" (display_stack_done_of (stk_notice) 7) 258)
+       (add (check_int "another's" (display_stack_done_of (stk_notice) 8) -1)
+            (check_int "a frame" (display_stack_done_of (message_new 3 (shown_notice 12)) 7) -1))))
+
+; With no display each is refused, saying so.
+(def test_stack_no_display () int
+  (let d (NoDisplay "none here")
+    (add (check_str "stack" (display_stack d (nil Stacked)) "none here")
+         (add (check_str "fine" (display_stack_fine d (fine_layers)) "none here")
+              (check_str "numbered" (match (display_stack_numbered d 5 (fine_layers) true) ((Ok a) "accepted") ((Err why) why)) "none here")))))
+
+; A caption's buffer of 600 by 80, its rows 640 apart, in 50 pages at
+; 4096 in the driver, and a background of three different parts.
+(def test_ground_requests () int
+  (add (check_str "premult" (premult_request 8 600 80 640 4096 50) "premult 8 600 80 4096 50 640")
+       (check_str "background" (background_request 1 20 255) "background 1 20 255")))
+
+(def test_ground_no_display () int
+  (let d (NoDisplay "none here")
+    (add (check_str "background" (display_background d 0 0 0) "none here")
+         (check_str "premult" (display_premult_at d 1 2 2 2 4096 1) "none here"))))
+
+; ------------------------------------------------------------------ nv12
+
+; A 1080p photograph with no gaps, in 760 pages, its chroma after 1920 x
+; 1080 bytes of luma.
+(def photo_nv12 () Nv12Buffer (Nv12Buffer 7 1920 1080 268435456 760 1920 1920 2073600))
+
+; The request names the pages where the driver has them.
+(def test_nv12_request () int
+  (check_str "request" (nv12_request (photo_nv12) 4096) "nv12 7 1920 1080 4096 760 1920 1920 2073600 709 full"))
+
+; Under an operating system the pages cannot be shared, which comes first.
+(def test_nv12_no_display () int
+  (check_str "none" (display_nv12 (NoDisplay "none here") (photo_nv12)) "cannot share a buffer with the display: no such process"))

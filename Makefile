@@ -33,6 +33,10 @@
 #                    build/system.uuid
 #   make demo-system the demo booted from build/system.img's System,
 #                    made anew
+#   make showoff     boot the slideshow player, /bin/showoff, in place of
+#                    the desktop, with a sample show of color bars that
+#                    tools/mkshow makes, on the disk build/showoff.img;
+#                    it needs python3 beside what make demo does
 #   make boot ETC=tests/e2e/hello/etc   boot every program with that etc
 #   make pi5-card    build/pi5-card: the kernel built for the Raspberry
 #                    Pi 5, every program with pi5/etc, its device trees,
@@ -347,6 +351,11 @@ GPTLIB  := user/lib/format/gpt.l0
 MBRLIB  := user/lib/format/mbr.l0
 PARTS   := $(UUIDLIB) $(CRC32) $(GPTLIB) $(MBRLIB)
 
+# A slideshow's files, for showoff (spec/slideshow.md): raw images, and
+# the JSON that says which are shown, for how long, and how.
+RAWIMAGE   := $(CRC32) user/lib/format/rawimage.l0
+SHOWBUNDLE := $(JSON) user/lib/format/showbundle.l0 user/lib/format/showextras.l0
+
 # SHA-256, which the Pi 5's bootloader checks its updates by.
 
 # Installing L0S from a release the host's proxy serves (roadmap 0027):
@@ -428,6 +437,7 @@ LIBS_init       := $(PATHS)
 LIBS_boot       := $(PATHS)
 LIBS_install    := $(RELEASE) $(BOOTLOADER)
 LIBS_draw       := $(RENDER) $(WMLIB) $(UI_CORE)
+LIBS_showoff    := $(RECT) $(DISPLAY) $(FSLIB) $(UUIDLIB) $(MAILBOX) $(RAWIMAGE) $(SHOWBUNDLE)
 LIBS_windows    := $(RECT) $(WMLIB)
 LIBS_snip       := $(RECT) $(WMLIB) $(CLOCK) $(PATHS) $(CRC32) $(PNG)
 LIBS_open       := $(RECT) $(WMLIB)
@@ -510,7 +520,7 @@ PROG_DOC_SRCS := $(foreach p,$(PROGRAMS),$(SRCS_$(p))) kernel/asm.l0 \
 # to ask for it: the only ones that may still lack it, as make check says.
 DOC_GAPS := tools/l0sdoc/undocumented.txt
 
-.PHONY: FORCE all check fmt test check-each test-each test-virt test-virt-heap e2e app-libs images root release-apps initramfs screen-initramfs usb-initramfs screenshot-initramfs vt-initramfs disks-initramfs launcher-install-initramfs installer-initramfs agent-screen-initramfs boot demo demo-system sysdisk clean sample doc doc-prune metrics mcp proxy proxy-run release agent-etc ssh-etc icon-sheet graph graph-hook preview
+.PHONY: FORCE all check fmt test check-each test-each test-virt test-virt-heap e2e app-libs images root release-apps initramfs screen-initramfs usb-initramfs screenshot-initramfs vt-initramfs disks-initramfs launcher-install-initramfs installer-initramfs agent-screen-initramfs showoff-initramfs boot demo showoff demo-system sysdisk clean sample doc doc-prune metrics mcp proxy proxy-run release agent-etc ssh-etc icon-sheet graph graph-hook preview
 
 all: check test test-virt e2e
 
@@ -536,8 +546,8 @@ endef
 l0_check = $(eval $(call L0_CHECK,$(1)))
 
 # The files host tests read beside their sources: fonts, the apps'
-# bundles, and the sample archive.
-TEST_DATA := $(wildcard fonts/*) $(wildcard user/apps/*/*.app/*)
+# bundles, the slideshows showoff's open, and the sample archive.
+TEST_DATA := $(wildcard fonts/*) $(wildcard user/apps/*/*.app/*) $(wildcard tests/showoff/two-shows/*.json tests/showoff/two-shows/*/*/*.json)
 
 # $(call l0_test,FILES): l0 test of FILES, the last a test file.
 define L0_TEST
@@ -720,6 +730,9 @@ $(call l0_test,$(BASE) $(PCM) user/lib/format/pcm_test.l0)
 $(call l0_test,$(BASE) $(XML) user/lib/format/xml_test.l0)
 $(call l0_test,$(BASE) $(JSON) user/lib/format/json_test.l0)
 $(call l0_test,$(BASE) $(NTPLIB) user/lib/format/ntp_test.l0)
+$(call l0_test,$(BASE) $(RAWIMAGE) user/lib/format/rawimage_test.l0)
+$(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showbundle_test.l0)
+$(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showextras_test.l0)
 $(call l0_test,$(BASE) $(SSE) user/lib/format/sse_test.l0)
 $(call l0_test,$(BASE) $(HTTPMSG) user/lib/format/http_test.l0)
 $(foreach t,$(UI_TESTS),$(call l0_test,$(ULIB) $(RENDER) $(UI_CORE) $(UI_TESTING) user/lib/ui/$(t)_test.l0))
@@ -1217,15 +1230,29 @@ launcher-install-initramfs: images root $(ETC_DEPS)
 	$(call stage_etc,$(BUILD)/launcher-install-etc)
 	tools/mkinitramfs $(BUILD)/launcher-install.cpio $(BUILD)/launcher-install-etc $(ROOT)
 
+# The sample show tools/mkshow makes, on a disk with an MBR and one FAT32
+# volume, media, as a card written on a Mac is: what make showoff plays,
+# and tests/showoff.sh a copy of.
+$(BUILD)/showoff.img: tools/mkshow tools/mkdisk $(BUILD)/mkfs
+	rm -rf $(BUILD)/showoff-files && tools/mkshow $(BUILD)/showoff-files
+	cd $(BUILD)/showoff-files && find . | LC_ALL=C sort | bsdtar -n --format newc -cf ../showoff-files.cpio -T -
+	tools/mkdisk $@ 71680 mbr media:2048:67584:fat32=$(BUILD)/showoff-files.cpio > /dev/null
+
+# What make showoff and tests/showoff.sh boot: every program, with an
+# inittab that starts the player and its drivers, and no compositor.
+showoff-initramfs: images root
+	tools/mkinitramfs $(BUILD)/showoff.cpio demo/showoff/etc $(ROOT)
+	tools/mkinitramfs $(BUILD)/showoff-test.cpio tests/showoff/etc $(ROOT)
+
 # The boot cases, then the screen tests, each E2E_JOBS at once (half
 # this machine's CPUs unless set; E2E_JOBS=1 runs one at a time). mkfs
 # is built first, as the tests that make disks would each build it, and
 # the chime, which usbaudio's cases play. The screen tests are listed
 # longest first, so the last to start are short.
 SCREEN_TESTS := vt files launch responsive disks-create resize status-menu screenshot procmon disks launcher launcher-install \
-                installer agent fontview partitions usb fat hidpi widgets keyboard gpu-screen todo
+                installer agent showoff fontview partitions usb fat hidpi widgets keyboard gpu-screen todo
 
-e2e: images root initramfs screen-initramfs screenshot-initramfs usb-initramfs vt-initramfs disks-initramfs launcher-install-initramfs installer-initramfs agent-screen-initramfs $(BUILD)/mkfs $(CHIME) $(PROXY_VENV)/.installed
+e2e: images root initramfs screen-initramfs screenshot-initramfs usb-initramfs vt-initramfs disks-initramfs launcher-install-initramfs installer-initramfs agent-screen-initramfs showoff-initramfs $(BUILD)/showoff.img $(BUILD)/mkfs $(CHIME) $(PROXY_VENV)/.installed
 	tests/e2e.sh
 	tests/screens.sh $(SCREEN_TESTS)
 
@@ -1259,6 +1286,14 @@ demo: initramfs $(DISK) $(SD)
 	@echo "Booting L0S. Type help; exit stops the system, Ctrl-A x quits QEMU."
 	@GPU=$(GPU) QEMU_INPUT=usb QEMU_USB="tablet $(QEMU_USB)" QEMU_DISPLAY=$(QEMU_DISPLAY) QEMU_GPU=$(GPU_OPTS) QEMU_DISK=$(DISK) QEMU_SD=$(SD) QEMU_NET=$(NET) QEMU_APPEND="$(if $(ROOT_UUID),root=$(ROOT_UUID))" \
 	  tools/qemu-boot.sh $(BUILD)/initramfs.cpio; echo "L0S stopped, status $$?"
+
+# The slideshow player (spec/slideshow.md) in place of the desktop, with
+# the sample show. The plain virtio-gpu, whatever GPU says: the player
+# draws no 3D.
+showoff: showoff-initramfs $(BUILD)/showoff.img
+	@echo "Playing the sample show. In QEMU's window: Right, Left, Space, Esc for the menu, Q to end; here: next, prev, pause, quit."
+	@GPU=2d QEMU_DISPLAY=$(QEMU_DISPLAY) QEMU_GPU=xres=1920,yres=1080 QEMU_DISK=$(BUILD)/showoff.img \
+	  tools/qemu-boot.sh $(BUILD)/showoff.cpio; echo "L0S stopped, status $$?"
 
 # The Pi 5 as demo is QEMU: build its TFTP root without the display
 # driver and the sound driver after it (PI5_SHELL_NO), check that dnsmasq serves it, and open

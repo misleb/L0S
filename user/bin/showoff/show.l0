@@ -1,0 +1,105 @@
+; show.l0 -- one show set up to play: its ports, or the slideshows
+; screen's, the display told its background and asked for its notices, the
+; keyboard and the serial line found, and then player.l0's loop until it
+; ends. The slide sets are borrowed (buffers.l0): a show makes none.
+
+; The ports a show uses, and what the page already has outstanding.
+; A note below 0 means the show makes its own ports; else they are the
+; page's, which goes on using them when the show ends.
+(data ShowIn
+  (ShowIn (note int) (keys int) (line int) (alarm int) (rd int) (con int)
+          (keypid int) (line_held bool) (stale (list bool))))
+
+; How a show ended: its status, the keyboard it knows, whether a serial
+; read is still waiting, and the file replies still to come.
+(data ShowOut (ShowOut (status int) (keypid int) (line_held bool) (stale (list bool))))
+
+; A show that makes its own ports. Nothing is outstanding.
+(def show_in_new () ShowIn
+  (ShowIn -1 -1 -1 -1 -1 -1 (no_keyboard) false (nil bool)))
+
+; in's end, at status, with the outstanding read and replies unchanged.
+(def show_out ((status int) (in ShowIn)) ShowOut
+  (ShowOut status (.keypid in) (.line_held in) (.stale in)))
+
+; The show could not start. Said, and in's outstanding read left as it was.
+(def show_fail ((in ShowIn) (why (list int))) ShowOut
+  (let z (failed_start why) (show_out 1 in)))
+
+; The show b played on the sets. It paints the color and borrows the
+; sets. It makes, shares and frees nothing. Pans go by whole pixels on a
+; display that does not list fine. in's ports are used when it has them.
+(def player_show ((o0 Opts) (b Bundle) (id (list int)) (d Display) (can (list (list int))) (slides SlideSets) (in ShowIn)) ShowOut
+  (let (note (if (ge (.note in) 0) (.note in) (port_new))
+        o (if (any_eq "fine" can) o0 (.pans o0 (PansWhole)))
+        bg (.background b)
+        frames (display_frames d note)
+        yuv (any_eq "yuv" can)
+        fades (and (any_eq "stack" can) (any_eq "alpha" can))
+        resize (any_eq "resize" can)
+        stack_client (if (and fades (any_eq "stackdone" can)) (l0s_pid) -1)
+        back (if (and (is_empty frames) (any_eq "background" can)) (player_background d note bg (lt stack_client 0)) "")
+        x0 (extras_open (.dir o) id (length (.assets b)) (.width b) (.height b) resize)
+        x (if (and yuv fades) x0 (extras_still x0))
+        col (if (or (not fades) (not (and (is_empty frames) (is_empty back)))) "" (color_paint d (.color slides) (.width b) (.height b) bg)))
+    (if (not (is_empty frames)) (show_fail in (append "frames refused: " frames))
+        (not (is_empty back)) (show_fail in (append "the background refused: " back))
+        (not (is_empty col)) (show_fail in (append "the color's buffer refused: " col))
+        (player_ports o b d note yuv fades x slides stack_client in))))
+
+; Finish the legacy background change before asking for the first screen.
+; Its legacy frame notice could otherwise be mistaken for that screen's.
+(def player_background ((d Display) (note int) (bg int) (legacy bool)) (list int)
+  (let why (display_background d (div bg 65536) (mod (div bg 256) 256) (mod bg 256))
+    (if (or (not legacy) (not (is_empty why))) why
+        (not (eq (alarm_at note (add (clock_ns) (told_ns))) 0)) "no background alarm could be set"
+        (player_background_wait note (display_pid d)))))
+
+; Wait for the legacy background's frame or the alarm, with no screen asked.
+(def player_background_wait ((note int) (pid int)) (list int)
+  (let m (port_receive note)
+    (if (or (eq m (RecvFailed)) (is_alarm_notice m)) "the display told no frame for 2 s"
+        (and (eq (message_from m) pid) (ge (display_frame_of m) 0)) ""
+        (player_background_wait note pid))))
+
+; The keys, the serial line, the alarm and the file server's replies joined
+; to the display's notices, and the show played. A page's ports are used
+; as they stand. Keys queued before the show reads are dropped. A serial
+; read the page already asked is not asked again. A start that fails
+; leaves the sets for the player to give back.
+(def player_ports ((o Opts) (b Bundle) (d Display) (note int) (yuv bool) (fades bool) (x Extras) (slides SlideSets) (stack_client int) (in ShowIn)) ShowOut
+  (let (shared (ge (.note in) 0)
+        keys (if shared (.keys in) (port_new))
+        line (if shared (.line in) (port_new))
+        alarm (if shared (.alarm in) (port_new))
+        kp (if shared (.keypid in) (listen_pid_of (keyboard_listen keys)))
+        con (if shared (.con in) (if (.serial o) (match (name_wait "console" 1000000000) ((Found c) c) ((NotFound) -1)) -1))
+        rd (if shared (.rd in) (port_new))
+        fsp (fs_path_port (.dir o))
+        e (Env d note keys line alarm rd fsp con yuv fades (.width b) (.height b) b (length (.assets b)) x o slides (crc32_table) stack_client)
+        set (port_setting_why (port_set (cons note (cons keys (cons line (cons alarm (cons rd (nil int))))))))
+        z (told (cons "show: " (cons (digits (.n e)) (cons " slides at " (cons (size_text (.w e) (.h e))
+            (cons (if (.loop b) ", looping" ", once")
+            (cons (if yuv ", NV12 by the display" ", NV12 converted here")
+            (cons (if (lt kp 0) ", no keyboard" ", a keyboard")
+            (cons (if fades ", fades, pushes and captions by the display" ", cuts alone, with no captions")
+            (cons (if (gt (pushes_from x 0) 0) (append ", slides pushed to: " (digits (pushes_from x 0))) "")
+            (cons (if (gt (pans_from x 0) 0) (append ", slides that pan: " (append (digits (pans_from x 0)) (pans_said (.pans o)))) "") (nil (list int)))))))))))))
+        z2 (if (and shared (ge kp 0)) (keys_drained keys) 0)
+        p0 (.stale (.line_held (.keypid (play_new) kp) (.line_held in)) (.stale in)))
+    (if (not (is_empty set)) (show_fail in set)
+        (eq fsp 0) (show_fail in (append "no file server for " (.dir o)))
+        (player_ended e (play e (line_arm e p0))))))
+
+; How the show's pans go, to be said.
+(def pans_said ((how Pans)) (list int)
+  (match how ((PansFine) ", by 64ths of a pixel") ((PansWhole) ", by whole pixels") ((PansCompare) ", by whole pixels and by 64ths in turn")))
+
+; p with a line asked when none is waiting and the console is there.
+(def line_arm ((e Env) (p Play)) Play
+  (if (not (line_due (.con e) (.line_held p))) p
+      (match (port_send (.con e) (request (.line e) "r"))
+        ((Sent) (.line_held p true))
+        ((SendNoPort) p)
+        ((SendFull) p)
+        ((SendTooBig) p))))

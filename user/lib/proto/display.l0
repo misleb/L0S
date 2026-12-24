@@ -56,8 +56,51 @@
 ;                           off the screen or past the buffer, or a
 ;                           buffer in the layers
 ;
+; A driver that can place, fade and scale says so in info, after the
+; scale: hz MHZ, the mode's rate in millihertz, 0 if it does not know it,
+; then can and a word for each thing it can do: stack, alpha, resize,
+; fine, stackdone, background, yuv. A driver that says nothing of them
+; refuses their requests, as any it does not know. No driver here says
+; any yet. spec/display.md has what each must refuse.
+;
+;   stack ID X Y W H A SX SY SW SH ...
+;                           the screen, bottom first, as layers says it:
+;                           the part SX SY SW SH of each buffer, in its
+;                           own pixels, in the screen's rectangle X Y W
+;                           H, at opacity A, 0, nothing shown, to 4095,
+;                           the layer whole. Other opacities are for a
+;                           driver that lists alpha, and a part that is
+;                           not W by H for one that lists resize
+;   stackfine ID X Y W H A SX SY SW SH FX FY ...
+;                           stack, each part starting FX and FY 64ths of
+;                           a pixel past SX SY, 0 to 63, its pixels made
+;                           between the buffer's by a filter; or -1 -1,
+;                           not filtered, as stack shows it. For a driver
+;                           that lists fine
+;   stackdone PORT ...      stack, and stackfine, numbered, for a driver
+;   stackfinedone PORT ...  that lists stackdone: the reply is stack N
+;                           DONE, this screen's ticket and the last
+;                           finished before it, and PORT is told stk PID
+;                           N, the tag and two u32s, once ticket N of the
+;                           client PID, and each before it, has been
+;                           shown or passed over for a later one
+;   premult ID W H VA N S   a buffer whose pixels' fourth bytes are their
+;                           alpha, 0 to 255, their colors already
+;                           multiplied by it, which a stack blends. For a
+;                           driver that lists alpha
+;   background R G B        the color under every layer, each part 0 to
+;                           255. For a driver that lists background
+;   nv12 ID W H VA N YS CS COFF 709 full
+;                           a buffer of a picture in YUV 4:2:0, BT.709,
+;                           every byte's range: its luma a byte a pixel,
+;                           rows YS bytes apart, its chroma a Cb and a Cr
+;                           byte for each two by two, rows CS apart, from
+;                           byte COFF of the N pages. For a driver that
+;                           lists yuv
+;
 ; Each is a request (l0s.l0), its words separated by spaces; the reply is
-; ok, or display W H cursor scale S for info, or error: WHY. A rectangle
+; ok, or display W H cursor scale S for info, or stack N DONE for a
+; numbered stack, or error: WHY. A rectangle
 ; is rect.l0's Rect. Linked into the programs that talk to a display, by
 ; the Makefile's LIBS_ lists, with rect.l0.
 ;
@@ -75,6 +118,10 @@
 ; What info says: the screen's width and height, whether the driver has
 ; a cursor of its own, and the scale.
 (data DisplayInfo (DisplayInfo (w int) (h int) (cursor bool) (scale int)))
+
+; What info says beyond DisplayInfo: the mode's rate in millihertz, 0 if
+; the driver says none, and the words of what it can do.
+(data Abilities (Abilities (mhz int) (can (list (list int)))))
 
 ; The display, once its driver has registered, within 5 seconds; or why
 ; not.
@@ -138,6 +185,33 @@
       (and (eq (head ws) "scale") (not (is_empty (tail ws)))) (if (eq (head (tail ws)) "2") 2 1)
       (info_scale (tail ws))))
 
+; info's reply read for what the driver can do: the number after hz and
+; the words after can; or none if it is not info's reply.
+(def abilities_of ((r (list int))) (Option Abilities)
+  (let ws (split_spaces r)
+    (if (and (ge (length ws) 3) (eq (head ws) "display"))
+        (Some (Abilities (info_rate ws) (words_after ws "can")))
+        ((None Abilities)))))
+
+; The number after hz in info's words, before any can; 0 if there is
+; none.
+(def info_rate ((ws (list (list int)))) int
+  (if (or (is_empty ws) (eq (head ws) "can")) 0
+      (and (eq (head ws) "hz") (not (is_empty (tail ws)))) (match (word_number (head (tail ws))) ((Some n) n) ((None) 0))
+      (info_rate (tail ws))))
+
+; The words of ws after the first k, or none if it is not there.
+(def words_after ((ws (list (list int))) (k (list int))) (list (list int))
+  (if (is_empty ws) ws (eq (head ws) k) (tail ws) (words_after (tail ws) k)))
+
+; Whether a says the driver can do w.
+(def can_do ((a Abilities) (w (list int))) bool (any_eq w (.can a)))
+
+; info asked for what the driver can do; none if it does not answer. d
+; is as it was: display_info's, asked first, has the scale and the pid.
+(def display_abilities ((d Display)) (Option Abilities)
+  (match (display_ask d "info") ((Reply d2 r) (abilities_of r))))
+
 ; The pid the driver runs as, 0 before its first reply.
 (def display_pid ((d Display)) int
   (match d ((Display port rp pid s) pid) ((NoDisplay why) 0)))
@@ -171,6 +245,15 @@
 (def display_buffer_at ((d Display) (id int) (w int) (h int) (sd int) (there int) (n int)) (list int)
   (match (display_ask d (request_of "buffer" (cons id (cons w (cons h (cons there (cons n (cons sd (nil int)))))))))
     ((Reply d2 r) (reply_error r))))
+
+; display_buffer_at for pixels that have alpha, their colors already
+; multiplied by it, for a stack to blend. For a driver that lists alpha.
+(def display_premult_at ((d Display) (id int) (w int) (h int) (sd int) (there int) (n int)) (list int)
+  (match (display_ask d (premult_request id w h sd there n)) ((Reply d2 r) (reply_error r))))
+
+; display_premult_at's request.
+(def premult_request ((id int) (w int) (h int) (sd int) (there int) (n int)) (list int)
+  (request_of "premult" (cons id (cons w (cons h (cons there (cons n (cons sd (nil int)))))))))
 
 ; Buffer id dropped by the driver: empty, or why not.
 (def display_forget ((d Display) (id int)) (list int)
@@ -255,3 +338,111 @@
 (def display_move ((d Display) (x int) (y int)) (list int)
   (let s (display_scale d)
     (match (display_ask d (request_of "move" (cons (mul x s) (cons (mul y s) (nil int))))) ((Reply d2 r) (reply_error r)))))
+
+; ----------------------------------------------------------------- stack
+
+; A layer of a stack: a buffer's id, where it goes on the desktop and how
+; large, its opacity, 0 to 4095, and the part of the buffer it shows, in
+; the buffer's own pixels.
+(data Stacked (Stacked (id int) (x int) (y int) (w int) (h int) (a int) (sx int) (sy int) (sw int) (sh int)))
+
+; A layer of a fine stack: a stack's, and how far into its part's first
+; pixel it starts, across and down, in 64ths of a pixel, 0 to 63, shown
+; through a filter; or -1 and -1, its pixels exactly.
+(data StackedFine (StackedFine (layer Stacked) (fx int) (fy int)))
+
+; A numbered stack accepted: its ticket, and the last ticket finished
+; before it, 0 if none.
+(data StackAccepted (StackAccepted (ticket int) (through int)))
+
+; One layer's ten numbers, its place and size made the screen's at scale
+; s, its part of its buffer as it is.
+(def stacked_nums ((l Stacked) (s int)) (list int)
+  (match l
+    ((Stacked id x y w h a sx sy sw sh)
+      (cons id (cons (mul x s) (cons (mul y s) (cons (mul w s) (cons (mul h s) (cons a (cons sx (cons sy (cons sw (cons sh (nil int))))))))))))))
+
+; stack's numbers for ls at scale s, after the reversed acc.
+(def stack_nums ((ls (list Stacked)) (s int) (acc (list int))) (list int)
+  (if (is_empty ls)
+      (rev acc)
+      (stack_nums (tail ls) s (rev_onto (stacked_nums (head ls) s) acc))))
+
+; stackfine's numbers for ls at scale s, twelve a layer, or if not fine
+; stack's ten, after the reversed acc.
+(def stack_fine_nums ((ls (list StackedFine)) (s int) (fine bool) (acc (list int))) (list int)
+  (if (is_empty ls)
+      (rev acc)
+      (let (l (head ls) ns (rev_onto (stacked_nums (.layer l) s) acc))
+        (stack_fine_nums (tail ls) s fine (if fine (cons (.fy l) (cons (.fx l) ns)) ns)))))
+
+; The screen made of the layers ls, bottom first: empty, or why not. For
+; a driver that lists stack.
+(def display_stack ((d Display) (ls (list Stacked))) (list int)
+  (match (display_ask d (request_of "stack" (stack_nums ls (display_scale d) (nil int)))) ((Reply d2 r) (reply_error r))))
+
+; display_stack, each layer starting within a pixel of its buffer: empty,
+; or why not. For a driver that lists fine.
+(def display_stack_fine ((d Display) (ls (list StackedFine))) (list int)
+  (match (display_ask d (request_of "stackfine" (stack_fine_nums ls (display_scale d) true (nil int)))) ((Reply d2 r) (reply_error r))))
+
+; display_stack_fine, or if not fine display_stack, each layer's fx and fy
+; then left out, numbered: its ticket, or why not. That it is accepted is
+; not that it is shown, which port is told (display_stack_done_of). For a
+; driver that lists stackdone.
+(def display_stack_numbered ((d Display) (port int) (ls (list StackedFine)) (fine bool)) (Result StackAccepted (list int))
+  (match (display_ask d (numbered_request port ls (display_scale d) fine)) ((Reply d2 r) (stack_ticket_of r))))
+
+; The numbered stack's request, its notices to port, at scale s.
+(def numbered_request ((port int) (ls (list StackedFine)) (s int) (fine bool)) (list int)
+  (request_of (if fine "stackfinedone" "stackdone") (cons port (stack_fine_nums ls s fine (nil int)))))
+
+; A numbered stack's reply read: stack N DONE, N a u32 from 1 and DONE
+; below it; or why it was refused, or cannot be read.
+(def stack_ticket_of ((r (list int))) (Result StackAccepted (list int))
+  (let (ws (split_spaces r)
+        ns (if (and (eq (length ws) 3) (eq (head ws) "stack")) (word_numbers (tail ws)) ((None (list int))))
+        why (reply_error r))
+    (match ns
+      ((None) ((Err StackAccepted (list int)) (if (is_empty why) "the display gave no ticket" why)))
+      ((Some two)
+        (let (n (head two) through (nth two 1))
+          (if (and (and (ge n 1) (le n 4294967295)) (and (ge through 0) (lt through n)))
+              ((Ok StackAccepted (list int)) (StackAccepted n through))
+              ((Err StackAccepted (list int)) "the display gave a ticket out of order")))))))
+
+; The ticket m, a message from the display, says is finished for the
+; client pid, and each before it, or -1 if it says none.
+(def display_stack_done_of ((m Message) (pid int)) int
+  (match (tagged_u32s m "stk" 2)
+    ((None) -1)
+    ((Some ns) (if (eq (head ns) pid) (nth ns 1) -1))))
+
+; The color under every layer, red, green and blue, each 0 to 255: empty,
+; or why not. For a driver that lists background.
+(def display_background ((d Display) (r int) (g int) (b int)) (list int)
+  (match (display_ask d (background_request r g b)) ((Reply d2 x) (reply_error x))))
+
+; display_background's request.
+(def background_request ((r int) (g int) (b int)) (list int)
+  (request_of "background" (cons r (cons g (cons b (nil int))))))
+
+; ------------------------------------------------------------------ nv12
+
+; An NV12 picture's buffer as a client gives it: its id, its width and
+; height in pixels, the n pages at va in this process it is in, its
+; luma's and chroma's row pitches in bytes, and the byte of those pages
+; its chroma starts at.
+(data Nv12Buffer (Nv12Buffer (id int) (w int) (h int) (va int) (n int) (ys int) (cs int) (coff int)))
+
+; The nv12 request for buffer b, its pages at there in the driver.
+(def nv12_request ((b Nv12Buffer) (there int)) (list int)
+  (append (request_of "nv12" (cons (.id b) (cons (.w b) (cons (.h b) (cons there (cons (.n b) (cons (.ys b) (cons (.cs b) (cons (.coff b) (nil int)))))))))) " 709 full"))
+
+; Buffer b's pages shared with the driver and b given to it: empty, or
+; why not. For a driver that lists yuv: the pages stay shared with one
+; that refuses it.
+(def display_nv12 ((d Display) (b Nv12Buffer)) (list int)
+  (match (shm_share_to (.va b) (.n b) (display_pid d) "the display")
+    ((Err why) why)
+    ((Ok there) (match (display_ask d (nv12_request b there)) ((Reply d2 r) (reply_error r))))))

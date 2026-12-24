@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+# mkshow DIR -- makes the sample slideshow make showoff plays, a show
+# bundle as spec/slideshow.md has it, in DIR/showoff: one show, bars, of
+# eight slides of color bars for a 1920x1080 screen, no photograph of
+# anything. Five can be shown:
+#
+#   1  1920x1080  NV12    waits for a key; a caption, bottom center
+#   2  1486x1080  NV12    its caption's file is damaged, and left out
+#   3  1001x777   packed  cut to, not faded
+#   5  790x1080   NV12    a caption that runs past the screen's edge
+#   8  1920x942   NV12    faded in over 1.2 s
+#
+# and three are damaged on purpose, so that the player must refuse them:
+#
+#   4  1440x1080  its last byte changed, so its chroma's CRC is wrong
+#   6  1920x816   its last 100 bytes missing
+#   7  64x64      a byte too many
+#
+# The same bytes every time. DIR is made if it is not there; a file of
+# the bundle that is there is written over. It needs nothing but Python.
+import hashlib
+import json
+import os
+import struct
+import sys
+import zlib
+
+
+def sealed(magic, numbers):
+    """A raw image's header: its magic, its numbers and its CRC."""
+    head = magic + struct.pack("<%dI" % len(numbers), *numbers)
+    return head + struct.pack("<I", zlib.crc32(head))
+
+
+def planar(w, h, seed):
+    """An NV12 image: eight bars of luma across, one chroma pair for all."""
+    y = bytes((x * 8 // w * 30 + seed) & 255 for x in range(w)) * h
+    c = bytes((128 + seed * 9 % 60, 128 - seed * 7 % 60)) * (w // 2 * (h // 2))
+    return sealed(b"GL0WRAW2", [96, w, h, 1, 1, 709, 1, 1, 1,
+                                96, w, h, w, len(y), zlib.crc32(y),
+                                96 + len(y), w // 2, h // 2, w, len(c), zlib.crc32(c)]) + y + c
+
+
+def packed(w, h, row, form):
+    """A packed image of h rows, each row: form 1 is a photograph, 3 a caption."""
+    px = row * h
+    crc = zlib.crc32(px)
+    return sealed(b"GL0WRAW1", [48, w, h, w * 4, form, 1, len(px), crc, crc]) + px
+
+
+def ramp(w, h, seed):
+    """A packed photograph: blue rising across, red falling."""
+    return packed(w, h, b"".join(bytes(((x * 4 + seed) & 255, seed, 255 - (x & 255), 255)) for x in range(w)), 1)
+
+
+def caption(w, h):
+    """White, its alpha rising across and its colors multiplied by it."""
+    return packed(w, h, b"".join(bytes([x * 255 // (w - 1)] * 4) for x in range(w)), 3)
+
+
+def changed(data):
+    """data with a bit of its last byte changed."""
+    return data[:-1] + bytes([data[-1] ^ 1])
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("usage: mkshow DIR")
+    out = os.path.join(sys.argv[1], "showoff")
+
+    def write(path, data):
+        path = os.path.join(out, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+
+    def asset(data):
+        name = hashlib.sha256(data).hexdigest()[:32]
+        path = "assets/%s/%s.raw" % (name[:2], name)
+        write(path, data)
+        return path
+
+    def slide(data, **more):
+        return {"kind": "still", "image": asset(data), **more}
+
+    def words(data, x, y, text):
+        return {"image": asset(data), "x": x, "y": y, "text": text}
+
+    items = [
+        slide(planar(1920, 1080, 1), durationMs=0, caption=words(caption(400, 34), 760, 1015, "bars")),
+        slide(planar(1486, 1080, 2), caption=words(changed(caption(300, 40)), 10, 10, "damaged")),
+        slide(ramp(1001, 777, 3), transition={"kind": "cut"}),
+        slide(changed(planar(1440, 1080, 5))),
+        slide(planar(790, 1080, 4), caption=words(caption(200, 60), 1800, 20, "cut off")),
+        slide(planar(1920, 816, 6)[:-100]),
+        slide(planar(64, 64, 8) + b"x"),
+        slide(planar(1920, 942, 7), transition={"kind": "fade", "durationMs": 1200}),
+    ]
+    show = {"format": "showoff-show", "version": 1, "id": "bars", "loop": True,
+            "defaultDurationMs": 1500, "background": "#203040", "captionDelayMs": 180,
+            "transition": {"kind": "fade", "durationMs": 500}, "items": items}
+    catalog = {"format": "showoff-catalog", "version": 1, "selected": "bars",
+               "screen": {"width": 1920, "height": 1080},
+               "shows": [{"id": "bars", "show": "shows/bars/show.json"}]}
+    write("shows/bars/show.json", json.dumps(show, indent=1).encode())
+    write("catalog.json", json.dumps(catalog, indent=1).encode())
+
+
+main()

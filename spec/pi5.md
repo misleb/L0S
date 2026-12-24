@@ -90,7 +90,9 @@ and `FB0 … 1920x1080` in its log), `hvs` set the monitor's 3840x2160 at
 that line the firmware has shown no splash and left HDMI0's clocks off,
 DISP, M2MC and PIXEL_BVB, though it set HDMI0 up for 1920x1080; `hvs`
 turns them on itself ([display.md](display.md)), and such a boot then
-gave 4K at 60 Hz and the chime too. A card boot also
+gave 4K at 60 Hz and the chime too. On an 8 GB board with a monitor that
+prefers 1920x1080 they were off with that line as well, and there `hvs`,
+with no mode to set, turned them on and the chime played. A card boot also
 needs, as a network boot does not, the Ethernet PHY let out of reset,
 which `gem` does ([network.md](network.md)); and 2026-10-30's
 bootloader narrows RP1's DMA window on either boot, which `rp1_up`
@@ -210,7 +212,7 @@ card's volumes mounted, and nothing more.
 |---|---|
 | `boot` | pid 1, then `/etc/system`; `agentd` ([agent.md](agent.md)) exits at once without `/etc/agent/config`; no app, so the desktop starts empty |
 | `uart` | the debug UART, the 3-pin header between the HDMI ports, found as QEMU's is found, at whatever rate the firmware set, which `uart` never changes, as `console`; interrupt 153 |
-| `xhci rp1`, `usb-hid` | RP1's two USB controllers, and every boot keyboard and mouse on them, served by one `usb-hid` (see [USB](devices.md#usb)) |
+| `xhci rp1`, `usb-hid` | RP1's two USB controllers, and every boot keyboard and mouse on them, and every HID keyboard that is not a boot interface, served by one `usb-hid` (see [USB](devices.md#usb)) |
 | `hvs` | HDMI0 (see [The display on the Raspberry Pi 5](display.md#the-display-on-the-raspberry-pi-5)), brought up a stage at a time by its argument (`probe`, `list`, `iommu`, or none to serve `display`; `mode`, `hdmi`, `eof` and `watch` beside them), waiting for its lists by channel 0's end of frame, interrupt 129 through `disp_intr`, at the monitor's preferred mode, which it sets itself (`hdmi=boot` keeps the firmware's 1920×1080, `hdmi=30` asks for 30 Hz). With no monitor on HDMI0 at boot it says so and exits, and `wm` waits for a display. `make pi5-shell` leaves it out |
 | `audio`, `usb-audio` | the audio server, which owns the sound devices, mixes every stream into each output and plays `/etc/chime.wav` once on the first, unless `/etc/audio` or the boot argument `chime=off` say none ([sound.md](sound.md)); and the class driver that attaches each USB audio device's streams in to it, a Yeti Nano's microphone among them |
 | `hdmi-audio` | sound on HDMI0, attached to `audio` as `hdmi0` once `hvs` serves `display` (see [Sound on the Raspberry Pi 5](sound.md#sound-on-the-raspberry-pi-5)), where the chime plays 3 s later, and `play /etc/chime.wav` plays it again. `make pi5-shell` leaves it out too |

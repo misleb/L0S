@@ -1,0 +1,130 @@
+; showbundle_test.l0 -- a show bundle's catalog, grid and manifest, read
+; and refused.
+
+; s as a JSON value; null if it is none.
+(def json_of ((s (list int))) Json
+  (let b (bytes_from_list s)
+    (match (json_whole b 0 (bytes_len b)) ((Ok o) o) ((Err why) (JNull)))))
+
+; An asset's path.
+(def asset () (list int) "assets/ab/ab00112233445566778899aabbccddee.raw")
+
+; ----------------------------------------------------------------- paths
+
+; Only assets/xx/, xx the digest's own start, and lowercase hex.
+(def test_asset_path () int
+  (add (add (check_bool "good" (bundle_asset_ok (asset)) true)
+            (check_bool "another folder" (bundle_asset_ok "assets/cc/ab00112233445566778899aabbccddee.raw") false))
+       (add (check_bool "uppercase" (bundle_asset_ok "assets/ab/ab00112233445566778899AAbbccddee.raw") false)
+            (add (check_bool "up a folder" (bundle_asset_ok "assets/../ab00112233445566778899aabbccddee.raw") false)
+                 (check_bool "empty" (bundle_asset_ok "") false)))))
+
+; A show's ID: 1 to 64 of a to z, 0 to 9 and hyphen.
+(def test_id () int
+  (add (add (check_bool "good" (bundle_id_ok "a-1") true) (check_bool "empty" (bundle_id_ok "") false))
+       (add (check_bool "a slash" (bundle_id_ok "a/b") false) (check_bool "a capital" (bundle_id_ok "A") false))))
+
+; Two fields of one name, and 17 levels, are refused; 16 are not.
+(def test_json_valid () int
+  (add (check_bool "twice" (bundle_json_valid (json_of "{\"loop\":true,\"loop\":false}") 0) false)
+       (add (check_bool "16 deep" (bundle_json_valid (json_of "[[0]]") 14) true)
+            (check_bool "17 deep" (bundle_json_valid (json_of "[[0]]") 15) false))))
+
+; --------------------------------------------------------------- catalog
+
+; A catalog with version, selected and shows as given, and rest, more
+; fields, after a comma, or nothing.
+(def catalog_json_of ((version (list int)) (selected (list int)) (shows (list int)) (rest (list int))) Json
+  (json_of (join_with "" (cons "{\"format\":\"showoff-catalog\",\"version\":" (cons version (cons ",\"selected\":\"" (cons selected
+    (cons "\",\"screen\":{\"width\":1920,\"height\":1080},\"shows\":[" (cons shows (cons "]" (cons rest (cons "}" (nil (list int))))))))))))))
+
+; Two shows, a and b.
+(def two_shows () (list int) "{\"id\":\"a\",\"show\":\"shows/a/show.json\"},{\"id\":\"b\",\"show\":\"shows/b/show.json\"}")
+
+; The show r names and its screen, or why none.
+(def selection_said ((r (Result BundleSelection (list int)))) (list int)
+  (match r ((Err why) why) ((Ok s) (append (.id s) (append " " (append (digits (.width s)) (append "x" (digits (.height s)))))))))
+
+; The selected show, another by its ID, and one it does not have.
+(def test_catalog_picks () int
+  (let o (catalog_json_of "1" "a" (two_shows) "")
+    (add (check_str "selected" (selection_said (bundle_catalog o)) "a 1920x1080")
+         (add (check_str "another" (selection_said (bundle_pick o "b")) "b 1920x1080")
+              (check_str "missing" (selection_said (bundle_pick o "c")) "the show ID must have exactly one entry with its canonical show path")))))
+
+; Another version, an ID that is none, and a selected show listed twice or
+; by a path that leads elsewhere.
+(def test_catalog_refused () int
+  (let one "the selected ID must have exactly one entry with its canonical show path"
+    (add (add (check_str "version" (selection_said (bundle_catalog (catalog_json_of "2" "a" (two_shows) ""))) "expected a version-1 showoff-catalog")
+              (check_str "ID" (selection_said (bundle_catalog (catalog_json_of "1" "A" (two_shows) ""))) "invalid selected ID"))
+         (add (check_str "twice" (selection_said (bundle_catalog (catalog_json_of "1" "a" (append (two_shows) (append "," (two_shows))) ""))) one)
+              (check_str "elsewhere" (selection_said (bundle_catalog (catalog_json_of "1" "a" "{\"id\":\"a\",\"show\":\"shows/a/../show.json\"}" ""))) one)))))
+
+; ------------------------------------------------------------------ grid
+
+; A grid whose columns are as given.
+(def grid_with ((columns (list int)) (page (list int))) (list int)
+  (join_with "" (cons ",\"grid\":{\"columns\":" (cons columns (cons ",\"rows\":3,\"x\":120,\"y\":168,\"width\":384,\"height\":216,\"stepX\":432,\"stepY\":264,\"pages\":[\""
+    (cons page (cons "\"]}" (nil (list int)))))))))
+
+; The shows and the grid of a catalog with rest, in words.
+(def grid_said ((rest (list int))) (list int)
+  (match (catalog_from (catalog_json_of "1" "a" (two_shows) rest))
+    ((Err why) why)
+    ((Ok c)
+      (append (unwords (.shows c))
+        (match (.grid c)
+          ((GridOff) " none")
+          ((GridBad why) (append " refused: " why))
+          ((GridHave g) (append " " (unwords (numbers_words (cons (.columns g) (cons (.rows g) (cons (.x g) (cons (.step_y g) (cons (length (.pages g)) (nil int)))))))))))))))
+
+; Every show is listed, and the grid's fields kept; none is no grid.
+(def test_grid () int
+  (add (check_str "kept" (grid_said (grid_with "4" (asset))) "a b 4 3 120 264 1")
+       (check_str "none" (grid_said "") "a b none")))
+
+; A grid of the wrong shape refuses itself, not the catalog.
+(def test_grid_refused () int
+  (add (check_str "not a number" (grid_said (grid_with "\"4\"" (asset))) "a b refused: the grid's columns is not a whole number")
+       (add (check_str "a page elsewhere" (grid_said (grid_with "4" "../page.raw")) "a b refused: a grid page must be an asset path")
+            (check_str "a list" (grid_said ",\"grid\":[]") "a b refused: the grid must be an object"))))
+
+; ------------------------------------------------------------------ show
+
+; A manifest of show a, its background, default time and items as given.
+(def show_with ((background (list int)) (time (list int)) (items (list int))) Json
+  (json_of (join_with "" (cons "{\"format\":\"showoff-show\",\"version\":1,\"id\":\"a\",\"loop\":true,\"background\":\"" (cons background
+    (cons "\",\"defaultDurationMs\":" (cons time (cons ",\"items\":[" (cons items (cons "]}" (nil (list int))))))))))))
+
+; An item of the asset, with rest, more fields after a comma, or nothing.
+(def item_with ((rest (list int))) (list int)
+  (append "{\"image\":\"" (append (asset) (append "\"" (append rest "}")))))
+
+; The show r is, its background, how many photographs, and the times of the
+; first two; or why it is none.
+(def show_said ((show Json)) (list int)
+  (match (bundle_show "/root" 1920 1080 "a" show)
+    ((Err why) why)
+    ((Ok b) (unwords (numbers_words (cons (.background b) (cons (length (.assets b)) (cons (array_get (.durations b) 0) (cons (array_get (.durations b) 1) (nil int))))))))))
+
+; An item lasts the show's own time unless it has one, 0 among them, and a
+; kind this does not know, a clip's too, shows its photograph.
+(def test_show () int
+  (let show (show_with "#12AB56" "727" (append (item_with ",\"kind\":\"video\"") (append "," (item_with ",\"durationMs\":0"))))
+    (add (check_str "read" (show_said show) "1223510 2 727 0")
+         (match (bundle_show "/root" 1920 1080 "a" show)
+           ((Err why) (fail_because "path" why))
+           ((Ok b) (check_str "path" (head (.assets b)) (append "/root/" (asset))))))))
+
+; What refuses a whole show: its color, its time, no items, a path that is
+; not an asset's, a time that is not a number, and another show's ID.
+(def test_show_refused () int
+  (add (add (check_str "color" (show_said (show_with "red" "1" (item_with ""))) "invalid show background")
+            (check_str "time" (show_said (show_with "#000000" "-1" (item_with ""))) "invalid defaultDurationMs"))
+       (add (add (check_str "empty" (show_said (show_with "#000000" "1" "")) "show must have 1 to 5000 items")
+                 (check_str "path" (show_said (show_with "#000000" "1" (append (item_with "") ",{\"image\":\"/etc/motd\"}"))) "invalid image path at item 2"))
+            (add (check_str "item's time" (show_said (show_with "#000000" "1" (item_with ",\"durationMs\":\"5\""))) "invalid durationMs at item 1")
+                 (match (bundle_show "/root" 1920 1080 "b" (show_with "#000000" "1" (item_with "")))
+                   ((Ok b) (fail_because "ID" "taken"))
+                   ((Err why) (check_str "ID" why "the show's ID differs from the catalog's")))))))

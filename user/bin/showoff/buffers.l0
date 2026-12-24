@@ -1,0 +1,187 @@
+; buffers.l0 -- the pages the player shares with the display driver, each
+; registered with it as a buffer and forgotten once done with. Three slide
+; sets, a photograph and a caption each, and one buffer of the show's
+; color are made once, when the player starts, and every show borrows
+; them: the set on the screen, the one just left, which the display may
+; still read, and the next photograph's.
+
+; A buffer's memory: its pages here, the region over them, how many, and
+; where the driver has them.
+(data Mem (Mem (va int) (q IoRegion) (pages int) (there int)))
+
+; The bytes a caption may take: 256 rows of a 1080p screen.
+(def cap_room () int 1966080)
+
+; The memory of a photograph's buffer in a show that pans: 40 MiB, enough
+; for a 5760 by 4073 NV12 zoom source (35 MB), the deepest of three 1.5x
+; steps from a whole photograph to 1:1.
+(def pan_room () int 41943040)
+
+; xs n times over, before acc.
+(def repeated ((xs (list int)) (n int) (acc (list int))) (list int)
+  (if (le n 0) acc (repeated xs (sub n 1) (append xs acc))))
+
+; Rows y up to h of q, pitch bytes apart, each made row: 0.
+(def rows_filled ((q IoRegion) (row bytes) (pitch int) (y int) (h int)) int
+  (if (ge y h) 0 (let z (put_bytes_range q (mul y pitch) row 0 (bytes_len row)) (rows_filled q row pitch (add y 1) h))))
+
+; The bytes packed pixels of a whole w by h screen take in a buffer, to a
+; page.
+(def packed_bytes ((w int) (h int)) int
+  (round_up (mul (mul (round_up w 8) 4) h) (page_size)))
+
+; The bytes a buffer needs for any photograph of a w by h screen: packed
+; pixels, and, where NV12 is converted here, the NV12 after them.
+(def slot_bytes ((w int) (h int) (yuv bool)) int
+  (mul (packed_bytes w h) (if yuv 1 2)))
+
+; m's pages given up, when any were made: 0.
+(def mem_drop ((m Mem)) int
+  (if (le (.pages m) 0) 0 (let f (shm_region_free (.va m) (.pages m) (.q m)) 0)))
+
+; How many slide sets the player makes: the one on the screen, the one just
+; left, and the next one read.
+(def sets_n () int 3)
+
+; The sets, made once: each photograph, each caption, and the color,
+; for a screen of w by h.
+(data SlideSets (SlideSets (photos (array Mem)) (caps (array Mem)) (color Mem) (w int) (h int)))
+
+; A buffer nothing has made. Tests build an Env around it.
+(def mem_blank () Mem (Mem 0 (IoRegion -1) 0 0))
+
+; Sets with nothing made, for a test that never asks the display.
+(def slides_none () SlideSets
+  (SlideSets (array_new (sets_n) (mem_blank)) (array_new (sets_n) (mem_blank)) (mem_blank) 0 0))
+
+; The pages one photograph takes: the screen's slot, or a pan's room,
+; whichever is larger. Every set is this big, so any show of this screen can pan.
+(def slide_pages ((w int) (h int) (yuv bool)) int
+  (pages_for (max (slot_bytes w h yuv) (pan_room))))
+
+; The photograph ids from slot i up to n.
+(def slot_ids ((i int) (n int)) (list int)
+  (if (ge i n) (nil int) (cons (photo_id i) (slot_ids (add i 1) n))))
+
+; id kept, and why, said. 0.
+(def kept_said ((id int) (why (list int))) int
+  (told (cons "kept: buffer " (cons (digits id) (cons ": " (cons why (nil (list int))))))))
+
+; n pages made and shared with the display, not yet a buffer. A share
+; that fails unmaps them. The pages, or why not.
+(def buf_share ((d Display) (n int) (name (list int))) (Result Mem (list int))
+  (match (shm_region n name)
+    ((NoShmRegion why) ((Err Mem (list int)) why))
+    ((ShmRegion va q)
+      (match (shm_share_to va n (display_pid d) "the display")
+        ((Err why) (let z (mem_drop (Mem va q n 0)) ((Err Mem (list int)) why)))
+        ((Ok there) ((Ok Mem (list int)) (Mem va q n there)))))))
+
+; m registered as a buffer, or why not, and how many mappings stayed.
+(data BufListed (BufListed Mem) (BufRefused (why (list int)) (kept int)))
+
+; m registered as id, w by h, its rows sd pixels apart.
+(def buf_told ((d Display) (m Mem) (id int) (w int) (h int) (sd int)) (Result Mem (list int))
+  (match (buf_register d m id w h sd)
+    ((BufListed m2) ((Ok Mem (list int)) m2))
+    ((BufRefused why k) (let z k ((Err Mem (list int)) why)))))
+
+; m registered as id, or why not. A refusal forgets id and gives m up, so
+; the display can drop the share. A request the display's full queue did
+; not take never reached it: it is asked again, buf_tries times, 5 ms apart.
+(def buf_register ((d Display) (m Mem) (id int) (w int) (h int) (sd int)) BufListed
+  (buf_register_n d m id w h sd (buf_tries)))
+
+; How many times a buffer request the display's queue did not take is
+; asked, at most.
+(def buf_tries () int 40)
+
+; Whether why says the display's queue did not take the request.
+(def queue_full ((why (list int))) bool
+  (ends_with why "its queue is full"))
+
+; buf_register, asked at most n more times while the display's queue is full.
+; It sleeps between them, as inet.l0's writes do: no port is told when
+; another process's queue has room. The last refusal forgets id while m is
+; still held.
+(def buf_register_n ((d Display) (m Mem) (id int) (w int) (h int) (sd int) (n int)) BufListed
+  (let why (display_buffer_at d id w h sd (.there m) (.pages m))
+    (if (is_empty why) (BufListed m)
+        (and (queue_full why) (gt n 1))
+        (let z (sleep_ns 5000000) (buf_register_n d m id w h sd (sub n 1)))
+        (BufRefused why (buf_back d id m)))))
+
+; n pages shared and registered as id, a blank of one pixel. The pages, or why not.
+(def buf_blank ((d Display) (n int) (id int)) (Result Mem (list int))
+  (match (buf_share d n (append "buffer " (digits id)))
+    ((Err why) ((Err Mem (list int)) why))
+    ((Ok m) (buf_told d m id 1 1 1))))
+
+; How many times a forget is asked, and how long between two asks.
+(def forget_tries () int 5)
+(def forget_gap_ns () int 50000000)
+
+; id forgotten and m unmapped when the display agrees. A refusal is asked
+; again, up to forget_tries times, forget_gap_ns apart. What it waits for is
+; mostly a release, but that notice comes on the port a show or the
+; slideshows screen reads, and waiting for it here would take their other
+; notices from them. 1 if the pages stayed, 0 if they were unmapped.
+(def buf_back ((d Display) (id int) (m Mem)) int
+  (buf_back_n d id m (forget_tries)))
+
+; buf_back with n asks left.
+(def buf_back_n ((d Display) (id int) (m Mem) (n int)) int
+  (let why (display_forget d id)
+    (if (is_empty why) (let z (mem_drop m) 0)
+        (gt n 1) (let z (sleep_ns (forget_gap_ns)) (buf_back_n d id m (sub n 1)))
+        (let z (kept_said id why) 1))))
+
+; m filled with the show's color bg, w by h: 0.
+(def color_fill ((m Mem) (w int) (h int) (bg int)) int
+  (let px (cons (mod bg 256) (cons (mod (div bg 256) 256) (cons (div bg 65536) (cons 255 (nil int)))))
+    (rows_filled (.q m) (bytes_from_list (repeated px w (nil int))) (mul (round_up w 8) 4) 0 h)))
+
+; The color painted bg and registered again, in the pages it already has.
+; Empty, or why the display refused.
+(def color_paint ((d Display) (m Mem) (w int) (h int) (bg int)) (list int)
+  (let z (color_fill m w h bg)
+    (display_buffer_at d (color_id) w h (round_up w 8) (.there m) (.pages m))))
+
+; The color's pages, shared and registered black, the size of the screen.
+(def color_open ((d Display) (w int) (h int)) (Result Mem (list int))
+  (match (buf_share d (pages_for (packed_bytes w h)) "buffer 110")
+    ((Err why) ((Err Mem (list int)) why))
+    ((Ok m) (let z (color_fill m w h 0) (buf_told d m (color_id) w h (round_up w 8))))))
+
+; Slots 0 to n, already registered, forgotten. How many stayed.
+(def filled_back ((d Display) (photos (array Mem)) (caps (array Mem)) (n int)) int
+  (if (le n 0) 0
+      (let i (sub n 1)
+        (add (buf_back d (photo_id i) (array_get photos i))
+             (add (buf_back d (cap_id i) (array_get caps i)) (filled_back d photos caps i))))))
+
+; The sets from slot i on, for a screen w by h. A failure gives back
+; what this made, in this one place.
+(def sets_fill ((d Display) (w int) (h int) (pn int) (cn int) (i int) (photos (array Mem)) (caps (array Mem))) (Result SlideSets (list int))
+  (if (ge i (sets_n))
+      (match (color_open d w h)
+        ((Err why) (let z (filled_back d photos caps i) ((Err SlideSets (list int)) why)))
+        ((Ok c) ((Ok SlideSets (list int)) (SlideSets photos caps c w h))))
+      (match (buf_blank d pn (photo_id i))
+        ((Err why) (let z (filled_back d photos caps i) ((Err SlideSets (list int)) why)))
+        ((Ok photo)
+          (match (buf_blank d cn (cap_id i))
+            ((Err why)
+              (let (z (buf_back d (photo_id i) photo) z2 (filled_back d photos caps i))
+                ((Err SlideSets (list int)) why)))
+            ((Ok cap) (sets_fill d w h pn cn (add i 1) (array_set photos i photo) (array_set caps i cap))))))))
+
+; The sets for a screen w by h, each buffer shared and registered together.
+; A set starts as a blank. A load registers it again under the same id.
+(def sets_made ((d Display) (w int) (h int) (yuv bool)) (Result SlideSets (list int))
+  (sets_fill d w h (slide_pages w h yuv) (pages_for (cap_room)) 0 (array_new (sets_n) (mem_blank)) (array_new (sets_n) (mem_blank))))
+
+; Every set and the color forgotten and unmapped when the display agrees.
+; How many stayed. This is the player's only give-back.
+(def sets_back ((d Display) (s SlideSets)) int
+  (add (filled_back d (.photos s) (.caps s) (sets_n)) (buf_back d (color_id) (.color s))))
