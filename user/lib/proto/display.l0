@@ -59,7 +59,7 @@
 ; A driver that can place, fade and scale says so in info, after the
 ; scale: hz MHZ, the mode's rate in millihertz, 0 if it does not know it,
 ; then can and a word for each thing it can do: stack, alpha, resize,
-; fine, stackdone, background, yuv. A driver that says nothing of them
+; fine, zoom, stackdone, background, yuv. A driver that says nothing of them
 ; refuses their requests, as any it does not know. hvs-show says yuv and
 ; background; no other driver here says any. spec/display.md has what each
 ; must refuse.
@@ -78,8 +78,14 @@
 ;                           between the buffer's by a filter; or -1 -1,
 ;                           not filtered, as stack shows it. For a driver
 ;                           that lists fine
-;   stackdone PORT ...      stack, and stackfine, numbered, for a driver
-;   stackfinedone PORT ...  that lists stackdone: the reply is stack N
+;   stackzoom ID X Y W H A SX SY SW SH FX FY FW FH ...
+;                           stackfine, each part FW and FH 64ths of a
+;                           pixel, 0 to 63, larger than SW by SH, 0 of a
+;                           layer not filtered. For a driver that lists
+;                           zoom
+;   stackdone PORT ...      stack, stackfine and stackzoom, numbered, for
+;   stackfinedone PORT ...  a driver that lists stackdone, and fine or
+;   stackzoomdone PORT ...  zoom for theirs: the reply is stack N
 ;                           DONE, this screen's ticket and the last
 ;                           finished before it, and PORT is told stk PID
 ;                           N, the tag and two u32s, once ticket N of the
@@ -349,8 +355,10 @@
 
 ; A layer of a fine stack: a stack's, and how far into its part's first
 ; pixel it starts, across and down, in 64ths of a pixel, 0 to 63, shown
-; through a filter; or -1 and -1, its pixels exactly.
-(data StackedFine (StackedFine (layer Stacked) (fx int) (fy int)))
+; through a filter; or -1 and -1, its pixels exactly; and how many 64ths
+; its part is larger than the stack's says, across and down, 0 to 63, both
+; 0 but for a driver that lists zoom.
+(data StackedFine (StackedFine (layer Stacked) (fx int) (fy int) (fw int) (fh int)))
 
 ; A numbered stack accepted: its ticket, and the last ticket finished
 ; before it, 0 if none.
@@ -369,13 +377,29 @@
       (rev acc)
       (stack_nums (tail ls) s (rev_onto (stacked_nums (head ls) s) acc))))
 
-; stackfine's numbers for ls at scale s, twelve a layer, or if not fine
-; stack's ten, after the reversed acc.
-(def stack_fine_nums ((ls (list StackedFine)) (s int) (fine bool) (acc (list int))) (list int)
+; How many numbers a layer of ls takes: stackzoom's fourteen if one's part
+; is larger by 64ths, or else stackfine's twelve; stack's ten if not fine.
+(def stack_fine_size ((ls (list StackedFine)) (fine bool)) int
+  (if (not fine) 10 (stack_parts ls) 14 12))
+
+; Whether the part of any of ls is some 64ths larger than its whole pixels.
+(def stack_parts ((ls (list StackedFine))) bool
+  (if (is_empty ls) false
+      (or (gt (.fw (head ls)) 0) (gt (.fh (head ls)) 0)) true
+      (stack_parts (tail ls))))
+
+; The request whose layers take n numbers.
+(def stack_op ((n int)) (list int) (if (eq n 14) "stackzoom" (eq n 12) "stackfine" "stack"))
+
+; The numbers of ls at scale s, n a layer, 10, 12 or 14, after the
+; reversed acc.
+(def stack_fine_nums ((ls (list StackedFine)) (s int) (n int) (acc (list int))) (list int)
   (if (is_empty ls)
       (rev acc)
-      (let (l (head ls) ns (rev_onto (stacked_nums (.layer l) s) acc))
-        (stack_fine_nums (tail ls) s fine (if fine (cons (.fy l) (cons (.fx l) ns)) ns)))))
+      (let (l (head ls)
+            ns (rev_onto (stacked_nums (.layer l) s) acc)
+            at (if (gt n 10) (cons (.fy l) (cons (.fx l) ns)) ns))
+        (stack_fine_nums (tail ls) s n (if (gt n 12) (cons (.fh l) (cons (.fw l) at)) at)))))
 
 ; The screen made of the layers ls, bottom first: empty, or why not. For
 ; a driver that lists stack.
@@ -383,11 +407,13 @@
   (match (display_ask d (request_of "stack" (stack_nums ls (display_scale d) (nil int)))) ((Reply d2 r) (reply_error r))))
 
 ; display_stack, each layer starting within a pixel of its buffer: empty,
-; or why not. For a driver that lists fine.
+; or why not. For a driver that lists fine, and zoom if a part is larger
+; by 64ths.
 (def display_stack_fine ((d Display) (ls (list StackedFine))) (list int)
-  (match (display_ask d (request_of "stackfine" (stack_fine_nums ls (display_scale d) true (nil int)))) ((Reply d2 r) (reply_error r))))
+  (let n (stack_fine_size ls true)
+    (match (display_ask d (request_of (stack_op n) (stack_fine_nums ls (display_scale d) n (nil int)))) ((Reply d2 r) (reply_error r)))))
 
-; display_stack_fine, or if not fine display_stack, each layer's fx and fy
+; display_stack_fine, or if not fine display_stack, each layer's 64ths
 ; then left out, numbered: its ticket, or why not. That it is accepted is
 ; not that it is shown, which port is told (display_stack_done_of). For a
 ; driver that lists stackdone.
@@ -396,7 +422,8 @@
 
 ; The numbered stack's request, its notices to port, at scale s.
 (def numbered_request ((port int) (ls (list StackedFine)) (s int) (fine bool)) (list int)
-  (request_of (if fine "stackfinedone" "stackdone") (cons port (stack_fine_nums ls s fine (nil int)))))
+  (let n (stack_fine_size ls fine)
+    (request_of (append (stack_op n) "done") (cons port (stack_fine_nums ls s n (nil int))))))
 
 ; A numbered stack's reply read: stack N DONE, N a u32 from 1 and DONE
 ; below it; or why it was refused, or cannot be read.

@@ -1,6 +1,6 @@
 # 0081: A zoom moves by parts of a pixel
 
-Track: Display · Status: idea · Needs: 0074 (met), 0078 (met) · Spec: display.md, slideshow.md
+Track: Display · Status: done · Needs: 0074 (met), 0078 (met) · Spec: display.md, slideshow.md, testing.md
 
 ## Why
 
@@ -27,3 +27,35 @@ edges cannot be asked for.
   it has a new frame at each refresh, shown by the player's report on a
   Pi 5.
 - A display that cannot is asked for whole pixels, as now, by host tests.
+
+## Steps
+
+- [x] **A part's size in 64ths**: the ability `zoom` and its requests
+  `stackzoom` and `stackzoomdone` in `display.l0`, `hvs-show` serving
+  them, and `showoff` keeping a zoom's edges in 64ths where they are
+  listed. `virtio-gpu` and `hvs` list nothing new and are asked nothing
+  new.
+- [x] **A run on a Pi 5**, by eye and by the player's report.
+
+## Spec changes
+
+- display.md: the ability `zoom`, `stackzoom` and `stackzoomdone`, and what
+  `hvs-show` does with them.
+- slideshow.md: how zooms move, and when by whole pixels.
+- testing.md: the zooms by 64ths among `hvs-show`'s cases.
+
+## Log
+
+- 2026-12-23: step 1 is in, with host tests: a 9 s zoom of 320 pixels has a
+  new frame at each of its 540 refreshes. A zoom within the display's limits
+  by whole pixels can be past them by 64ths, and a refusal ends the show, so
+  such a one goes by whole pixels.
+  A review found that at 4K a zoom starting at its own size could find no
+  line buffer at its next step in a fade: every filtered photograph now has
+  one amount throughout.
+- 2026-12-23: step 2 ran on a Pi 5 (D0, 1920×1080): the seven zooms that
+  had seemed to shimmer, by 64ths, no longer did. Of the first six, four had
+  a new frame at each of their 540 refreshes and two missed one; the
+  player's line for the seventh did not reach the serial line. Seven fades,
+  231 frames, missed none, and nothing was refused. None was seen pushed while
+  it zoomed by 64ths; host tests check where such a cut falls.

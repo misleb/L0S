@@ -52,7 +52,6 @@ move independently, so several can be active at once.
 | [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | active | 3/4 | – | sound.md, display.md, pi5.md |
 | [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | idea | – | 0078 (met) | display.md, slideshow.md, programs.md, pi5.md |
 | [0080](0080-card-of-several-systems.md) A Pi 5 card of several systems, and the way back between them | Pi 5 | ready | 0/4 | – | pi5.md, slideshow.md, programs.md, testing.md |
-| [0081](0081-finer-zooms.md) A zoom moves by parts of a pixel | Display | idea | – | 0074 (met), 0078 (met) | display.md, slideshow.md |
 
 ## Ready
 
@@ -215,6 +214,7 @@ graph LR
 | [0073](0073-display-stacks.md) The display protocol says what a driver can do, and places, fades and scales | Display | 2026-12-23 |
 | [0074](0074-slideshow-player.md) A slideshow player, with a sample show, on QEMU | Display | 2026-12-23 |
 | [0078](0078-hvs-stacks.md) The Pi 5 places, fades and scales: `showoff` as it is meant to look | Display | 2026-12-23 |
+| [0081](0081-finer-zooms.md) A zoom moves by parts of a pixel | Display | 2026-12-23 |
 
 ## Template
 

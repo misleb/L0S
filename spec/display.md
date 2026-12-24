@@ -66,7 +66,8 @@ the hardware it runs on:
 | `alpha` | an opacity in a stack other than 0 and 4095, and `premult` |
 | `resize` | a layer of a stack whose part of its buffer is not the size it is shown at |
 | `fine` | `stackfine` |
-| `stackdone` | `stackdone`, and with `fine`, `stackfinedone` |
+| `zoom` | `stackzoom` |
+| `stackdone` | `stackdone`, and with `fine`, `stackfinedone`, and with `zoom`, `stackzoomdone` |
 | `background` | `background` |
 | `yuv` | `nv12` |
 
@@ -82,7 +83,8 @@ numbers`. A client asks only for what is listed.
 |---|---|
 | `stack ID X Y W H A SX SY SW SH ...` | the screen, bottom first, ten numbers a layer: the part SX SY SW SH of buffer ID, in its own pixels, shown in the screen's rectangle X Y W H, which may go past its edges, at opacity A, from 0, nothing shown, to 4095, the layer whole: A/4095 of it over the rest of what is beneath. A buffer left out is released, as from `layers`; one at opacity 0 is not. Refused, the screen unchanged, for an unknown buffer, an A outside 0 to 4095, an empty rectangle, a part outside its buffer, or what the driver cannot show: without `alpha` an A but 0 and 4095, without `resize` a part that is not W by H |
 | `stackfine ID X Y W H A SX SY SW SH FX FY ...` | a `stack`, twelve numbers a layer: its part starts FX and FY 64ths of a pixel, 0 to 63, past SX SY, its pixels made between the buffer's by a filter, so that a slow move need not go by whole pixels. FX and FY of -1 -1 are a layer not filtered, as `stack` shows it. Refused as `stack` is, for any other FX or FY, and for a part that ends within a pixel its buffer does not have |
-| `stackdone PORT ...`, `stackfinedone PORT ...` | `stack` and `stackfine`, numbered: the reply is `stack N DONE`, N this screen's ticket, a u32 counting from 1, and DONE the last ticket finished before it. That it is accepted is not that it is shown, which PORT is told, below. One refused takes no ticket |
+| `stackzoom ID X Y W H A SX SY SW SH FX FY FW FH ...` | a `stackfine`, fourteen numbers a layer: its part is FW and FH 64ths of a pixel, 0 to 63, larger than SW by SH, so that a zoom's size need not go by whole pixels either. A layer at -1 -1 has 0 and 0. Refused as `stackfine` is, for any other FW or FH, and without `resize` for one that is not 0 |
+| `stackdone PORT ...`, `stackfinedone PORT ...`, `stackzoomdone PORT ...` | `stack`, `stackfine` and `stackzoom`, numbered: the reply is `stack N DONE`, N this screen's ticket, a u32 counting from 1, and DONE the last ticket finished before it. That it is accepted is not that it is shown, which PORT is told, below. One refused takes no ticket |
 | `premult ID W H VA N S` | a buffer, as `buffer`'s, whose pixels' fourth bytes are their alpha, 0 to 255, and whose colors are already multiplied by it, as a caption is. A stack shows what is beneath through it, by its own alpha and by the layer's opacity both |
 | `background R G B` | the color under every layer, each part 0 to 255 |
 | `nv12 ID W H VA N YS CS COFF 709 full` | a buffer of a picture in YUV 4:2:0, by BT.709 with every byte's range, the only kind there is: W by H pixels, both even, in the N pages at VA. Its luma is a byte a pixel, rows YS bytes apart from the pages' start; its chroma a Cb and a Cr byte for each 2 by 2 pixels, rows CS bytes apart, CS even, from byte COFF. Refused for a side that is odd, a pitch under W, a COFF before YS × H, or chroma past the pages; the driver then gives up its mapping of them, unless another buffer is in them |
@@ -101,7 +103,8 @@ every one before it finished too (`display_stack_done_of`). It says nothing of t
 the `release` notice's.
 
 On the client's side these are `display_stack`, of `Stacked` layers,
-`display_stack_fine`, of `StackedFine` ones, `display_stack_numbered`,
+`display_stack_fine`, of `StackedFine` ones, which asks `stackzoom` only if
+a part is larger by 64ths, `display_stack_numbered`,
 `display_premult_at`, `display_background` and `display_nv12`. A stack's
 places and sizes are made the screen's at the scale, as `layers`'s are;
 the part of a buffer is in the buffer's own pixels and is left as it is.
@@ -524,12 +527,12 @@ registers `display` too, so it runs instead of `hvs`, never beside it:
 
 | Request | In `hvs-show` |
 |---|---|
-| `info` | `display W H scale S hz 0 can stack alpha fine resize stackdone yuv background` on D0: no pointer, the mode's rate not known, and `stackdone` only where the driver has ends of frame to tell a ticket at. On C0 no `can`, and none of them is served |
+| `info` | `display W H scale S hz 0 can stack alpha fine resize zoom stackdone yuv background` on D0: no pointer, the mode's rate not known, and `stackdone` only where the driver has ends of frame to tell a ticket at. On C0 no `can`, and none of them is served |
 | `buffer`, `forget`, `damage`, `layers`, `frames` | as in `hvs` |
 | `nv12` | a photograph's planes fetched as they are, on D0 |
-| `stack`, `stackfine` | on D0. Only an `nv12` buffer's layer can be another size than its part, from 2/3 to twice it each way, or start within a pixel: any other scale is refused, as is any other buffer's at an FX and FY but -1 -1 |
+| `stack`, `stackfine`, `stackzoom` | on D0. Only an `nv12` buffer's layer can be another size than its part, from 2/3 to twice it each way, or start or end within a pixel: any other scale is refused, as is any other buffer's at an FX and FY but -1 -1 |
 | `premult` | on D0; shown by `layers`, such a buffer is as any other, its alpha not read |
-| `stackdone`, `stackfinedone` | on D0, one client at a time: while one waits for a ticket, another's screen is refused, `another numbered stack is on its way`, and so is its own to be told on another port. Its own `layers` or `stack` finishes its tickets |
+| `stackdone`, `stackfinedone`, `stackzoomdone` | on D0, one client at a time: while one waits for a ticket, another's screen is refused, `another numbered stack is on its way`, and so is its own to be told on another port. Its own `layers` or `stack` finishes its tickets |
 | `background` | written at the next end of frame, the latest asked by then, and told as a frame |
 | `shape`, `cursor`, `move`, `capture` | refused, `not served by hvs-show` |
 
@@ -572,23 +575,23 @@ It differs from `hvs` in what a client can see, and in how it plans:
   `hvs` does not look at.
 
 **Its planes.** A photograph of 4-byte pixels is a plane as `hvs` makes it.
-An NV12 one is `nv12.l0`'s: its luma and its chroma each fetched from
-where the part shown starts (`yuv.l0`), 20 words. A stack's opacity is the
+An NV12 one is `nv12.l0`'s: its luma and its chroma each fetched from where
+the part shown starts (`yuv.l0`), 20 words. A stack's opacity is the
 plane's own alpha, 0 to 4,095: `look.l0` gives it to a packed plane, with
-pixels whose alpha is none, theirs, or, as a `premult` buffer's,
-multiplied in already, on C0 and D0. One that starts within a pixel is 24
-words, its luma going through the HVS's filter too, and it takes the line
-buffer of a pixel more at every step, so that a pan keeps its place there.
-A scaled one is 24 words too, filtered both ways even if scaled one way,
-so a zoom whose frame at the photograph's own size is asked from 0 and 0
-has planes of one shape throughout; and it takes the line buffer of the
-most it could fetch, half as many pixels again as it is wide, at every
-scale, so a zoom keeps its place there as a pan does. Each scaling word's phase is where
-the middle of the first pixel shown falls between two samples, worked out
-from the sizes. The screen's edge may cut a scaled layer between two of
-the photograph's pixels: the whole ones go in the plane's address and the
-rest in its phase, at the whole layer's scale (`yuv.l0`'s `edge_cut`), so
-that a zoom pushed off the screen does not shake.
+pixels whose alpha is none, theirs, or, as a `premult` buffer's, multiplied
+in already, on C0 and D0. One that starts within a pixel is 24 words, its
+luma going through the HVS's filter too. A scaled one is 24 words too,
+filtered both ways even if scaled one way, so a zoom whose frame at the
+photograph's own size is asked from 0 and 0 has planes of one shape
+throughout; and every plane of 24 words takes the line buffer of the most
+it could fetch, half as many pixels again as it is wide, whatever it does,
+so a zoom or a pan keeps its place there at each step. Each scaling word's
+phase is where the middle of the first pixel shown falls between two
+samples, worked out from the sizes. The screen's edge may cut a scaled
+layer between two of the photograph's pixels: the whole ones go in the
+plane's address and the rest in its phase, at the whole layer's scale
+(`yuv.l0`'s `edge_cut`), so that a zoom pushed off the screen does not
+shake.
 `scaler.l0` has the filter's kernel, a triangle, 11 words of list memory,
 which `hvs-show` writes in its last 11, and the line buffer a plane takes.
 `matrix.l0` has BT.709's full range matrix, ten registers, which it writes
