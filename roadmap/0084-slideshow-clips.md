@@ -1,6 +1,6 @@
 # 0084: A slideshow plays its clips
 
-Track: Display · Status: active · Needs: 0074 (met), 0082 (met), 0083 (met) · Spec: slideshow.md, programs.md, testing.md
+Track: Display · Status: done · Needs: 0074 (met), 0082 (met), 0083 (met) · Spec: slideshow.md, programs.md, testing.md
 
 ## Why
 
@@ -37,19 +37,20 @@ The clips are read from the card as they play, so the card must keep up
   length.
 - [x] Fades, pushes and captions beside a clip, a pause, and the slideshows
   screen and the menu over one.
-- [ ] A sample clip in `mkshow`'s show, a pattern made by a program.
-- [ ] A Pi 5 plays a show of clips and photographs, looping.
+- [x] A sample clip in `mkshow`'s show, a pattern made by a program.
+- [x] A Pi 5 plays a show of clips and photographs, looping.
 
 ## Open
 
-- **Fades beside a clip** ran at 30 frames a second, not 60, on a Pi 5 in
-  the project the player came from. Here they run at 60 against a stand-in
-  for the driver; a Pi 5 has yet to show it.
-- **A read of the file that is never answered** has cases that the player
-  does not yet recover from.
-- Two faults found on 2026-12-22, an old frame number kept past a clip's
-  end and a photograph's last replies taken for the clip's, were fixed
-  with tests. No one else has reviewed the fixes.
+Settled:
+
+- **Fades beside a clip** ran at 30 frames a second, not 60, in the project
+  the player came from. Here they run at 60 on a Pi 5.
+- **A read of the file that is never answered** is waited for without end:
+  a Limit in the spec.
+- Two faults found there on 2026-12-22, an old frame number kept past a
+  clip's end and a photograph's last replies taken for the clip's: the
+  player's part is written anew here, with tests of both.
 
 ## Spec changes
 
@@ -78,3 +79,12 @@ The clips are read from the card as they play, so the card must keep up
   frame, which stands still; captions, a pause, the menu and the
   slideshows screen work over a clip. Run on QEMU against the same
   stand-in, also with its decoder stopping under the menu.
+- 2026-12-24: `mkshow` makes a third show, `clips`, of the decoder's
+  pattern clip.
+- 2026-12-24: a Pi 5 played a show ShowOff exported, 5 photographs and 7
+  clips, 608 to 1920 pixels wide, two of them one after another, going
+  round for 38 slides. Each of the 19 clips played to its end showed every
+  frame, and every fade and push, beside a clip too, ran at 60 frames a
+  second. A slide came 33 ms after its time, but for one at 166 ms as the
+  kernel's log was printed. Esc during a clip, twice, gave everything
+  back. It looked right to the person watching.

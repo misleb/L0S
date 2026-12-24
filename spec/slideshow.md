@@ -262,8 +262,12 @@ of 0, three of them damaged on purpose, a CRC, an end cut short and a byte
 too many. The five others go round until Q. Where the driver serves them,
 their transitions are a cut, fades and a push, three have a caption, the
 one pushed in zooms for 6 s into a larger photograph, and the last pans
-for 6 s across another. A second show, `ramp`,
-of one slide, is there for the slideshows screen, a grid of the two.
+for 6 s across another. A second show, `ramp`, of one slide, and a third,
+`clips`, are there for the slideshows screen, a grid of the three. `clips`
+is two photographs and three videos, whose clip is the pattern the
+decoder's tests use: one plays whole, under a caption, one is pushed in and
+cut, and one, its stream cut short, is left out. On QEMU they are still
+pictures.
 `tests/showoff.sh` ([testing.md](testing.md)) plays `bars`.
 
 ## Limits
@@ -294,8 +298,8 @@ of one slide, is there for the slideshows screen, a grid of the two.
 - **No start on a screen 4096 wide by 2160** where the driver has no
   `yuv`: a photograph's buffer there would be past the 64 MiB a process
   can share at once, and the player says so and ends.
-- **A show's clips have not been played on a board**, only against stand-ins
-  for the driver: on the host, and by `showoff` itself on QEMU.
+- **A read the file server never answers** is waited for without end, so
+  the show goes no further than what it has read.
 - **A clip stands still** as the next slide fades or is pushed in over it,
   and begins only once its own slide has. It has no sound.
 - **Two clips one after another** begin later than one after a photograph:

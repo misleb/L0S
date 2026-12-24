@@ -1277,7 +1277,7 @@ launcher-install-initramfs: images root $(ETC_DEPS)
 # The sample show tools/mkshow makes, on a disk with an MBR and one FAT32
 # volume, media, as a card written on a Mac is: what make showoff plays,
 # and tests/showoff.sh a copy of.
-$(BUILD)/showoff.img: tools/mkshow tools/mkdisk $(BUILD)/mkfs
+$(BUILD)/showoff.img: tools/mkshow $(wildcard user/lib/media/testdata/hevc-pattern.*) tools/mkdisk $(BUILD)/mkfs
 	rm -rf $(BUILD)/showoff-files && tools/mkshow $(BUILD)/showoff-files
 	cd $(BUILD)/showoff-files && find . | LC_ALL=C sort | bsdtar -n --format newc -cf ../showoff-files.cpio -T -
 	tools/mkdisk $@ 71680 mbr media:2048:67584:fat32=$(BUILD)/showoff-files.cpio > /dev/null
