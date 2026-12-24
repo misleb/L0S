@@ -21,16 +21,19 @@ do not start it.
 catalog.json                the shows, the screen they are for, their grid
 shows/ID/show.json          each show's manifest
 assets/xx/DIGEST.raw        the raw images both name
+assets/xx/DIGEST.hevc       a clip's stream
+assets/xx/DIGEST.hvr        that clip's record
 ```
 
-[format/showbundle.l0](../user/lib/format/showbundle.l0) and
+[format/showbundle.l0](../user/lib/format/showbundle.l0),
+[format/showclip.l0](../user/lib/format/showclip.l0) and
 [format/showextras.l0](../user/lib/format/showextras.l0) read the JSON,
 with the program's `files.l0` opening the files. A field not named here is
 passed over. A file is refused if it is not JSON, is over its limit, nests
 deeper than 16, or gives an object the same field twice.
 
-An **asset's path** is `assets/xx/DIGEST.raw`: DIGEST 32 lowercase hex
-digits, `xx` its first two. A **show's ID** is 1 to 64 of `a` to `z`, `0`
+An **asset's path** is `assets/xx/DIGEST.raw`, or `.hevc` or `.hvr` for a
+clip's two files: DIGEST 32 lowercase hex digits, `xx` its first two. A **show's ID** is 1 to 64 of `a` to `z`, `0`
 to `9` and `-`, and its manifest is at `shows/ID/show.json` and nowhere
 else. No other path is taken, so none leads out of the folder. That a
 file's contents have the digest it is named by is not checked: the CRCs in
@@ -71,13 +74,38 @@ and each item:
 | `transition` | `{"kind": "cut"}`; `{"kind": "fade", "durationMs": MS}`; or `{"kind": "push", "durationMs": MS, "direction": D, "easing": "smooth"}`, D `left`, `right`, `up` or `down`; MS at most 10,000 |
 | `caption` | `{"image": ASSET, "x": X, "y": Y}`: an image with its text drawn in it, and where on the screen its top left goes, off the edge if it says so |
 | `panSource` | `{"image": ASSET, "from": VIEW, "to": VIEW, "durationMs": MS, "easing": "linear"}`: a larger photograph, and the part of it on the screen as the slide begins and once MS have gone, a VIEW being `x`, `y`, `width` and `height` in its pixels with at most two decimals. Views the size of the screen pan; others zoom |
+| `kind` | `"video"` for an item that may have a clip; nothing else is asked of it |
+| `clip` | a video's clip, [below](#clips) |
 
 What is wrong in a field of the show, an `image` or a `durationMs` refuses
 the show, with why. What is wrong in a transition, caption or pan leaves
 only that out: the show's own transition, or a cut; no caption; the fitted
-photograph, still. An item's `kind` is not read: a video's `image` is a
-still picture of it, which is shown for the item's time, or for the show's
-`defaultDurationMs` if it gives none.
+photograph, still. A video's `image` is a still picture of it, which is
+shown for the item's time, or for the show's `defaultDurationMs` if it
+gives none.
+
+### Clips
+
+An item of kind `video` may have a `clip`, H.265 made for a Raspberry Pi
+5's decoder ([display.md](display.md)), beside its `image`:
+
+```json
+"clip": {"stream": "assets/xx/DIGEST.hevc", "frames": "assets/xx/DIGEST.hvr",
+         "width": 810, "height": 1080, "frameCount": 243,
+         "fps": {"num": 30, "den": 1}, "durationMs": 8100}
+```
+
+| Field | Meaning |
+|---|---|
+| `stream` | the asset of its H.265 stream, a `.hevc` |
+| `frames` | the asset of its record, a `.hvr`: `GL0WHVR1`, a header and 64 bytes for each frame, which [media/hevc_record.l0](../user/lib/media/hevc_record.l0) reads |
+| `width`, `height` | the size it is shown at, both even, and no larger than the screen |
+| `frameCount` | its frames, 1 to 108,000 |
+| `fps` | its rate, `num` frames in `den` seconds: more than 0, at most 30 a second, `den` at most 1,000,000 |
+| `durationMs` | how long that is: `frameCount * 1000 * den / num`, rounded down |
+
+A clip that is wrong in any of these is left out, and nothing else is.
+Neither file is opened to check it.
 
 ## The raw images
 
@@ -223,7 +251,8 @@ of one slide, is there for the slideshows screen, a grid of the two.
 - **No start on a screen 4096 wide by 2160** where the driver has no
   `yuv`: a photograph's buffer there would be past the 64 MiB a process
   can share at once, and the player says so and ends.
-- **Videos are not played**: their still pictures are.
+- **Videos are not played**: their still pictures are. A clip is read out
+  of the manifest and checked, and nothing uses it yet.
 - **One size of screen.** A show for another size than the display's mode
   is refused, not scaled.
 - **Nothing tells of a volume mounted**, so the folder is looked for every

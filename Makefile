@@ -356,7 +356,7 @@ PARTS   := $(UUIDLIB) $(CRC32) $(GPTLIB) $(MBRLIB)
 # A slideshow's files, for showoff (spec/slideshow.md): raw images, and
 # the JSON that says which are shown, for how long, and how.
 RAWIMAGE   := $(CRC32) user/lib/format/rawimage.l0
-SHOWBUNDLE := $(JSON) user/lib/format/showbundle.l0 user/lib/format/showextras.l0
+SHOWBUNDLE := $(JSON) user/lib/format/showbundle.l0 user/lib/format/showclip.l0 user/lib/format/showextras.l0
 # The Raspberry Pi 5's HEVC decoder, its pure parts (roadmap 0083): a
 # slice's CABAC state, a clip's settings as its registers' words, its two
 # phases scheduled, a clip's record, a frame's command list, who holds
@@ -757,6 +757,7 @@ $(call l0_test,$(BASE) $(JSON) user/lib/format/json_test.l0)
 $(call l0_test,$(BASE) $(NTPLIB) user/lib/format/ntp_test.l0)
 $(call l0_test,$(BASE) $(RAWIMAGE) user/lib/format/rawimage_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showbundle_test.l0)
+$(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showclip_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showextras_test.l0)
 $(foreach t,cabac setup sched record hold job,$(call l0_test,$(BASE) $(HEVC) user/lib/media/hevc_$(t)_test.l0))
 $(call l0_test,$(ULIB) $(RENDER) $(DISPLAY_SERVER) $(HEVC) $(CLIPS) user/lib/media/hevc_clip_test.l0)

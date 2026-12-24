@@ -1,6 +1,6 @@
 # 0084: A slideshow plays its clips
 
-Track: Display · Status: ready · Needs: 0074 (met), 0082 (met), 0083 (met) · Spec: slideshow.md, programs.md, testing.md
+Track: Display · Status: active · Needs: 0074 (met), 0082 (met), 0083 (met) · Spec: slideshow.md, programs.md, testing.md
 
 ## Why
 
@@ -28,10 +28,13 @@ The clips are read from the card as they play, so the card must keep up
 
 ## Steps
 
-- [ ] The show's format says how a clip is given: its record, its stream,
+- [x] The show's format says how a clip is given: its record, its stream,
   and its still picture. The reader checks it.
 - [ ] `showoff` reads a clip ahead and plays it, by a cut from its still
-  picture and to the next slide.
+  picture and to the next slide. An item with no time of its own then
+  lasts its clip; a shorter one cuts it, a longer one holds its last
+  frame. The record is checked against the manifest and the stream's
+  length.
 - [ ] Fades, pushes and captions beside a clip, a pause, and the slideshows
   screen and the menu over one.
 - [ ] A sample clip in `mkshow`'s show, a pattern made by a program.
@@ -62,3 +65,7 @@ The clips are read from the card as they play, so the card must keep up
 ## Log
 
 - 2026-12-23: written.
+- 2026-12-24: the format gives a clip as ShowOff writes it, and
+  `showclip.l0` reads it, by the rules ShowOff's own preview has; one that
+  is wrong is left out, with why. `showoff` does not use it yet, so shows
+  play as before.
