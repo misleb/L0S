@@ -111,5 +111,7 @@ The register's fields, where a column's bytes are, and how many fetches a
 row takes are the hardware's, and ours says them in its own form. How the
 HVS's prefetch memory is sized for them follows Linux's sum, as L0S's
 rows already do. L0S's `nv12.l0` has changed since the column code was
-written, so that code is written to fit it, not copied. One comment
-there, on a plane's alpha, quotes a sentence of Linux's: it does not come.
+written, so that code was written again to fit it, with tests whose bytes
+and fetches were counted from a buffer laid out in Python. One comment in
+the earlier code, on a plane's alpha, quoted a sentence of Linux's: it did
+not come.

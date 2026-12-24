@@ -65,7 +65,7 @@ it is opened.
   client has open, `hevc_clip.l0`, are pure too, but answer the
   protocol's requests and ask the decoder's sizes, so they come with
   those.
-- [ ] `hvs-show` shows NV12 in columns: the ability `columns` and its
+- [x] `hvs-show` shows NV12 in columns: the ability `columns` and its
   request.
 - [ ] The decoder's device code, and a program to try it on a board that
   compares the pattern clip's frames. What the comparison lists for this
@@ -87,8 +87,7 @@ it is opened.
 
 ## Spec changes
 
-- display.md: the abilities `columns` and `clip` with their requests and
-  notice, how `hvs-show` shows a clip's frames, and what it refuses.
+- display.md: the ability `clip` with its requests and notice, how `hvs-show` shows a clip's frames, and what it refuses.
 - programs.md: `hvs-show`'s row and the new libraries.
 - pi5.md: the decoder's clock, power, interrupt and IOMMU.
 - testing.md: the libraries' tests, the pattern clips and the bench.
@@ -109,3 +108,6 @@ it is opened.
   their tests and the two clips, with `tools/hevc-testdata`, which makes
   the clips. The test and the comment the comparison listed are written
   again. No program links them yet.
+- 2026-12-23: `hvs-show` shows NV12 in columns, at its own size: the
+  ability `columns`, and `nv12col`. Host tests alone; the board's turn is
+  the last step's. `hvs` builds to the same bytes.

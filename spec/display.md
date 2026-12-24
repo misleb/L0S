@@ -70,6 +70,7 @@ the hardware it runs on:
 | `stackdone` | `stackdone`, and with `fine`, `stackfinedone`, and with `zoom`, `stackzoomdone` |
 | `background` | `background` |
 | `yuv` | `nv12` |
+| `columns` | `nv12col` |
 
 `display 1920 1080 scale 1 hz 59940 can stack alpha` is such a reply.
 Every word after `can` is an ability, so a new one needs no new reading
@@ -88,6 +89,7 @@ numbers`. A client asks only for what is listed.
 | `premult ID W H VA N S` | a buffer, as `buffer`'s, whose pixels' fourth bytes are their alpha, 0 to 255, and whose colors are already multiplied by it, as a caption is. A stack shows what is beneath through it, by its own alpha and by the layer's opacity both |
 | `background R G B` | the color under every layer, each part 0 to 255 |
 | `nv12 ID W H VA N YS CS COFF 709 full` | a buffer of a picture in YUV 4:2:0, by BT.709 with every byte's range, the only kind there is: W by H pixels, both even, in the N pages at VA. Its luma is a byte a pixel, rows YS bytes apart from the pages' start; its chroma a Cb and a Cr byte for each 2 by 2 pixels, rows CS bytes apart, CS even, from byte COFF. Refused for a side that is odd, a pitch under W, a COFF before YS × H, or chroma past the pages; the driver then gives up its mapping of them, unless another buffer is in them |
+| `nv12col ID W H VA N YR CR COFF 709 full` | such a picture in columns 128 bytes wide, as the Pi 5's H.265 decoder writes a frame. A column holds the first 128 bytes of each row, one row after another, then the next column the next 128, W / 128 of them rounded up. A column of the luma has YR rows, H to 8,192, and its first starts the pages; one of the chroma has CR, H / 2 to 8,192, and its first starts at byte COFF, a multiple of 128. Refused for any other of these, or a side as in `nv12`, a COFF before the end of the luma's last column, or a last column of chroma past the pages; the pages then as `nv12`'s |
 
 A stack takes the place of the screen before it, whether `layers` or
 another stack made that, as a `layers` after it takes its place. Its
@@ -527,9 +529,10 @@ registers `display` too, so it runs instead of `hvs`, never beside it:
 
 | Request | In `hvs-show` |
 |---|---|
-| `info` | `display W H scale S hz 0 can stack alpha fine resize zoom stackdone yuv background` on D0: no pointer, the mode's rate not known, and `stackdone` only where the driver has ends of frame to tell a ticket at. On C0 no `can`, and none of them is served |
+| `info` | `display W H scale S hz 0 can stack alpha fine resize zoom stackdone yuv columns background` on D0: no pointer, the mode's rate not known, and `stackdone` only where the driver has ends of frame to tell a ticket at. On C0 no `can`, and none of them is served |
 | `buffer`, `forget`, `damage`, `layers`, `frames` | as in `hvs` |
 | `nv12` | a photograph's planes fetched as they are, on D0 |
+| `nv12col` | the same, on D0, in `layers` and `stack`. A stack's layer of one that is another size than its part, or starts at an FX and FY but -1 -1, is refused: `this display does not scale an nv12col buffer`, or `does not filter` one |
 | `stack`, `stackfine`, `stackzoom` | on D0. Only an `nv12` buffer's layer can be another size than its part, from 2/3 to twice it each way, or start or end within a pixel: any other scale is refused, as is any other buffer's at an FX and FY but -1 -1 |
 | `premult` | on D0; shown by `layers`, such a buffer is as any other, its alpha not read |
 | `stackdone`, `stackfinedone`, `stackzoomdone` | on D0, one client at a time: while one waits for a ticket, another's screen is refused, `another numbered stack is on its way`, and so is its own to be told on another port. Its own `layers` or `stack` finishes its tickets |
@@ -576,7 +579,12 @@ It differs from `hvs` in what a client can see, and in how it plans:
 
 **Its planes.** A photograph of 4-byte pixels is a plane as `hvs` makes it.
 An NV12 one is `nv12.l0`'s: its luma and its chroma each fetched from where
-the part shown starts (`yuv.l0`), 20 words. A stack's opacity is the
+the part shown starts (`yuv.l0`), 20 words. One in columns is the same 20
+words but for CTL0's `ADDR_MODE`, 1, and the last pointer word of each
+plane, which has the rows in a column, bits 15 to 0, and how many fetches
+of 32 bytes a row of the part shown takes, less one, bits 26 to 16. Its
+line memory is sized for its width rounded up to 128, and damage to its
+rows cleans them in each column. A stack's opacity is the
 plane's own alpha, 0 to 4,095: `look.l0` gives it to a packed plane, with
 pixels whose alpha is none, theirs, or, as a `premult` buffer's, multiplied
 in already, on C0 and D0. One that starts within a pixel is 24 words, its
@@ -624,6 +632,8 @@ writes the second, and gives up what was shown, either way.
   photographs, NV12 and packed, in cuts, fades, pushes, pans and zooms, with
   captions. No board has been seen to take its fallback, the firmware's
   lists written over, nor a 4K screen, or C0.
+- **An `nv12col` buffer has not been shown on a board by `hvs-show`**: its
+  planes' words are checked on the host alone. Nothing here asks for one.
 - **The first list `hvs-show` writes over the firmware's** is the latest
   screen as it was planned, clear of the list pointed at and not of the
   one fetched, which may still be read: until the channel is seen to take

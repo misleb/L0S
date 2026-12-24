@@ -669,7 +669,8 @@ runs, is driven whole on the host by its `bench_test.l0`: a **bench**
 stands in for the hardware, saying whether the channel takes each list and
 when, so requests, ends of frame, alarms and clients' exits go in, and the
 lists' words, the notices, the line memory and the pages kept come out. The
-cases are cuts, two buffers over the same pages, a list not taken, the
+cases are cuts, a frame in columns shown whole, cut by the screen's edge
+and in a stack, and what it is refused, two buffers over the same pages, a list not taken, the
 firmware's lists written over and not seen taken, and a client gone; a
 fade, a push, a caption, a pan and a zoom as stacks, a zoom cut by the
 screen's edge and two fading, by whole pixels and by 64ths, and the numbered ones' tickets, told at the end of the right frame; and 500 runs of 20 to 59
