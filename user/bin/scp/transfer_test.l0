@@ -1,0 +1,95 @@
+; transfer_test.l0 -- what a copy down asks for and makes of the
+; answers, against a server written here that holds a file as bytes; and
+; where a copy up goes.
+
+; A server's answers to the requests rs, of the file b, with id's answer
+; cut to cut bytes if that is above 0; after the reversed acc.
+(def tr_answers ((rs (list SftpReq)) (b bytes) (cut int) (acc (list SftpReply))) (list SftpReply)
+  (if (is_empty rs)
+      (rev acc)
+      (match (head rs)
+        ((SftpRead id h off n)
+          (let end (min (bytes_len b) (add off (if (gt cut 0) (min cut n) n)))
+            (tr_answers (tail rs) b cut
+              (cons (if (ge off (bytes_len b)) (SftpSaid id 1 "") (SftpGot id (bytes_slice b off end))) acc))))
+        ((SftpInit v) (nil SftpReply))
+        ((SftpOpen id p flags a) (nil SftpReply))
+        ((SftpClose id h) (nil SftpReply))
+        ((SftpWrite id h off d) (nil SftpReply))
+        ((SftpFstat id h) (nil SftpReply))
+        ((SftpFset id h a) (nil SftpReply))
+        ((SftpReaddir id h) (nil SftpReply))
+        ((SftpPath id p op) (nil SftpReply))
+        ((SftpRename id x y over) (nil SftpReply))
+        ((SftpBad id code why) (nil SftpReply)))))
+
+; What a whole copy came to: the bytes, how many requests it took, and
+; why it failed.
+(data Ran (Ran (got bytes) (asked int) (why (list int))))
+
+; The file b copied down by d, its server's answers cut to cut, the
+; replies said waiting; got so far, reversed.
+(def tr_run ((d Down) (b bytes) (cut int) (said (list SftpReply)) (got (list bytes))) Ran
+  (match (down_asks d (nil bytes))
+    ((Asks d2 send)
+      (let all (append said (tr_answers (.packets (sftp_feed (bytes_from_list "") send)) b cut (nil SftpReply)))
+        (if (is_empty all)
+            (Ran (bytes_concat (rev got)) (.id d2) "stuck")
+            (match (down_took d2 (head all))
+              ((Whole) (Ran (bytes_concat (rev got)) (.id d2) ""))
+              ((Broken why) (Ran (bytes_concat (rev got)) (.id d2) why))
+              ((Data d3 x) (tr_run d3 b cut (tail all) (cons x got)))))))))
+
+; The copy of n bytes, the size given as size, answers cut to cut: ok
+; and how many requests, or what went wrong.
+(def tr_copy ((n int) (size int) (cut int)) (list int)
+  (let (b (bytes_from_list (rand_text n 7 (nil int)))
+        r (tr_run (Down (ssh_w_u32 1) size 0 0 0 0) b cut (nil SftpReply) (nil bytes)))
+    (if (not (is_empty (.why r))) (.why r)
+        (eq (.got r) b) (append "ok " (digits (.asked r)))
+        "other bytes")))
+
+; n bytes that differ along their length, from the seed s.
+(def rand_text ((n int) (s int) (acc (list int))) (list int)
+  (if (le n 0) acc (rand_text (sub n 1) (mod (add (mul s 1103515245) 12345) 2147483648) (cons (mod (div s 65536) 256) acc))))
+
+; 100000 bytes are four pieces of 32768, the last short, so its end is
+; asked for once more; two pieces exactly take one for the end; and an
+; empty file only that.
+(def test_down_whole () int
+  (add (check_str "short last" (tr_copy 100000 100000 0) "ok 5")
+       (add (check_str "exact" (tr_copy 65536 65536 0) "ok 3")
+            (check_str "empty" (tr_copy 0 0 0) "ok 1"))))
+
+; More pieces than are asked for ahead: 20 and the end.
+(def test_down_ahead () int
+  (check_str "20" (tr_copy 655360 655360 0) "ok 21"))
+
+; A size that was wrong, none or half of it, or too large by a piece,
+; still gives the whole file.
+(def test_down_wrong_size () int
+  (add (check_str "none" (tr_copy 70000 0 0) "ok 4")
+       (add (check_str "half" (take (tr_copy 70000 35000 0) 2) "ok")
+            (check_str "more" (take (tr_copy 70000 200000 0) 2) "ok"))))
+
+; A server that gives at most 10000 bytes at a time.
+(def test_down_short_pieces () int
+  (check_str "pieces" (take (tr_copy 70000 70000 10000) 2) "ok"))
+
+; Once answers run ahead of the order asked, or data is empty, there is
+; no telling what is whose.
+(def test_down_broken () int
+  (let d (Down (ssh_w_u32 1) 100 0 0 9 5)
+    (add (check_str "order" (tr_took (down_took d (SftpGot 6 (bytes_from_list "a")))) "the host answered out of order")
+         (add (check_str "empty" (tr_took (down_took d (SftpGot 5 (bytes_from_list "")))) (sftpc_odd))
+              (check_str "refused" (tr_took (down_took d (SftpSaid 5 4 "Failure"))) "Failure")))))
+
+; What a Took is, as text.
+(def tr_took ((t Took)) (list int)
+  (match t ((Data d b) "data") ((Whole) "whole") ((Broken why) why)))
+
+; Into a directory a file keeps its name, whether or not / ends it.
+(def test_remote_path () int
+  (add (check_str "file" (remote_path "/a/b" "n" false) "/a/b")
+       (add (check_str "dir" (remote_path "/a/b" "n" true) "/a/b/n")
+            (check_str "slash" (remote_path "/a/b/" "n" true) "/a/b/n"))))

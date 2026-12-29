@@ -1,0 +1,292 @@
+; transfer.l0 -- scp's copy by SFTP (proto/sftpc.l0): a file read from
+; the host or written to it, a piece at a time, neither end holding it
+; whole. Pieces are asked for, or sent, some ahead of the answers
+; (ahead), so a copy does not wait out the network once a piece. Down
+; decides what to ask next and what an answer means, and touches nothing;
+; the rest does what it says over the channel scp.l0 keeps.
+
+; How many requests may be unanswered at once: 512 KB of pieces, a
+; quarter of the channel's window.
+(def ahead () int 16)
+
+; ---------------------------------------------------------------- the link
+
+; SFTP over the copy's channel: the copy; the replies read and not yet
+; taken; and the next request's number.
+(data Link (Link (sc Scp) (said (list SftpReply)) (id int)))
+
+; The link after a wait, and the reply that came: none if the channel
+; ended, or carried something not SFTP.
+(data Answer (Answer (l Link) (r (Option SftpReply))))
+
+; Why there is no answer on l.
+(def link_why ((l Link)) (list int)
+  (if (is_empty (.why (.sc l))) "the host ended SFTP before the copy was done" (.why (.sc l))))
+
+; The next reply on l, waited for until deadline.
+(def next_reply ((l Link) (deadline int)) Answer
+  (if (not (is_empty (.said l)))
+      (let (r (head (.said l)) more (tail (.said l)))
+        (Answer (.said l more) (Some r)))
+      (let (fed (sftpc_feed (ssh_empty) (.buf (.sc l)))
+            sc (.buf (.sc l) (.rest fed)))
+        (if (not (is_empty (.packets fed))) (next_reply (Link sc (.packets fed) (.id l)) deadline)
+            (not (.ok fed)) (Answer (Link (.why sc "the host sent something that is not SFTP") (nil SftpReply) (.id l)) ((None SftpReply)))
+            (.closed sc) (Answer (Link sc (nil SftpReply) (.id l)) ((None SftpReply)))
+            (next_reply (Link (scp_pump sc deadline) (nil SftpReply) (.id l)) deadline)))))
+
+; The reply to request want on l, those to earlier requests passed over.
+(def reply_to ((l Link) (want int) (deadline int)) Answer
+  (match (next_reply l deadline)
+    ((Answer l2 r)
+      (match r
+        ((None) (Answer l2 ((None SftpReply))))
+        ((Some p) (if (lt (sftpc_id p) want) (reply_to l2 want deadline) (Answer l2 (Some p))))))))
+
+; The request b, made with l's next number, sent on l and answered.
+(def asked ((l Link) (b bytes)) Answer
+  (let id (.id l)
+    (reply_to (Link (scp_send (.sc l) b) (.said l) (add id 1)) id (deadline))))
+
+; Why the answer a is not what was asked for.
+(def answer_why ((a Answer)) (list int)
+  (match (.r a) ((None) (link_why (.l a))) ((Some r) (sftpc_why r))))
+
+; The copy on l given up for why, which is of path.
+(def give_up ((l Link) (path (list int)) (why (list int))) int
+  (finish (.sc l) (append path (append ": " why))))
+
+; SFTP begun on sc: the versions exchanged, the server's 3 or more. None
+; if it is not, with the link as it was left.
+(def link_open ((sc Scp)) Answer
+  (reply_to (Link (scp_send sc (sftpc_init)) (nil SftpReply) 1) 0 (deadline)))
+
+; Whether a says the server speaks version 3.
+(def is_hello ((a Answer)) bool
+  (match (.r a)
+    ((None) false)
+    ((Some r)
+      (match r
+        ((SftpHello v) (ge v 3))
+        ((SftpSaid id code why) false)
+        ((SftpHeld id h) false)
+        ((SftpGot id d) false)
+        ((SftpFacts id at) false)
+        ((SftpOther id) false)))))
+
+; The handle a gives, if it gives one.
+(def handle_in ((a Answer)) (Option bytes)
+  (match (.r a)
+    ((None) ((None bytes)))
+    ((Some r)
+      (match r
+        ((SftpHeld id h) (Some h))
+        ((SftpHello v) ((None bytes)))
+        ((SftpSaid id code why) ((None bytes)))
+        ((SftpGot id d) ((None bytes)))
+        ((SftpFacts id at) ((None bytes)))
+        ((SftpOther id) ((None bytes)))))))
+
+; The attributes a gives, if it gives them.
+(def facts_in ((a Answer)) (Option SftpAttrs)
+  (match (.r a)
+    ((None) ((None SftpAttrs)))
+    ((Some r)
+      (match r
+        ((SftpFacts id at) (Some at))
+        ((SftpHello v) ((None SftpAttrs)))
+        ((SftpSaid id code why) ((None SftpAttrs)))
+        ((SftpHeld id h) ((None SftpAttrs)))
+        ((SftpGot id d) ((None SftpAttrs)))
+        ((SftpOther id) ((None SftpAttrs)))))))
+
+; Whether r is a status, and it is code.
+(def is_said ((r SftpReply) (code int)) bool
+  (match r
+    ((SftpSaid id c why) (eq c code))
+    ((SftpHello v) false)
+    ((SftpHeld id h) false)
+    ((SftpGot id d) false)
+    ((SftpFacts id at) false)
+    ((SftpOther id) false)))
+
+; Whether a says its request was done.
+(def is_done_answer ((a Answer)) bool
+  (match (.r a) ((None) false) ((Some r) (is_said r (sftp_ok)))))
+
+; ---------------------------------------------------------------- down
+
+; A file being read: its handle; its size as the host gave it; where the
+; next request reads, and the next answer's data belongs; the next
+; request's number, and that of the answer waited for.
+(data Down (Down (h bytes) (size int) (ask int) (at int) (id int) (head int)))
+
+; What to send, and the reading after it is sent.
+(data Asks (Asks (d Down) (send bytes)))
+
+; The requests d may send now: up to ahead unanswered while they fall
+; inside the size, and past it one at a time, for the file's end.
+(def down_asks ((d Down) (acc (list bytes))) Asks
+  (if (or (ge (sub (.id d) (.head d)) (ahead)) (and (ge (.ask d) (.size d)) (gt (.id d) (.head d))))
+      (Asks d (bytes_concat (rev acc)))
+      (let b (sftpc_read (.id d) (.h d) (.ask d) (sftp_read_most))
+        (down_asks (.id (.ask d (add (.ask d) (sftp_read_most))) (add (.id d) 1)) (cons b acc)))))
+
+; What an answer means: data to write, maybe none, and the reading after
+; it; the file's end; or why the copy cannot go on.
+(data Took (Data Down bytes) (Whole) (Broken (list int)))
+
+; d after the reply r. Data as long as was asked is followed by the next
+; answer's. After less, what was asked beyond it is asked again from
+; where it ended, and the answers to the old requests are passed over:
+; so a file whose size was wrong, or that a server gives in short
+; pieces, still comes whole.
+(def down_took ((d Down) (r SftpReply)) Took
+  (if (lt (sftpc_id r) (.head d)) (Data d (ssh_empty))
+      (gt (sftpc_id r) (.head d)) (Broken "the host answered out of order")
+      (match r
+        ((SftpGot id b)
+          (let (n (bytes_len b)
+                at (add (.at d) n))
+            (if (or (eq n 0) (gt n (sftp_read_most))) (Broken (sftpc_odd))
+                (eq n (sftp_read_most)) (Data (.head (.at d at) (add id 1)) b)
+                (Data (Down (.h d) (.size d) at at (.id d) (.id d)) b))))
+        ((SftpSaid id code why) (if (eq code (sftp_eof)) (Whole) (Broken (sftpc_why r))))
+        ((SftpHello v) (Broken (sftpc_odd)))
+        ((SftpHeld id h) (Broken (sftpc_odd)))
+        ((SftpFacts id a) (Broken (sftpc_odd)))
+        ((SftpOther id) (Broken (sftpc_odd))))))
+
+; What a loop over a file came to: the link after it, and why it failed,
+; empty if it did not.
+(data Moved (Moved (l Link) (why (list int))))
+
+; The rest of the file d is reading written to f. A write that fails
+; ends the copy at once, not at the file's end.
+(def down_loop ((d Down) (l Link) (f IoFile)) Moved
+  (match (down_asks d (nil bytes))
+    ((Asks d2 send)
+      (let l2 (if (eq (bytes_len send) 0) l (Link (scp_send (.sc l) send) (.said l) (.id d2)))
+        (match (next_reply l2 (deadline))
+          ((Answer l3 r)
+            (match r
+              ((None) (let why (link_why l3) (Moved l3 why)))
+              ((Some p)
+                (match (down_took d2 p)
+                  ((Whole) (Moved l3 (nil int)))
+                  ((Broken why) (Moved l3 why))
+                  ((Data d3 b)
+                    (let why (written f b)
+                      (if (is_empty why) (down_loop d3 l3 f) (Moved l3 (append "written here: " why))))))))))))))
+
+; b written to f and delivered: empty, or why it was not.
+(def written ((f IoFile) (b bytes)) (list int)
+  (if (eq (bytes_len b) 0)
+      (nil int)
+      (let w (file_write_bytes f b 0 (bytes_len b))
+        (done_why (file_flush f)))))
+
+; The file at path on the host copied to dest here: looked at first, as
+; a directory opens on some servers and only then cannot be read.
+(def bring_down ((dest (list int)) (path (list int)) (sc Scp)) int
+  (let a (link_open sc)
+    (if (not (is_hello a))
+        (let why (answer_why a) (finish (.sc (.l a)) why))
+        (let (l (.l a)
+              id (.id l)
+              b (asked l (sftpc_stat id path)))
+          (match (facts_in b)
+            ((None) (let why (answer_why b) (give_up (.l b) path why)))
+            ((Some at)
+              (if (sftpc_is_dir at)
+                  (give_up (.l b) path "is a directory, and scp copies one file")
+                  (down_opened dest path (.size at) (.l b)))))))))
+
+; The rest of bring_down: the file, of size bytes, opened there and then
+; here, copied, and closed.
+(def down_opened ((dest (list int)) (path (list int)) (size int) (l Link)) int
+  (let (id (.id l)
+        a (asked l (sftpc_open_in id path))
+        here (local_path dest (base_name path)))
+    (match (handle_in a)
+      ((None) (let why (answer_why a) (give_up (.l a) path why)))
+      ((Some h)
+        (match (open_out here)
+          ((IoFailed fault why) (give_up (.l a) here why))
+          ((IoOpened f)
+            (let n (.id (.l a))
+              (match (down_loop (Down h size 0 0 n n) (.l a) f)
+                ((Moved l2 why)
+                  (let closed (done_why (file_close f))
+                    (if (not (is_empty why)) (give_up l2 path why)
+                        (not (is_empty closed)) (give_up l2 here closed)
+                        (shut l2 h path))))))))))))
+
+; The handle h closed on the host, and the copy with it.
+(def shut ((l Link) (h bytes) (path (list int))) int
+  (let (id (.id l)
+        a (asked l (sftpc_close id h)))
+    (if (is_done_answer a)
+        (ended (.sc (.l a)))
+        (let why (answer_why a) (give_up (.l a) path why)))))
+
+; ---------------------------------------------------------------- up
+
+; Where a file named name goes, sent to path: into it, if the host says
+; that is a directory.
+(def remote_path ((path (list int)) (name (list int)) (dir bool)) (list int)
+  (if (not dir) path
+      (eq (head (rev path)) 47) (append path name)
+      (append path (append "/" name))))
+
+; What is left of f sent to h's file from at, with left writes not yet
+; answered, and last once f has ended. Each write must be answered done,
+; in whatever order; one that is not ends the copy.
+(def up_loop ((l Link) (h bytes) (f IoFile) (at int) (left int) (last bool)) Moved
+  (if (and last (eq left 0)) (Moved l (nil int))
+      (and (not last) (lt left (ahead)))
+      (match (read_full f (sftp_read_most) (nil bytes))
+        ((IoReadFailed code) (Moved l (append "read here: " (io_error code))))
+        ((IoBytes b)
+          (if (eq (bytes_len b) 0)
+              (up_loop l h f at left true)
+              (let (id (.id l)
+                    sc (scp_send (.sc l) (sftpc_write id h at b)))
+                (up_loop (Link sc (.said l) (add id 1)) h f (add at (bytes_len b)) (add left 1) false)))))
+      (match (next_reply l (deadline))
+        ((Answer l2 r)
+          (match r
+            ((None) (let why (link_why l2) (Moved l2 why)))
+            ((Some p)
+              (if (is_said p (sftp_ok))
+                  (up_loop l2 h f at (sub left 1) last)
+                  (Moved l2 (sftpc_why p)))))))))
+
+; The file at path here copied to dest on the host.
+(def send_up ((path (list int)) (dest (list int)) (sc Scp)) int
+  (match (open_in path)
+    ((IoFailed fault why) (finish sc (append path (append ": " why))))
+    ((IoOpened f)
+      (let a (link_open sc)
+        (if (not (is_hello a))
+            (let why (answer_why a) (finish (.sc (.l a)) why))
+            (let (l (.l a)
+                  id (.id l)
+                  b (asked l (sftpc_stat id dest))
+                  dir (match (facts_in b) ((None) false) ((Some at) (sftpc_is_dir at))))
+              (if (and (not dir) (eq (head (rev dest)) 47))
+                  (give_up (.l b) dest "not a directory on the host")
+                  (up_opened f (remote_path dest (base_name path) dir) (.l b)))))))))
+
+; The rest of send_up: f sent to the file at path on the host, made with
+; mode 0644, 420, if it is not there, and closed.
+(def up_opened ((f IoFile) (path (list int)) (l Link)) int
+  (let (id (.id l)
+        a (asked l (sftpc_open_out id path 420)))
+    (match (handle_in a)
+      ((None) (let why (answer_why a) (give_up (.l a) path why)))
+      ((Some h)
+        (match (up_loop (.l a) h f 0 0 false)
+          ((Moved l2 why)
+            (let c (file_close f)
+              (if (is_empty why) (shut l2 h path) (give_up l2 path why)))))))))

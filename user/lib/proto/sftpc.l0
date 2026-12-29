@@ -1,0 +1,114 @@
+; sftpc.l0 -- SFTP version 3, the client's side, pure: what scp asks of a
+; server's sftp subsystem. Each request is built as a packet, and the
+; server's bytes, in any pieces, are read as replies (sftpc_feed). The
+; server's side is sftp.l0, linked before this, whose packets, numbers
+; and attributes these are. The caller numbers its requests from 1, and
+; a reply carries the number of the request it answers.
+
+; A reply, its request's number first: the server's version, whose
+; number is taken as 0; a status, its code and why, in words; a file's
+; handle; data read; attributes; and any other.
+(data SftpReply
+  (SftpHello int)
+  (SftpSaid int int (list int))
+  (SftpHeld int bytes)
+  (SftpGot int bytes)
+  (SftpFacts int SftpAttrs)
+  (SftpOther int))
+
+; ------------------------------------------------------------- asking
+
+; The client's version, 3, which begins everything.
+(def sftpc_init () bytes
+  (sftp_packet 1 (cons (ssh_w_u32 3) (nil bytes))))
+
+; Request id: what is at path, a link followed.
+(def sftpc_stat ((id int) (path (list int))) bytes
+  (sftp_packet 17 (cons (ssh_w_u32 id) (cons (ssh_w_text path) (nil bytes)))))
+
+; Request id: the file at path opened to be read.
+(def sftpc_open_in ((id int) (path (list int))) bytes
+  (sftp_packet 3 (cons (ssh_w_u32 id) (cons (ssh_w_text path) (cons (ssh_w_u32 1) (cons (ssh_w_u32 0) (nil bytes)))))))
+
+; Request id: the file at path opened to be written anew, made with the
+; permissions perm if it is not there.
+(def sftpc_open_out ((id int) (path (list int)) (perm int)) bytes
+  (let flags (bit_or (sftp_flag_write) (bit_or (sftp_flag_creat) (sftp_flag_trunc)))
+    (sftp_packet 3 (cons (ssh_w_u32 id) (cons (ssh_w_text path)
+      (cons (ssh_w_u32 flags) (cons (ssh_w_u32 4) (cons (ssh_w_u32 perm) (nil bytes)))))))))
+
+; Request id: the handle h closed.
+(def sftpc_close ((id int) (h bytes)) bytes
+  (sftp_packet 4 (cons (ssh_w_u32 id) (cons (ssh_w_string h) (nil bytes)))))
+
+; Request id: n bytes of h's file from off.
+(def sftpc_read ((id int) (h bytes) (off int) (n int)) bytes
+  (sftp_packet 5 (cons (ssh_w_u32 id) (cons (ssh_w_string h) (cons (ssh_w_u64 off) (cons (ssh_w_u32 n) (nil bytes)))))))
+
+; Request id: d written to h's file at off.
+(def sftpc_write ((id int) (h bytes) (off int) (d bytes)) bytes
+  (sftp_packet 6 (cons (ssh_w_u32 id) (cons (ssh_w_string h) (cons (ssh_w_u64 off) (cons (ssh_w_string d) (nil bytes)))))))
+
+; ------------------------------------------------------------- the replies
+
+; The replies in the bytes held, of a packet begun, and then more.
+(def sftpc_feed ((held bytes) (more bytes)) (SftpFed SftpReply)
+  (let b (if (eq (bytes_len held) 0) more (bytes_concat (cons held (cons more (nil bytes)))))
+    (sftp_packets sftpc_reply b 0 (nil SftpReply))))
+
+; The reply whose type is at i of b and whose fields end at lim, at
+; least five bytes on. One cut short is SftpOther.
+(def sftpc_reply ((b bytes) (i int) (lim int)) SftpReply
+  (let (t (bytes_get b i)
+        id (ssh_u32 b (add i 1))
+        at (add i 5))
+    (if (eq t 2) (SftpHello id)
+        (eq t 101) (sftpc_status id b at lim)
+        (eq t 105) (match (sftp_attrs_at b at lim) ((None) (SftpOther id)) ((Some a) (SftpFacts id a)))
+        (or (eq t 102) (eq t 103))
+        (match (ssh_string_at b at lim)
+          ((None) (SftpOther id))
+          ((Some f) (if (eq t 102) (SftpHeld id (ssh_field_bytes b f)) (SftpGot id (ssh_field_bytes b f)))))
+        (SftpOther id))))
+
+; Request id's status, its code at i, then its words, if it has any.
+(def sftpc_status ((id int) (b bytes) (i int) (lim int)) SftpReply
+  (if (gt (add i 4) lim)
+      (SftpOther id)
+      (let code (ssh_u32 b i)
+        (match (ssh_string_at b (add i 4) lim)
+          ((None) (SftpSaid id code ""))
+          ((Some f) (SftpSaid id code (ssh_field_text b f)))))))
+
+; The number of the request r answers.
+(def sftpc_id ((r SftpReply)) int
+  (match r
+    ((SftpHello v) 0)
+    ((SftpSaid id code why) id)
+    ((SftpHeld id h) id)
+    ((SftpGot id d) id)
+    ((SftpFacts id a) id)
+    ((SftpOther id) id)))
+
+; Why r is not what was wanted: a status in the server's words, or its
+; code's if it gave none; or that the server answered something else.
+(def sftpc_why ((r SftpReply)) (list int)
+  (match r
+    ((SftpSaid id code why)
+      (if (not (is_empty why)) why
+          (eq code (sftp_no_file)) "no such file"
+          (eq code (sftp_denied)) "permission denied"
+          (append "the host refused, with status " (digits code))))
+    ((SftpHello v) (sftpc_odd))
+    ((SftpHeld id h) (sftpc_odd))
+    ((SftpGot id d) (sftpc_odd))
+    ((SftpFacts id a) (sftpc_odd))
+    ((SftpOther id) (sftpc_odd))))
+
+; What is said of an answer that does not fit its request.
+(def sftpc_odd () (list int) "the host answered something else than was asked")
+
+; Whether attributes are a directory's: type 04 of the permissions' top
+; four bits.
+(def sftpc_is_dir ((a SftpAttrs)) bool
+  (and (ge (.perm a) 0) (eq (bit_and (.perm a) 61440) 16384)))

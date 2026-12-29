@@ -1,18 +1,21 @@
 ; scp.l0 -- a file copied to or from another machine over SSH 2
-; (proto/ssh.l0, sshconn.l0, sshc.l0), by the scp protocol that
-; OpenSSH's scp -O speaks and its server still runs:
+; (proto/ssh.l0, sshconn.l0, sshc.l0), by SFTP, as OpenSSH's scp does
+; since version 9 and as L0S's sshd serves (transfer.l0):
 ;
-;   scp [-P PORT] [-i KEY] SOURCE DESTINATION
+;   scp [-O] [-P PORT] [-i KEY] SOURCE DESTINATION
 ;
 ; One of the two is remote, [USER@]HOST:PATH, the other a file here.
-; Up, the file here is read whole and sent to scp -t PATH on the host,
-; as one C line (mode 0644, its size, its name) and its bytes; PATH may
-; be a directory, where it keeps its name. Down, scp -f PATH on the host
-; sends one file, written here to DESTINATION, or into it, under the
-; host's name for it, if DESTINATION ends with /. The login is ssh's
-; (sshc.l0): the key KEY or /etc/ssh/id_ed25519, a password asked on the
-; terminal, the host's key looked up in /etc/ssh/known_hosts. One file a
-; time: no -r, no times or modes kept, no SFTP.
+; Up, PATH may be a directory, where the file keeps its name. Down, the
+; file is written to DESTINATION, or into it, under its own name, if
+; DESTINATION ends with /. The login is ssh's (sshc.l0): the key KEY or
+; /etc/ssh/id_ed25519, a password asked on the terminal, the host's key
+; looked up in /etc/ssh/known_hosts. One file a time: no -r, no times or
+; modes kept.
+;
+; -O is OpenSSH's too, for a host with no SFTP: the older scp protocol,
+; which needs an scp there. Up, the file is read whole and sent to scp
+; -t PATH on the host, as one C line (mode 0644, its size, its name) and
+; its bytes; down, scp -f PATH sends it.
 
 ; Fails, saying why.
 (def complain ((why (list int))) int (complain_as "scp" why))
@@ -26,12 +29,12 @@
 ; a path.
 (data Place (Remote (list int) (list int) (list int)) (Local (list int)))
 
-; What was asked: the port, the key's file (empty for the default), and
-; the source and destination.
-(data Opts (Opts (port int) (key (list int)) (from Place) (to Place)))
+; What was asked: the port, the key's file (empty for the default), the
+; source and destination, and whether by the older protocol.
+(data Opts (Opts (port int) (key (list int)) (from Place) (to Place) (old bool)))
 
 ; How the command is used.
-(def usage () (list int) "scp [-P PORT] [-i KEY] SOURCE DESTINATION, one of them [USER@]HOST:PATH")
+(def usage () (list int) "scp [-O] [-P PORT] [-i KEY] SOURCE DESTINATION, one of them [USER@]HOST:PATH")
 
 ; The place the word w names: remote if a : comes before any /.
 (def place_of ((w (list int))) Place
@@ -52,32 +55,33 @@
 
 ; The options the words ws give, or why they give none.
 (def opts_of ((ws (list (list int)))) (Result Opts (list int))
-  (opts_from ws 22 (nil int) (nil (list int))))
+  (opts_from ws 22 (nil int) false (nil (list int))))
 
-; The rest of opts_of: the port and key so far, and the operands,
-; reversed.
-(def opts_from ((ws (list (list int))) (port int) (key (list int)) (ops (list (list int)))) (Result Opts (list int))
+; The rest of opts_of: the port, key and protocol so far, and the
+; operands, reversed.
+(def opts_from ((ws (list (list int))) (port int) (key (list int)) (old bool) (ops (list (list int)))) (Result Opts (list int))
   (if (is_empty ws)
-      (opts_done port key (rev ops))
+      (opts_done port key old (rev ops))
       (let w (head ws)
-        (if (and (eq w "-P") (not (is_empty (tail ws))))
+        (if (eq w "-O") (opts_from (tail ws) port key true ops)
+            (and (eq w "-P") (not (is_empty (tail ws))))
             (match (word_number (head (tail ws)))
-              ((Some n) (if (and (gt n 0) (lt n 65536)) (opts_from (tail (tail ws)) n key ops) ((Err Opts (list int)) (append "not a port: " (head (tail ws))))))
+              ((Some n) (if (and (gt n 0) (lt n 65536)) (opts_from (tail (tail ws)) n key old ops) ((Err Opts (list int)) (append "not a port: " (head (tail ws))))))
               ((None) ((Err Opts (list int)) (append "not a port: " (head (tail ws))))))
-            (and (eq w "-i") (not (is_empty (tail ws)))) (opts_from (tail (tail ws)) port (head (tail ws)) ops)
+            (and (eq w "-i") (not (is_empty (tail ws)))) (opts_from (tail (tail ws)) port (head (tail ws)) old ops)
             (starts_with w "-") ((Err Opts (list int)) (usage))
-            (opts_from (tail ws) port key (cons w ops))))))
+            (opts_from (tail ws) port key old (cons w ops))))))
 
 ; The options, if the operands are two and one of them is remote, with
 ; a user and a path.
-(def opts_done ((port int) (key (list int)) (ops (list (list int)))) (Result Opts (list int))
+(def opts_done ((port int) (key (list int)) (old bool) (ops (list (list int)))) (Result Opts (list int))
   (if (not (eq (length ops) 2))
       ((Err Opts (list int)) (usage))
       (let (from (place_of (head ops))
             to (place_of (head (tail ops))))
         (if (eq (is_remote from) (is_remote to)) ((Err Opts (list int)) "one of the two must be [USER@]HOST:PATH, the other a file here")
             (not (remote_ok (if (is_remote from) from to))) ((Err Opts (list int)) "a user is needed, as USER@HOST:PATH, and a path")
-            ((Ok Opts (list int)) (Opts port key from to))))))
+            ((Ok Opts (list int)) (Opts port key from to old))))))
 
 ; Whether a remote place names a user and a path.
 (def remote_ok ((p Place)) bool
@@ -85,7 +89,7 @@
     ((Remote u h path) (and (not (is_empty u)) (and (not (is_empty h)) (not (is_empty path)))))
     ((Local path) false)))
 
-; ---------------------------------------------------------------- the protocol
+; ---------------------------------------------------------------- the older protocol
 
 ; s quoted for the host's shell, in single quotes, each ' in it closed,
 ; escaped and opened again.
@@ -121,8 +125,8 @@
 
 ; ---------------------------------------------------------------- the channel
 
-; A copy under way: the connection; the command run on the host; the
-; bytes it has sent and not yet been read; whether it was granted (1),
+; A copy under way: the connection; the command run on the host, empty
+; for its sftp subsystem; the bytes it has sent and not yet been read; whether it was granted (1),
 ; refused (-1) or not yet said (0); its exit status, -1 till it is told;
 ; whether the channel has closed; and why it failed, empty if it has not.
 (data Scp (Scp (c SshConn) (cmd (list int)) (buf bytes) (granted int) (status int) (closed bool) (why (list int))))
@@ -136,12 +140,14 @@
 (def scp_events ((sc Scp) (es (list SshEvent))) Scp
   (if (is_empty es) sc (scp_events (scp_event sc (head es)) (tail es))))
 
-; sc after the event e: the command asked for once the channel opens;
+; sc after the event e: what it runs asked for once the channel opens;
 ; its output kept to be read, its errors shown, and its grant, end and
 ; status noted.
 (def scp_event ((sc Scp) (e SshEvent)) Scp
   (match e
-    ((SshOpened) (scp_step sc (ssh_chan_exec (.s (.c sc)) (.cmd sc))))
+    ((SshOpened)
+      (let s (.s (.c sc))
+        (scp_step sc (if (is_empty (.cmd sc)) (ssh_chan_subsystem s "sftp") (ssh_chan_exec s (.cmd sc))))))
     ((SshOpenFailed why) (.closed (.why sc why) true))
     ((SshRequestOk) (.granted sc 1))
     ((SshRequestFailed) (.granted sc -1))
@@ -274,25 +280,27 @@
                   ((Err why) (complain why))
                   ((Ok g2) (copy o g2 (nth parts 2)))))))))))
 
-; The copy, logged in: the session opened and scp -t or -f run on the
-; host; then the connection closed, and the exit status.
+; The copy, logged in: the session opened and SFTP asked for, or scp -t
+; or -f run on the host; then the connection closed, and the exit
+; status.
 (def copy ((o Opts) (g SshHad) (path (list int))) int
   (match g
     ((SshHad c evs)
       (let (up (is_remote (.to o))
-            cmd (append (if up "scp -t " "scp -f ") (quoted path))
+            cmd (if (.old o) (append (if up "scp -t " "scp -f ") (quoted path)) (nil int))
             sc0 (scp_events (Scp c cmd (ssh_empty) 0 -1 false (nil int)) evs)
             sc (scp_wait_granted (scp_step sc0 (ssh_open_session (.s (.c sc0)))) (deadline)))
         (if (lt (.granted sc) 1)
-            (finish sc (if (is_empty (.why sc)) "the host refused to run scp" (.why sc)))
-            (if up (upload (local_of o) sc) (download (local_of o) sc)))))))
+            (finish sc (if (not (is_empty (.why sc))) (.why sc) (.old o) "the host refused to run scp" "the host has no SFTP; scp -O may do"))
+            (.old o) (if up (upload (local_of o) sc) (download (local_of o) sc))
+            (if up (send_up (local_of o) path sc) (bring_down (local_of o) path sc)))))))
 
 ; The copy closed, the connection with it: 0, or 1 having said why it
-; failed, or if the host's scp did not end with 0.
+; failed, or if the host's end of it did not end with 0.
 (def finish ((sc Scp) (why (list int))) int
   (let z (sshc_close (.c sc))
     (if (not (is_empty why)) (complain why)
-        (gt (.status sc) 0) (complain (append "the host's scp ended with " (digits (.status sc))))
+        (gt (.status sc) 0) (complain (append (if (is_empty (.cmd sc)) "the host's SFTP ended with " "the host's scp ended with ") (digits (.status sc))))
         0)))
 
 ; sc with its input ended, and the channel waited on to close: then
@@ -335,9 +343,11 @@
                 ((Ok cl) (receive dest cl (scp_send (.buf s1 rest) (ssh_w_byte 0))))))))))
 
 ; The file the C line cl announced, its bytes and a 0 after them, read
-; and written to dest, then acknowledged.
-(def receive ((dest (list int)) (cl CLine) (sc Scp)) int
-  (let (n (.size cl)
+; and written to dest, then acknowledged. Of the host's name for it only
+; the last part is taken, so the host cannot place it elsewhere.
+(def receive ((dest (list int)) (cl0 CLine) (sc Scp)) int
+  (let (cl (.name cl0 (base_name (.name cl0)))
+        n (.size cl)
         s1 (scp_wait_bytes sc (add n 1) (deadline)))
     (if (lt (bytes_len (.buf s1)) (add n 1))
         (finish s1 (scp_gone s1))

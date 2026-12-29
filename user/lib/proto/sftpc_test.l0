@@ -1,0 +1,106 @@
+; sftpc_test.l0 -- tests of sftpc.l0 against sftp.l0's server side: what
+; the client asks, read as the server reads it, and what the server
+; answers, read as the client does; then replies cut short, statuses'
+; words and what is no SFTP.
+
+; ------------------------------------------------------------- requests
+
+; What the server reads in b, as text: its one request.
+(def cl_asked ((b bytes)) (list int)
+  (let f (sftp_feed (bytes_from_list "") b)
+    (if (or (not (.ok f)) (not (eq (length (.packets f)) 1))) "not one request" (cl_req (head (.packets f))))))
+
+; Numbers as words, a space before each.
+(def cl_nums ((ns (list int))) (list int)
+  (if (is_empty ns) (nil int) (append " " (append (digits (head ns)) (cl_nums (tail ns))))))
+
+; Three numbers as a list.
+(def cl_three ((a int) (b int) (c int)) (list int) (cons a (cons b (cons c (nil int)))))
+
+; A request the client makes, as text.
+(def cl_req ((r SftpReq)) (list int)
+  (match r
+    ((SftpInit v) (append "init" (cl_nums (cons v (nil int)))))
+    ((SftpOpen id p flags a) (append "open " (append p (cl_nums (cl_three id flags (max 0 (.perm a)))))))
+    ((SftpClose id h) (append "close" (cl_nums (cons id (cons h (nil int))))))
+    ((SftpRead id h off n) (append "read" (cl_nums (cons id (cl_three h off n)))))
+    ((SftpWrite id h off d) (append "write" (append (cl_nums (cl_three id h off)) (append " " (bytes_to_list d)))))
+    ((SftpPath id p op) (append (if (eq op (SftpStat)) "stat " "other ") (append p (cl_nums (cons id (nil int))))))
+    ((SftpFstat id h) "fstat")
+    ((SftpFset id h a) "fset")
+    ((SftpReaddir id h) "readdir")
+    ((SftpRename id a b over) "rename")
+    ((SftpBad id code why) "bad")))
+
+; The version, and a file looked at.
+(def test_begin () int
+  (add (check_str "init" (cl_asked (sftpc_init)) "init 3")
+       (check_str "stat" (cl_asked (sftpc_stat 1 "a/b c")) "stat a/b c 1")))
+
+; Reading is flag 1; writing, making and emptying 2 + 8 + 16, with mode
+; 0644, 420.
+(def test_opens () int
+  (add (check_str "in" (cl_asked (sftpc_open_in 2 "/a")) "open /a 2 1 0")
+       (check_str "out" (cl_asked (sftpc_open_out 3 "/a" 420)) "open /a 3 26 420")))
+
+; On a handle, one of the server's four bytes; a place past 4 GB.
+(def test_on_handle () int
+  (add (check_str "read" (cl_asked (sftpc_read 4 (ssh_w_u32 7) 4294967301 32768)) "read 4 7 4294967301 32768")
+       (add (check_str "write" (cl_asked (sftpc_write 5 (ssh_w_u32 7) 9 (bytes_from_list "abc"))) "write 5 7 9 abc")
+            (check_str "close" (cl_asked (sftpc_close 6 (ssh_w_u32 7))) "close 6 7"))))
+
+; ------------------------------------------------------------- replies
+
+; What the client reads in b, as text: each reply, a semicolon after,
+; then how many bytes are left, or not ok.
+(def cl_told ((b bytes)) (list int)
+  (let f (sftpc_feed (bytes_from_list "") b)
+    (append (cl_replies (.packets f)) (if (.ok f) (digits (bytes_len (.rest f))) "not ok"))))
+
+; The replies rs as text.
+(def cl_replies ((rs (list SftpReply))) (list int)
+  (if (is_empty rs) (nil int) (append (cl_reply (head rs)) (append ";" (cl_replies (tail rs))))))
+
+; A reply as text.
+(def cl_reply ((r SftpReply)) (list int)
+  (match r
+    ((SftpHello v) (append "hello" (cl_nums (cons v (nil int)))))
+    ((SftpSaid id code why) (append "said" (append (cl_nums (cons id (cons code (nil int)))) (append " " why))))
+    ((SftpHeld id h) (append "held" (cl_nums (cons id (cons (bytes_len h) (nil int))))))
+    ((SftpGot id d) (append "got" (append (cl_nums (cons id (nil int))) (append " " (bytes_to_list d)))))
+    ((SftpFacts id a) (append "facts" (append (cl_nums (cons id (cons (.size a) (nil int)))) (if (sftpc_is_dir a) " dir" " file"))))
+    ((SftpOther id) (append "other" (cl_nums (cons id (nil int)))))))
+
+; Each of the server's answers, several in one piece.
+(def test_replies () int
+  (add (check_str "first" (cl_told (bytes_concat (cons (sftp_version) (cons (sftp_handle 2 5) (cons (sftp_data 3 (bytes_from_list "abc")) (nil bytes))))))
+                  "hello 3;held 2 4;got 3 abc;0")
+       (check_str "status" (cl_told (bytes_concat (cons (sftp_done 4) (cons (sftp_status 5 (sftp_no_file) "gone") (nil bytes)))))
+                  "said 4 0 ;said 5 2 gone;0")))
+
+(def test_facts () int
+  (add (check_str "file" (cl_told (sftp_attrs 1 (SftpName "a" false 258 false))) "facts 1 258 file;0")
+       (check_str "dir" (cl_told (sftp_attrs 1 (SftpName "d" true 0 false))) "facts 1 0 dir;0")))
+
+; Attributes with no permissions are no directory's.
+(def test_no_perm () int
+  (check_true "file" (not (sftpc_is_dir (SftpAttrs 5 -1)))))
+
+; A reply is kept until it is whole; names, which scp never asks for,
+; and one whose fields end early, are other.
+(def test_partial () int
+  (let b (sftp_handle 2 5)
+    (add (check_str "cut" (cl_told (bytes_slice b 0 10)) "10")
+         (add (check_str "names" (cl_told (sftp_names 6 (nil SftpName))) "other 6;0")
+              (check_str "short" (cl_told (sftp_packet 102 (cons (ssh_w_u32 7) (nil bytes)))) "other 7;0")))))
+
+; A login's greeting where SFTP should begin: "Welc" is a length no
+; packet has.
+(def test_not_sftp () int
+  (check_str "greeting" (cl_told (bytes_from_list "Welcome")) "not ok"))
+
+; A status with no words, as some servers send, is said by its code.
+(def test_why () int
+  (add (check_str "words" (sftpc_why (SftpSaid 1 2 "No such file")) "No such file")
+       (add (check_str "code" (sftpc_why (SftpSaid 1 3 "")) "permission denied")
+            (check_str "other" (sftpc_why (SftpSaid 1 4 "")) "the host refused, with status 4"))))

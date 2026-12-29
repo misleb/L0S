@@ -34,7 +34,8 @@ sequences dropped.
 - [x] **Authentication and the channel**, `proto/sshconn.l0`.
 - [x] **A hidden line**, tty.l0's `"s"`, for the password.
 - [x] **`ssh`**, over `proto/sshc.l0`, the connection and the login.
-- [x] **`scp`**, the scp protocol, one file each way.
+- [x] **`scp`**, one file each way: the scp protocol at first, since by
+  SFTP, with the older protocol as `-O`.
 - [x] **The e2e case** `ssh`, against the host's `sshd` run as the
   user.
 - [ ] **Real servers from QEMU**: `make demo NET=user`, `ssh` to the
@@ -65,3 +66,10 @@ sequences dropped.
   KEY=PATH [KNOWN=PATH]` stages a board's key and known_hosts as
   `/etc/ssh` in the demo's and the Pi 5's initramfs; a release leaves
   the key out.
+- 2026-12-28: `scp` copies by SFTP (`proto/sftpc.l0`,
+  `scp/transfer.l0`), in pieces rather than whole, since `sshd` serves
+  that and not the scp protocol: one board can now copy to another,
+  checked on QEMU by a board copying to itself (the e2e case `sftp`) and
+  against OpenSSH 10.6's `sftp-server` (the case `ssh`). By `-O` the
+  host's name for a file could have placed it in another directory;
+  only its last part is taken now.

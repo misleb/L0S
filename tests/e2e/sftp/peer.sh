@@ -96,6 +96,14 @@ same tests/e2e/sftp/etc/inittab "$d/inittab" "the inittab"
 copy "$d/small" "$b:/etc/x" > "$d/err" 2>&1 && fail "the initramfs was written to"
 copy "$b:/Volumes/data/none" "$d/none" > "$d/err" 2>&1 && fail "a file that is not there was copied"
 
+# One board to another, which here is itself: L0S's own scp, run in a
+# session, to its sshd, into a directory and back under another name.
+copy "$d/medium" "$b:/Volumes/data/mine" 2> "$d/err" || fail "scp of what the board is to copy failed:" "$d/err"
+on "run scp /Volumes/data/mine me@10.0.2.15:/Volumes/SHOW" > "$d/err" 2>&1 || fail "the board's scp up failed:" "$d/err"
+on "run scp me@10.0.2.15:/Volumes/SHOW/mine /Volumes/data/back" > "$d/err" 2>&1 || fail "the board's scp down failed:" "$d/err"
+copy "$b:/Volumes/data/back" "$d/mine.back" 2> "$d/err" || fail "scp of what the board copied failed:" "$d/err"
+same "$d/medium" "$d/mine.back" "the file the board copied to itself and back"
+
 # Sessions one after another, more than the 16 sshd serves at once and
 # the 12 files it opens: none keeps its place once it has ended.
 i=0

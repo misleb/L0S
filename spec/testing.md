@@ -517,11 +517,14 @@ Ctrl-C as a person would:
   host key the case's, in the board's `etc/ssh/known_hosts` for the
   port, and the board's `etc/ssh/id_ed25519` the one key it lets in,
   each login running the case's [remote](../tests/e2e/ssh/remote)
-  script, not the user's shell: has `ssh` run a command, and one that
+  script, not the user's shell, which runs OpenSSH's `sftp-server` for
+  SFTP: has `ssh` run a command, and one that
   writes to standard error and exits 3; `scp` copy a file up from the
   initramfs, which `ssh` then shows, and one down to the disk's volume,
-  which `cat` shows, and say what the host's scp says of a file that is
-  not there; `ssh` be refused by a port nothing listens to; and, last,
+  which `cat` shows, say what the host says of a file that is not
+  there, copy 1.2 MB of random bytes down and up again into a
+  directory, which the host's `cmp` finds the same, refuse a
+  directory, and copy a small file each way by `-O`; `ssh` be refused by a port nothing listens to; and, last,
   run a shell on a pty, a line typed to it and `exit`, then Ctrl-D,
   which ends `ssh`'s input and the board's shell. `@USER@` in its typed
   lines is the user. A password, keyboard-interactive and a new host's
@@ -622,8 +625,9 @@ Ctrl-C as a person would:
   longer, an empty one, a folder; make and remove a directory, rename a
   file over another, and list what is left; keep a program's mode on
   L0FS; read the initramfs, and be refused a write to it and a file that
-  is not there; and log in 17 times more, over the 16 connections served
-  at once. It takes about 44 s.
+  is not there; have the board's own `scp`, run in a session, copy
+  300 KB to the board's own address and back; and log in 17 times more,
+  over the 16 connections served at once. It takes about 50 s.
 
 `files` reads the initramfs through `cat`. `virtio-gpu_nodev`,
 `virtio-blk_nodev` and `virtio-net_nodev` start a driver with no `dev`

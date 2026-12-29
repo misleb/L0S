@@ -484,6 +484,7 @@ An SSH 2 client, in libraries `ssh` and `scp` link (the Makefile's
 | [sshdauth.l0](../user/lib/proto/sshdauth.l0) | the server's side of the user's authentication: `authorized_keys` read, and each request answered, by `publickey` only |
 | [sshdchan.l0](../user/lib/proto/sshdchan.l0) | the server's side of the session channel: the open, pty-req, shell, exec and the `sftp` subsystem, data both ways within the windows, and the exit status, EOF and close |
 | [sftp.l0](../user/lib/proto/sftp.l0) | SFTP version 3, the server's side: a client's requests read from its bytes (`sftp_feed`, `SftpReq`) and each answer built |
+| [sftpc.l0](../user/lib/proto/sftpc.l0) | SFTP's client side, on the same packets: each request built and the server's replies read (`sftpc_feed`, `SftpReply`) |
 
 **The server's transport.** `sshd_start KEY SECRET COOKIE` makes the
 version line and a KEXINIT offering `curve25519-sha256`, OpenSSH's
@@ -634,8 +635,19 @@ or `/etc/ssh/id_ed25519`, the terminal from `tty_get`, and wait on the
 connection's port and the terminal's at once. A shell's output is shown
 without its escape sequences, carriage returns and bells, a sequence cut
 between two packets dropped whole. The password is read with the
-terminal's hidden line, `"s"` (tty.l0). `scp` speaks the scp protocol
-(OpenSSH's `scp -O`) to `scp -t` or `scp -f` on the host.
+terminal's hidden line, `"s"` (tty.l0).
+
+`scp` copies by SFTP ([transfer.l0](../user/bin/scp/transfer.l0)), to
+OpenSSH or to another board's `sshd`. It asks what the remote path is
+first: up, a directory there takes the file under its own name; down, a
+directory is refused. Neither end holds the file whole: pieces of 32 KB
+are asked for or sent, up to 16 ahead of the answers. A piece that comes
+short, as a file's last does, has the rest asked for again from where it
+ended, until the server says the file has ended, so the size it first
+gave need not be right. A write that fails, on either end, stops the
+copy there. `scp -O`, as OpenSSH's, speaks the older scp protocol to
+`scp -t` or `scp -f` on the host, for one with no SFTP; it holds the
+file whole.
 
 **A board's key.** `make ssh-etc [KEY=PATH] [KNOWN=PATH]
 [AUTHORIZED=PATH]` stages `build/ssh-etc`: the key, refused unless
@@ -1071,14 +1083,17 @@ address and the PHY's ID (0x600d84a2 for this PHY's revision 2):
   is one Ed25519 key, not encrypted (a passphrase's bcrypt is not
   read); no agent, no certificates, no ECDSA or RSA keys of the user's.
   known_hosts' hashed hosts (`|1|`), patterns and markers match nothing.
-  One channel: no port forwarding, X11, agent forwarding, subsystems
-  (so no SFTP), or escapes such as `~.`. The terminals are of lines
+  One channel: no port forwarding, X11, agent forwarding, or escapes
+  such as `~.`; of the subsystems, SFTP alone, in `scp`. The terminals are of lines
   (desktop.md, Limits), so a shell's pty is `dumb` and full-screen
   programs cannot be used; nothing typed reaches the server until its
   line is ended, the window's size is never told, and lines typed ahead
   go to `ssh` while it runs, even after the remote shell has ended. A
-  command gets no input. `scp` copies one file, whole in memory, with
-  no `-r` and no times or modes kept. Not constant-time, as TLS.
+  command gets no input. `scp` copies one file, with no `-r` and no
+  times or modes kept, and takes an SFTP server's answers only in the
+  order it asked, as OpenSSH and `sshd` give them. A copy that stops
+  partway leaves what was written, over what was there. There is no
+  `sftp` program. Not constant-time, as TLS.
 - **`sshd` gives a shell, a command or every file, by key, to anyone
   whose key is listed.** L0S has no users, so every login is the same
   and its user name is passed over; there are no passwords, no `authorized_keys`
@@ -1095,9 +1110,8 @@ address and the PHY's ID (0x600d84a2 for this PHY's revision 2):
   CR a newline and Ctrl-D on an empty line its end. At most 16
   connections at once; one more is reset. The authorized keys are read
   again for each connection, the host key only at the start.
-- **SFTP is what OpenSSH's `sftp` and `scp` need.** `scp -O`, the older
-  protocol, is not served, which L0S's own `scp` speaks, so one board
-  cannot `scp` to another. A file is written in order, anew or at its
+- **SFTP is what OpenSSH's `sftp` and `scp` and L0S's `scp` need.**
+  `scp -O`, the older protocol, is not served. A file is written in order, anew or at its
   end, never in its middle, and cut only to nothing; one written over
   loses what is past the last write. No times or owners, no links, no
   `df`; a name with a space is refused, as `fs`'s requests are words. A
