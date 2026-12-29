@@ -117,7 +117,16 @@ firmware's mailbox, for its menu's Back to Raspberry Pi OS. There is no desktop,
 network. The serial line is the shell's, so the player takes keys from a
 USB keyboard or a remote alone, and once it ends `run showoff DIR` plays
 another. `PI5_ETC` goes with the other `pi5-` targets too, but
-`make release`, whose system volume is the desktop's.
+`make release`, whose system volume is the desktop's. Its first stage,
+`pi5/etc`'s, has the same `dev` lines for `hvs-show` and `showoff`
+beside `hvs`'s, so a system volume whose `/etc/system` has
+[pi5/show/system](../pi5/show/system)'s lines in place of its own plays
+the show after a reboot, on the release's boot partition unchanged.
+Those lines are the system's preset `slideshow`, `/etc/startup/slideshow`
+beside `desktop`: `startup use slideshow` at the shell, or Settings'
+Startup panel, makes them `/etc/system`, and `startup revert` brings the
+desktop back, over the serial line once the show has the screen (see
+[Changing what starts](boot.md#changing-what-starts)).
 
 ### Other ways to boot
 

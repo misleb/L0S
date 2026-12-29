@@ -1,0 +1,89 @@
+; jobs_test.l0 -- tests of Settings' file work: what each op asks, and
+; what the file server's answers make of the queue.
+
+; A file server's answer: its word, then rest.
+(def reply ((word int) (rest (list int))) Message
+  (message_new 9 (append (u32_le word) rest)))
+
+; The body of the request j makes next, or "none".
+(def asked ((j SgJobs)) (list int)
+  (match (sg_jobs_ask j) ((None) "none") ((Some a) (.body a))))
+
+; j once its request is out and m answers it.
+(def after ((j SgJobs) (m Message)) SgAnswered
+  (sg_jobs_answered (sg_jobs_asked j) m))
+
+; What an answer ended with, as text.
+(def done_text ((a SgAnswered)) (list int)
+  (match (.done a)
+    ((None) "-")
+    ((Some d)
+      (match d
+        ((SgGot p t) (append "got " (append p (append ": " t))))
+        ((SgWrote p) (append "wrote " p))
+        ((SgRenamed t) (append "renamed to " t))
+        ((SgListed d ns) (append "listed " (unwords ns)))
+        ((SgFailed op why) (append "failed: " why))))))
+
+(def one ((op SgOp)) SgJobs (sg_jobs_more (sg_jobs_none) (cons op (nil SgOp))))
+
+; A read asks open, then reads until a read brings nothing.
+(def test_read () int
+  (let (j (one (SgRead "/etc/system"))
+        a (after j (reply 5 ""))
+        b (after (.jobs a) (reply 5 "hello"))
+        c (after (.jobs b) (reply 0 "")))
+    (add (check_str "open" (asked j) "open 1 /etc/system")
+         (add (check_str "read" (asked (.jobs a)) "read 5 4092")
+              (add (check_str "got" (done_text c) "got /etc/system: hello")
+                   (check_str "nothing more" (asked (.jobs c)) "none"))))))
+
+; A request out is not asked again.
+(def test_once () int
+  (check_str "out" (asked (sg_jobs_asked (one (SgRead "/etc/system")))) "none"))
+
+(def test_read_missing () int
+  (check_str "not there" (done_text (after (one (SgRead "/etc/system.previous")) (reply -3 ""))) "failed: /etc/system.previous: not there"))
+
+; A write opens anew, writes, and closes, waiting for the close.
+(def test_write () int
+  (let (j (one (SgWrite "/etc/system.new" "start /bin/sh\n"))
+        a (after j (reply 4 ""))
+        b (after (.jobs a) (reply 14 ""))
+        c (after (.jobs b) (reply 0 "")))
+    (add (check_str "open" (asked j) "open 2 /etc/system.new")
+         (add (check_str "write" (asked (.jobs a)) "write 4 start /bin/sh\n")
+              (add (check_str "close" (asked (.jobs b)) "close 4")
+                   (check_str "wrote" (done_text c) "wrote /etc/system.new"))))))
+
+; A write taken in part writes the rest next.
+(def test_write_part () int
+  (let (opened (.jobs (after (one (SgWrite "/f" "abcdef")) (reply 4 "")))
+        part (.jobs (after opened (reply 4 ""))))
+    (check_str "the rest" (asked part) "write 4 ef")))
+
+; A failed write ends the rest of the queue: a change goes all the way or
+; stops.
+(def test_write_failed () int
+  (let a (after (sg_jobs_more (one (SgWrite "/etc/system.new" "x")) (cons (SgRename "/etc/system.new" "/etc/system") (nil SgOp))) (reply -9 ""))
+    (add (check_str "why" (done_text a) "failed: /etc/system.new: no such folder, or it cannot be written")
+         (check_bool "nothing left" (sg_jobs_busy (.jobs a)) false))))
+
+; A failed read does not: the next op goes on.
+(def test_read_failed_goes_on () int
+  (let a (after (sg_jobs_more (one (SgRead "/a")) (cons (SgRead "/b") (nil SgOp))) (reply -3 ""))
+    (check_str "the next" (asked (.jobs a)) "open 1 /b")))
+
+(def test_rename () int
+  (let j (one (SgRename "/etc/system.new" "/etc/system"))
+    (add (check_str "asked" (asked j) "rename /etc/system.new /etc/system")
+         (check_str "done" (done_text (after j (reply 0 ""))) "renamed to /etc/system"))))
+
+(def test_list () int
+  (let j (one (SgList "/etc/startup"))
+    (add (check_str "asked" (asked j) "list /etc/startup")
+         (check_str "names, sorted" (done_text (after j (reply 3 "slideshow 120\ndesktop 300\nold/ 0\n"))) "listed desktop old/ slideshow"))))
+
+; No answer at all, as from no file server, fails the op.
+(def test_no_server () int
+  (check_str "failed" (done_text (after (one (SgList "/etc/startup")) (RecvFailed))) "failed: /etc/startup: the file server refused, -5"))

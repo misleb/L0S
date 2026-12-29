@@ -1,0 +1,151 @@
+; settings_test.l0 -- tests of Settings' Startup panel: what it shows,
+; its changes, and what it writes.
+
+(def none () UiEvent (UiOther 0 ""))
+
+; The demo's system: a shell, the font service, the desktop.
+(def demo_text () (list int) "# the demo\nstart /bin/sh\nstart /sbin/font\nstart /sbin/wm\n")
+
+; The panel with the demo's system read from a volume, and the presets.
+(def loaded () Settings
+  (.presets (.writable (sg_got (settings_new) (startup_file) (demo_text)) true) (split_spaces "desktop slideshow")))
+
+; s after action.
+(def act ((s Settings) (action (list int))) Settings (settings_update s action (none)))
+
+; The lines' commands, | after each.
+(def lines_of ((s Settings)) (list int) (lines_text (.lines (.start s))))
+
+(def lines_text ((ls (list StartupLine))) (list int)
+  (if (is_empty ls) "" (append (startup_command (head ls)) (append "|" (lines_text (tail ls))))))
+
+; s laid out as its window.
+(def laid ((s Settings)) (list UiNode) (ui_laid (settings_view s) 820 600))
+
+(def test_new () int
+  (add (check_bool "not loaded" (.loaded (settings_new)) false)
+       (check_bool "says it reads" (ui_has_text (laid (settings_new)) "Reading /etc/system...") true)))
+
+(def test_loaded_view () int
+  (let ns (laid (loaded))
+    (add (check_bool "the desktop" (ui_has_text ns "wm") true)
+         (add (check_bool "what it is" (ui_has_text ns "The desktop: windows, the top bar and the launcher") true)
+              (check_bool "a preset" (ui_has_target ns "app.preset.slideshow") true)))))
+
+; Nothing changed, nothing to apply.
+(def test_unchanged () int
+  (add (check_bool "unchanged" (sg_changed (loaded)) false)
+       (check_bool "no Apply" (ui_has_target (laid (loaded)) "app.apply") false)))
+
+(def test_down () int
+  (let s (act (loaded) "app.down.1")
+    (add (check_str "wm before font" (lines_of s) "/bin/sh|/sbin/wm|/sbin/font|")
+         (add (check_bool "changed" (sg_changed s) true)
+              (check_bool "only a warning: Apply" (ui_has_target (laid s) "app.apply") true)))))
+
+; The shell moved down is bad: no Apply, and why said.
+(def test_bad_no_apply () int
+  (let s (act (loaded) "app.down.0")
+    (add (check_bool "no Apply" (ui_has_target (laid s) "app.apply") false)
+         (check_bool "why" (ui_has_text (laid s) "error at 1: The shell, /bin/sh, must start first: boot waits for it, and stops when it ends") true))))
+
+(def test_remove () int
+  (check_str "font gone" (lines_of (act (loaded) "app.remove.1")) "/bin/sh|/sbin/wm|"))
+
+(def test_discard () int
+  (check_str "as read" (lines_of (act (act (loaded) "app.remove.1") "app.discard")) "/bin/sh|/sbin/font|/sbin/wm|"))
+
+; A click on a line opens it, its program and arguments in the entries.
+(def test_edit_opens () int
+  (let s (act (loaded) "lines.select.2")
+    (add (check_str "program" (.text (.prog s)) "/sbin/wm")
+         (check_bool "the dialog" (ui_has_text (laid s) "Change wm") true))))
+
+; Added by name, with arguments, at the end.
+(def test_add () int
+  (let s (act (.args (.prog (act (loaded) "app.add") (sg_entry "inet")) (sg_entry "dhcp")) "dialog.save")
+    (add (check_str "at the end" (lines_of s) "/bin/sh|/sbin/font|/sbin/wm|/sbin/inet dhcp|")
+         (check_bool "the dialog closed" (eq (.dialog s) (SgNoDialog)) true))))
+
+; The dialog says what the program takes, and whether the arguments are
+; that.
+(def test_dialog_takes () int
+  (let (s (.args (.prog (act (loaded) "app.add") (sg_entry "hvs-show")) (sg_entry "x"))
+        ns (laid s))
+    (add (check_bool "what it is" (ui_has_text ns "The Raspberry Pi 5's display, for a slideshow in place of the desktop") true)
+         (check_bool "not these" (ui_has_text ns "It takes no arguments") true))))
+
+(def test_edit_args () int
+  (let s (act (.args (act (loaded) "lines.select.0") (sg_entry "vt1")) "dialog.save")
+    (check_str "the shell on vt1" (lines_of s) "/bin/sh vt1|/sbin/font|/sbin/wm|")))
+
+; Apply writes the new, keeps the old, renames the new in, then reads
+; the page again.
+(def test_apply () int
+  (let j (.jobs (act (act (loaded) "app.remove.2") "app.apply"))
+    (add (check_int "ops" (length (.ops j)) 6)
+         (check_bool "the new first" (eq (head (.ops j)) (SgWrite (startup_new_file) "# the demo\nstart /bin/sh\nstart /sbin/font\n")) true))))
+
+; Its old text is what /etc/system held.
+(def test_apply_keeps () int
+  (let j (.jobs (act (act (loaded) "app.remove.2") "app.apply"))
+    (check_bool "the old kept" (eq (nth (.ops j) 1) (SgWrite (startup_previous_file) (demo_text))) true)))
+
+; Renamed in, it says so.
+(def test_applied_note () int
+  (let s (sg_done (act (act (loaded) "app.remove.2") "app.apply") (SgRenamed (startup_file)))
+    (check_str "said" (.note s) "Applied: seen at the next boot. Revert brings back what started before.")))
+
+; What came of a change has a line of its own, above the buttons, so a
+; long one is cut short, never widening the page: in its window, 820
+; wide, Revert and Discard still end at least 18 short of its right
+; edge, the page's margin (ui_space_l), after Apply and with a preset
+; loaded, whose note is longer still.
+(def test_note_own_line () int
+  (let (applied (.previous (.note (loaded) "Applied: seen at the next boot. Revert brings back what started before. And a little more to say.") "x")
+        preset (sg_got (.previous (loaded) "x") "/etc/startup/slideshow" "start /bin/sh\nstart /sbin/hvs-show\n"))
+    (add (check_bool "after Apply" (sg_ends_by (ui_target_at (laid applied) "app.revert") 802) true)
+         (check_bool "a preset loaded" (sg_ends_by (ui_target_at (laid preset) "app.discard") 802) true))))
+
+; Whether a node at "X Y W H" ends by x.
+(def sg_ends_by ((at (list int)) (x int)) bool
+  (let ws (split_spaces at)
+    (and (eq (length ws) 4)
+         (le (add (word_or_zero (nth ws 0)) (word_or_zero (nth ws 2))) x))))
+
+(def word_or_zero ((w (list int))) int (match (word_number w) ((None) 0) ((Some n) n)))
+
+; A write that failed is said, and the page read again.
+(def test_not_written () int
+  (let s (sg_failed (loaded) (SgWrite (startup_new_file) "x") "/etc/system.new: not allowed")
+    (add (check_str "said" (.note s) "Not changed: /etc/system.new: not allowed")
+         (check_int "read again" (length (.ops (.jobs s))) 3))))
+
+; A preset read is loaded in place of the lines, not yet applied.
+(def test_preset () int
+  (let s (sg_got (act (loaded) "app.preset.slideshow") "/etc/startup/slideshow" "start /bin/sh\nstart /sbin/hvs-show\n")
+    (add (check_str "its lines" (lines_of s) "/bin/sh|/sbin/hvs-show|")
+         (check_bool "to apply" (sg_changed s) true))))
+
+(def test_preset_asked () int
+  (check_bool "read" (eq (.ops (.jobs (act (loaded) "app.preset.slideshow"))) (cons (SgRead "/etc/startup/slideshow") (nil SgOp))) true))
+
+; Revert is offered once something started before.
+(def test_revert () int
+  (let s (.previous (loaded) "start /bin/sh\n")
+    (add (check_bool "no previous, no Revert" (ui_has_target (laid (loaded)) "app.revert") false)
+         (check_bool "Revert" (ui_has_target (laid s) "app.revert") true))))
+
+(def test_reverted () int
+  (let j (.jobs (act (act (.previous (loaded) "start /bin/sh\n") "app.revert") "dialog.revert"))
+    (check_bool "writes the previous" (eq (head (.ops j)) (SgWrite (startup_new_file) "start /bin/sh\n")) true)))
+
+; From the initramfs: read at once, and nothing can be written.
+(def test_initramfs () int
+  (let s (sg_from_initramfs (settings_new) ((Ok bytes (list int)) (bytes_from_list (demo_text))) (nil (list int)))
+    (add (check_bool "read" (.loaded s) true)
+         (check_bool "said" (ui_has_text (laid s) "/ is the initramfs, which cannot be written: boot from a system volume to change what starts") true))))
+
+; Under an operating system there is no compositor.
+(def test_no_compositor () int
+  (check_int "fails" (settings) 1))

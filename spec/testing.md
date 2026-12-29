@@ -1015,19 +1015,20 @@ QEMU's screendump has there. Without mtools it is skipped.
 [tests/launcher.sh](../tests/launcher.sh) boots the screen tests' initramfs
 and clicks the top bar's Applications with the tablet: the launcher
 opens, Applications on its pill and the page's ground showing, and
-Terminal's icon, its dark square, in the grid's eighth cell. Esc closes
+Terminal's icon, its dark square, in the grid's ninth cell, the first
+of its second row, after Settings. Esc closes
 it, and so does a click on the page. A click on Terminal starts it: `run
 windows` lists its window, titled `/`, its shell's folder, in front, and
 the top bar names it Terminal, a pixel of the `T` lit as Source Sans 3's
 glyph covers it, where its title, `/`, would show none.
 
 [tests/launcher-install.sh](../tests/launcher-install.sh) boots a system
-volume (`root=`) with `wm` and no window, opens the launcher with nine
-apps, and installs a tenth from the shell, a bundle `Extra.app` of a copy
+volume (`root=`) with `wm` and no window, opens the launcher, and
+installs another app from the shell, a bundle `Extra.app` of a copy
 of Terminal's program and icon and a manifest `write` and `append` make.
-Opened again, the launcher shows it in the fourth cell, Terminal and
-Widgets on a second row, and a click on it starts it, the top bar naming
-it Extra.
+Opened again, the launcher shows it in the fourth cell, Terminal moved
+on to the tenth, and a click on it starts it, the top bar naming it
+Extra.
 
 [tests/fontview.sh](../tests/fontview.sh) boots the screen tests'
 initramfs and opens Fonts from the launcher: four cards, each its face's

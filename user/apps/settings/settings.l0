@@ -1,0 +1,418 @@
+; settings.l0 -- Settings, the system's configuration, as GNOME's Settings
+; keeps it: a sidebar of panels, each a page. Its first panel, Startup,
+; is what boot starts, /etc/system, in order: each program a row, with
+; its arguments and what it is, moved up or down, removed, or opened to
+; change its program and arguments, which the catalog checks as they are
+; typed and explains (sys/startup_services.l0); programs added; a preset
+; from /etc/startup loaded in place of the lines; and what is wrong with
+; the lines said under them. Nothing is written until Apply, which is
+; offered only once nothing is bad: then the lines are written as the
+; startup command writes them, the last kept as /etc/system.previous,
+; which Revert brings back. All of it is seen at the next boot.
+;
+; The files are read and written through the file server without
+; waiting (jobs.l0), so the window answers while they are. While / is the
+; initramfs nothing can be written, and the page says so.
+;
+;   settings      its window, until it is closed
+
+; ----------------------------------------------------------------- state
+
+; A dialog over the page: none; the program at a line changed; a
+; program added; going back to what started before, asked first.
+(data SgDialog (SgNoDialog) (SgEdit (line int)) (SgAdd) (SgAskRevert))
+
+; The app: the sidebar's panel; what /etc/system holds, as read; its
+; lines as changed here; why it could not be read, or empty; what
+; started before, /etc/system.previous's text, or empty if none; the
+; presets' names; whether / can be written; whether the first read is
+; done; what came of the last change, said along the foot; the list's
+; first row shown; the dialog; its two entries; the file work under way;
+; and what to say once a change is renamed in.
+(data Settings (Settings (panel (list int)) (saved (list int)) (start Startup) (failed (list int)) (previous (list int))
+                         (presets (list (list int))) (writable bool) (loaded bool) (note (list int)) (first int)
+                         (dialog SgDialog) (prog UiEntryText) (args UiEntryText) (jobs SgJobs) (done_note (list int))))
+
+; Nothing read yet.
+(def settings_new () Settings
+  (Settings "startup" "" (sg_empty) "" "" (nil (list int)) false false "" 0 (SgNoDialog) (UiEntryText "" 0) (UiEntryText "" 0) (sg_jobs_none) ""))
+
+; A startup of no lines.
+(def sg_empty () Startup (Startup (nil (list int)) (nil StartupLine) (nil (list int))))
+
+; The list's prefix: a click on line K sets off lines.select.K.
+(def sg_lines () (list int) "lines")
+
+; The dialog's entries: the program, and its arguments.
+(def sg_prog () (list int) "prog")
+(def sg_args () (list int) "args")
+
+; Whether the lines are changed from what /etc/system holds.
+(def sg_changed ((s Settings)) bool
+  (and (.loaded s) (not (eq (startup_text (.start s)) (.saved s)))))
+
+; Whether file work is under way.
+(def sg_busy ((s Settings)) bool (sg_jobs_busy (.jobs s)))
+
+; What is wrong with the lines.
+(def sg_problems ((s Settings)) (list StartupProblem) (startup_problems (.start s)))
+
+; Whether the lines can be applied: changed, nothing bad, / writable, and
+; nothing under way.
+(def sg_can_apply ((s Settings)) bool
+  (and (sg_changed s) (and (.writable s) (and (not (sg_busy s)) (not (startup_any_bad (sg_problems s)))))))
+
+; Whether Revert can be asked: something started before, / writable,
+; nothing under way.
+(def sg_can_revert ((s Settings)) bool
+  (and (not (is_empty (.previous s))) (and (.writable s) (not (sg_busy s)))))
+
+; ------------------------------------------------------------------ view
+
+; The window: the sidebar of panels beside the panel's page; and over
+; it, while one is open, a dialog.
+(def settings_view ((s Settings)) UiWidget
+  (let page (ui_split (UiSidebar (ui_sidebar_w) (sg_side_rows) "side" (.panel s)) (sg_startup_page s))
+    (match (.dialog s)
+      ((SgNoDialog) page)
+      ((SgEdit i) (UiModal page (sg_line_alert s true)))
+      ((SgAdd) (UiModal page (sg_line_alert s false)))
+      ((SgAskRevert) (UiModal page (sg_revert_alert s))))))
+
+; The sidebar's panels: Startup alone, so far.
+(def sg_side_rows () (list UiSideRow)
+  (cons (UiSideRow "startup" "system-shutdown" "Startup" "What boot starts" (nil UiCov)) (nil UiSideRow)))
+
+; The Startup page: what it is, what stops a change, the presets and
+; Add, the lines, what is wrong with them, what came of the last change
+; on a line of its own, and along the foot Revert, Discard and Apply.
+(def sg_startup_page ((s Settings)) UiWidget
+  (ui_page "Startup" "What boot starts, in order, from /etc/system: the first it waits for. A change is seen at the next boot."
+           (append (sg_banner s)
+                   (cons (sg_tools s)
+                         (cons (UiExpand (sg_body s))
+                               (append (sg_problem_rows (sg_problems s) 3)
+                                       (cons (sg_note_row s) (cons (sg_foot s) (nil UiWidget)))))))))
+
+; What stops a change, if anything does: / the initramfs, or /etc/system
+; not read.
+(def sg_banner ((s Settings)) (list UiWidget)
+  (if (not (is_empty (.failed s))) (cons (UiShrinks (UiStatus (UiBad) (.failed s))) (nil UiWidget))
+      (and (.loaded s) (not (.writable s))) (cons (UiShrinks (UiStatus (UiWarn) "/ is the initramfs, which cannot be written: boot from a system volume to change what starts")) (nil UiWidget))
+      (nil UiWidget)))
+
+; The presets, a button each, and Add at the end.
+(def sg_tools ((s Settings)) UiWidget
+  (UiBox (UiH) (ui_space_s)
+         (append (if (is_empty (.presets s)) (nil UiWidget) (cons (UiLabel "Presets" (UiDimmed) (UiStart)) (sg_preset_buttons s (.presets s))))
+                 (cons (UiExpand (UiSpace 0 0))
+                       (cons (UiButton "app.add" "list-add" "Add" (UiBtnRegular) (.loaded s)) (nil UiWidget))))))
+
+; A button for each preset named, setting off app.preset.NAME.
+(def sg_preset_buttons ((s Settings) (names (list (list int)))) (list UiWidget)
+  (if (is_empty names)
+      (nil UiWidget)
+      (cons (UiButton (append "app.preset." (head names)) "" (sg_title (head names)) (UiBtnRegular) (and (.loaded s) (not (sg_busy s))))
+            (sg_preset_buttons s (tail names)))))
+
+; A name with its first letter a capital.
+(def sg_title ((name (list int))) (list int)
+  (if (is_empty name) name (let c (head name) (cons (if (and (ge c 97) (le c 122)) (sub c 32) c) (tail name)))))
+
+; The lines, or while none is read, what it waits for.
+(def sg_body ((s Settings)) UiWidget
+  (if (not (.loaded s)) (UiStatusPage "system-shutdown" "Reading /etc/system..." "")
+      (eq (startup_count (.start s)) 0) (UiStatusPage "system-shutdown" "Nothing Starts" "Add the shell, /bin/sh, first, or use a preset")
+      (UiList (UiListData (sg_lines) (sg_rows (.lines (.start s)) 0 (startup_count (.start s)) (nil UiListRow)) (.first s)))))
+
+; Each line a row: its command, what it is under it, and at its end Up,
+; Down and Remove; a click on it opens it.
+(def sg_rows ((ls (list StartupLine)) (i int) (n int) (acc (list UiListRow))) (list UiListRow)
+  (if (is_empty ls)
+      (rev acc)
+      (let (x (head ls)
+            k (digits i))
+        (sg_rows (tail ls) (add i 1) n
+                 (cons (.end (ui_list_row k (sg_line_title x) (sg_line_summary x))
+                             (UiBox (UiH) 0 (cons (UiButton (append "app.up." k) "pan-up" "" (UiBtnFlat) (gt i 0))
+                                                  (cons (UiButton (append "app.down." k) "pan-down" "" (UiBtnFlat) (lt i (sub n 1)))
+                                                        (cons (UiButton (append "app.remove." k) "user-trash" "" (UiBtnFlat) true) (nil UiWidget))))))
+                       acc)))))
+
+; A line as its row's title: the program's name and its arguments.
+(def sg_line_title ((x StartupLine)) (list int)
+  (unwords (cons (startup_name (.path x)) (.args x))))
+
+; What a line's program is, as the catalog says, or its path.
+(def sg_line_summary ((x StartupLine)) (list int)
+  (match (startup_service (.path x))
+    ((Some v) (.summary v))
+    ((None) (.path x))))
+
+; The first most of ps, a status each, and how many more if there are.
+(def sg_problem_rows ((ps (list StartupProblem)) (most int)) (list UiWidget)
+  (if (is_empty ps) (nil UiWidget)
+      (eq most 0) (cons (UiLabel (append "and " (append (digits (length ps)) " more")) (UiDimmed) (UiStart)) (nil UiWidget))
+      (cons (UiShrinks (UiStatus (if (.bad (head ps)) (UiBad) (UiWarn)) (startup_problem_text (head ps))))
+            (sg_problem_rows (tail ps) (sub most 1)))))
+
+; What came of the last change, or what is under way, a line above the
+; foot's buttons, cut short with ... where it is wider than the page, so
+; it never widens it.
+(def sg_note_row ((s Settings)) UiWidget
+  (UiShrinks (UiLabel (sg_foot_text s) (UiDimmed) (UiStart))))
+
+; The foot: Revert, Discard and Apply, at its end.
+(def sg_foot ((s Settings)) UiWidget
+  (UiBox (UiH) (ui_space_s)
+         (cons (UiExpand (UiSpace 0 0))
+               (cons (UiButton "app.revert" "" "Revert..." (UiBtnRegular) (sg_can_revert s))
+                     (cons (UiButton "app.discard" "" "Discard" (UiBtnRegular) (and (sg_changed s) (not (sg_busy s))))
+                           (cons (UiButton "app.apply" "" "Apply" (UiBtnSuggested) (sg_can_apply s)) (nil UiWidget)))))))
+
+; The foot's line.
+(def sg_foot_text ((s Settings)) (list int)
+  (if (sg_busy s) (if (.loaded s) "Writing /etc/system..." "Reading...")
+      (sg_changed s) "Changed: Apply to start these at the next boot"
+      (.note s)))
+
+; The dialog that changes the program at a line, or adds one: its
+; program and arguments typed, what the program takes and what each word
+; means, and whether the arguments are those.
+(def sg_line_alert ((s Settings) (editing bool)) UiWidget
+  (let (path (startup_program_named (sg_typed (.prog s)))
+        args (split_spaces (.text (.args s)))
+        known (startup_service path))
+    (ui_alert_form (if editing (append "Change " (startup_name path)) "Add a Program")
+                   (cons (match known ((Some v) (.summary v)) ((None) (if (is_empty (sg_typed (.prog s))) "A program to start, by name or path" (append path " is not a program Settings knows: its arguments are not checked")))) (nil (list int)))
+                   (cons (UiProps (cons (UiProp "Program" (UiEntry (sg_prog) (.prog s) "wm, or a path" (ui_entry_w 30)))
+                                        (cons (UiProp "Arguments" (UiEntry (sg_args) (.args s) "none" (ui_entry_w 30))) (nil UiProp))))
+                         (match known
+                           ((Some v) (sg_takes v args))
+                           ((None) (nil UiWidget))))
+                   (cons (ui_cancel_button)
+                         (cons (UiButton "dialog.save" "" (if editing "Change" "Add") (UiBtnSuggested) (not (is_empty (sg_typed (.prog s))))) (nil UiWidget))))))
+
+; What an entry holds, its words with one space between.
+(def sg_typed ((t UiEntryText)) (list int) (unwords (split_spaces (.text t))))
+
+; What v takes, a line each, what its words mean, and whether args are
+; one of its forms.
+(def sg_takes ((v StartupService) (args (list (list int)))) (list UiWidget)
+  (append (sg_labels (startup_usage v) (UiBody))
+          (append (sg_labels (.words v) (UiDimmed))
+                  (cons (if (startup_args_ok v args)
+                            (UiStatus (UiGood) "It takes these arguments")
+                            (UiStatus (UiBad) (if (eq (.forms v) (cons "" (nil (list int)))) "It takes no arguments" "Not what it takes, as above")))
+                        (nil UiWidget)))))
+
+; Each of ts a label of kind k, cut short with ... where it is wider
+; than the dialog.
+(def sg_labels ((ts (list (list int))) (k UiLabelKind)) (list UiWidget)
+  (if (is_empty ts) (nil UiWidget) (cons (UiShrinks (UiLabel (head ts) k (UiStart))) (sg_labels (tail ts) k))))
+
+; The dialog asking whether to go back to what started before.
+(def sg_revert_alert ((s Settings)) UiWidget
+  (ui_confirm "Revert to What Started Before?"
+              (cons "/etc/system will start what it started before the last change, from the next boot." (cons "The present lines are kept in turn, so Revert again brings them back." (nil (list int))))
+              "dialog.revert" "Revert" false))
+
+; ---------------------------------------------------------------- update
+
+; The app after action, set off with ev.
+(def settings_update ((s Settings) (action (list int)) (ev UiEvent)) Settings
+  (let (sel (ui_select_key (sg_lines) action)
+        n (startup_count (.start s)))
+    (if (not (is_empty sel)) (sg_opened_line s (sg_index sel n))
+        (eq action "app.add") (.dialog (.args (.prog s (UiEntryText "" 0)) (UiEntryText "" 0)) (SgAdd))
+        (starts_with action "app.up.") (sg_moved s (sg_index (drop_n action 7) n) -1)
+        (starts_with action "app.down.") (sg_moved s (sg_index (drop_n action 9) n) 1)
+        (starts_with action "app.remove.") (sg_removed s (sg_index (drop_n action 11) n))
+        (starts_with action "app.preset.") (sg_preset_asked s (drop_n action 11))
+        (eq action "app.discard") (sg_discarded s)
+        (eq action "app.apply") (sg_applied s)
+        (eq action "app.revert") (if (sg_can_revert s) (.dialog s (SgAskRevert)) s)
+        (eq action "dialog.revert") (sg_reverted (.dialog s (SgNoDialog)))
+        (eq action "dialog.save") (sg_saved s)
+        (or (eq action "prog.activate") (eq action "args.activate")) (sg_saved s)
+        (starts_with action "prog.") (.prog s (ui_entry_update (sg_prog) (.prog s) action ev))
+        (starts_with action "args.") (.args s (ui_entry_update (sg_args) (.args s) action ev))
+        (eq action (ui_cancel_action)) (.dialog s (SgNoDialog))
+        (.first s (ui_list_first (.first s) (sg_lines) action)))))
+
+; The line a key names, from 0 among n, or -1.
+(def sg_index ((k (list int)) (n int)) int
+  (match (word_number k)
+    ((None) -1)
+    ((Some i) (if (and (ge i 0) (lt i n)) i -1))))
+
+; The dialog that changes line i, opened with its program and arguments.
+(def sg_opened_line ((s Settings) (i int)) Settings
+  (if (lt i 0)
+      s
+      (let x (startup_at (.start s) i)
+        (.dialog (.args (.prog s (sg_entry (.path x))) (sg_entry (unwords (.args x)))) (SgEdit i)))))
+
+; An entry holding t, its cursor at the end.
+(def sg_entry ((t (list int))) UiEntryText (UiEntryText t (length t)))
+
+; Line i moved by d, up for -1.
+(def sg_moved ((s Settings) (i int) (d int)) Settings
+  (if (lt i 0) s (.start s (startup_moved (.start s) i (add i d)))))
+
+; Line i removed.
+(def sg_removed ((s Settings) (i int)) Settings
+  (if (lt i 0) s (.start s (startup_removed (.start s) i))))
+
+; The dialog's program and arguments made its line, or added at the end;
+; the dialog closed. Nothing for no program.
+(def sg_saved ((s Settings)) Settings
+  (let (what (sg_typed (.prog s))
+        args (split_spaces (.text (.args s))))
+    (if (is_empty what)
+        s
+        (let path (startup_program_named what)
+          (match (.dialog s)
+            ((SgEdit i) (.dialog (.start s (startup_changed (.start s) i path args)) (SgNoDialog)))
+            ((SgAdd) (.dialog (.start s (startup_inserted (.start s) (startup_count (.start s)) (startup_line path args))) (SgNoDialog)))
+            ((SgNoDialog) s)
+            ((SgAskRevert) s))))))
+
+; The lines as /etc/system holds them again.
+(def sg_discarded ((s Settings)) Settings
+  (.note (.start s (sg_parsed (.saved s))) ""))
+
+; text's startup, or none if it does not read.
+(def sg_parsed ((text (list int))) Startup
+  (match (startup_read text) ((Ok t) t) ((Err why) (sg_empty))))
+
+; The preset named read, to be loaded in place of the lines.
+(def sg_preset_asked ((s Settings) (name (list int))) Settings
+  (if (or (sg_busy s) (not (any_eq name (.presets s))))
+      s
+      (.jobs s (sg_jobs_more (.jobs s) (cons (SgRead (sg_preset_path name)) (nil SgOp))))))
+
+; Where the preset named is.
+(def sg_preset_path ((name (list int))) (list int)
+  (append (startup_presets_dir) (append "/" name)))
+
+; The lines written in place of /etc/system, if they can be.
+(def sg_applied ((s Settings)) Settings
+  (if (sg_can_apply s) (sg_writing s (startup_text (.start s)) "Applied: seen at the next boot. Revert brings back what started before.") s))
+
+; What started before written in place of /etc/system.
+(def sg_reverted ((s Settings)) Settings
+  (if (sg_can_revert s) (sg_writing s (.previous s) "Reverted: seen at the next boot. Revert again brings back what was undone.") s))
+
+; text written in place of /etc/system, as the startup command writes it:
+; to /etc/system.new, what it holds kept as /etc/system.previous, the new
+; renamed over it; then both read again. note is said once it is.
+(def sg_writing ((s Settings) (text (list int)) (note (list int))) Settings
+  (let old (.saved s)
+    (.done_note (.jobs s (sg_jobs_more (.jobs s)
+                                       (cons (SgWrite (startup_new_file) text)
+                                             (cons (SgWrite (startup_previous_file) old)
+                                                   (cons (SgRename (startup_new_file) (startup_file)) (sg_reads))))))
+                note)))
+
+; The reads that bring the page up to date: /etc/system, what started
+; before, the presets.
+(def sg_reads () (list SgOp)
+  (cons (SgRead (startup_file)) (cons (SgRead (startup_previous_file)) (cons (SgList (startup_presets_dir)) (nil SgOp)))))
+
+; ------------------------------------------------------------ the files
+
+; The app with what file work came to.
+(def sg_done ((s Settings) (d SgDone)) Settings
+  (match d
+    ((SgGot path text) (sg_got s path text))
+    ((SgWrote path) s)
+    ((SgRenamed to) (.note s (.done_note s)))
+    ((SgListed dir names) (.presets s (sg_files names)))
+    ((SgFailed op why) (sg_failed s op why))))
+
+; A file's text taken in: /etc/system's as the lines, what started
+; before, or a preset's in place of the lines.
+(def sg_got ((s Settings) (path (list int)) (text (list int))) Settings
+  (if (eq path (startup_file))
+      (match (startup_read text)
+        ((Ok t) (.failed (.loaded (.start (.saved s text) t) true) ""))
+        ((Err why) (.failed (.loaded (.start (.saved s text) (sg_empty)) true) why)))
+      (eq path (startup_previous_file)) (.previous s text)
+      (match (startup_read text)
+        ((Ok t) (.note (.start s t) (append "Preset " (append (startup_name path) " loaded: Apply to start it at the next boot"))))
+        ((Err why) (.note s (append path (append ": " why)))))))
+
+; A file work that failed: /etc/system not read said; nothing started
+; before if that is not there; a change not made said, and the page read
+; again.
+(def sg_failed ((s Settings) (op SgOp) (why (list int))) Settings
+  (match op
+    ((SgRead path) (if (eq path (startup_file)) (.failed (.loaded s true) why)
+                       (eq path (startup_previous_file)) (.previous s "")
+                       (.note s why)))
+    ((SgList dir) (.presets s (nil (list int))))
+    ((SgWrite path text) (sg_not_written s why))
+    ((SgRename from to) (sg_not_written s why))))
+
+; A change not made: said, and the page read again.
+(def sg_not_written ((s Settings) (why (list int))) Settings
+  (.note (.jobs s (sg_jobs_more (.jobs s) (sg_reads))) (append "Not changed: " why)))
+
+; The names that are files, not folders.
+(def sg_files ((names (list (list int)))) (list (list int))
+  (if (is_empty names) names
+      (ends_with (head names) "/") (sg_files (tail names))
+      (cons (head names) (sg_files (tail names)))))
+
+; The page read from the initramfs, at once, as / is: nothing there can
+; be written, and the kernel answers without a file server.
+(def sg_from_initramfs ((s Settings) (system (Result bytes (list int))) (presets (list (list int)))) Settings
+  (let r (match system
+           ((Ok b) (sg_got s (startup_file) (bytes_to_list b)))
+           ((Err why) (.failed (.loaded s true) (append (startup_file) (append ": " why)))))
+    (.presets (.writable r false) presets)))
+
+; ------------------------------------------------------------------ loop
+
+; A step of the window: the page read as it opens, from the file server,
+; or from the initramfs while / is that; a file server's answer taken;
+; the dialog's program entry given the focus as it opens; and the next
+; file request asked.
+(def settings_step ((s Settings) (action (list int)) (ev UiEvent) (w UiWin)) (UiStepped Settings)
+  (let (opening (and (eq action "app.add") (not (sg_busy s)))
+        editing (not (is_empty (ui_select_key (sg_lines) action)))
+        t (if (eq action (ui_start_action)) (sg_started s) (sg_answered (settings_update s action ev) ev)))
+    (sg_ask (if (or opening editing) (ui_win_focusing w (append (sg_prog) ".entry")) w) t)))
+
+; The page read, as the window opens.
+(def sg_started ((s Settings)) Settings
+  (if (on_initramfs (startup_file))
+      (sg_from_initramfs s (read_whole (startup_file)) (sg_files (entry_children (entry_paths) (startup_presets_dir))))
+      (.writable (.jobs s (sg_jobs_more (.jobs s) (sg_reads))) true)))
+
+; s with a file server's answer in ev, if it brings one.
+(def sg_answered ((s Settings) (ev UiEvent)) Settings
+  (match (ui_reply_of ev)
+    ((UiNoReply) s)
+    ((UiReplyTo tag m)
+      (if (not (eq tag (sg_tag)))
+          s
+          (match (sg_jobs_answered (.jobs s) m)
+            ((SgAnswered j d)
+              (match d
+                ((None) (.jobs s j))
+                ((Some x) (sg_done (.jobs s j) x)))))))))
+
+; The tag of the file server's answers.
+(def sg_tag () int 7)
+
+; The next file request asked, if one is to be.
+(def sg_ask ((w UiWin) (s Settings)) (UiStepped Settings)
+  (match (sg_jobs_ask (.jobs s))
+    ((None) (UiStepped w s))
+    ((Some a) (UiStepped (ui_win_ask w (sg_tag) (.port a) (.body a)) (.jobs s (sg_jobs_asked (.jobs s)))))))
+
+; Its window, until it is closed.
+(def settings () int
+  (ui_run "settings" "Settings" 820 600 (settings_new) settings_view settings_step))

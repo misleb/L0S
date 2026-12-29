@@ -101,3 +101,9 @@ To be written with the steps.
   nothing yet: Settings is what it will open. A Sound panel, since the
   menu's volume slider sets the server's volume only until a reload or
   a boot.
+- 2026-12-28: [0086](0086-settings-startup.md) is the first step toward
+  this goal. It added Settings with one panel, Startup, which covers what
+  `/etc/system` starts, plus `/bin/startup`, the `settings` command this
+  goal asked for, though only for that one file. The Boot panel's
+  `cmdline.txt` words are still to do. New panels go beside Startup in
+  its sidebar.

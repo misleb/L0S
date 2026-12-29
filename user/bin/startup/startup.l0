@@ -1,0 +1,294 @@
+; startup.l0 -- startup, what boot starts, /etc/system, shown and changed
+; at the shell: the same changes Settings' Startup panel makes, for a
+; board with no desktop, at the serial line's shell above all. Each
+; change is checked first, and refused if boot would not start it as
+; meant (the first not the shell, two displays, arguments a program does
+; not take); then written as the panel writes it, the last one kept as
+; /etc/system.previous, which revert brings back. A change is seen at the
+; next boot. / must be a system volume: the initramfs cannot be written.
+;
+;   startup                    what starts, in order, numbered, and what
+;                              is wrong with it
+;   startup check [FILE]       what is wrong with /etc/system or FILE: 1
+;                              if anything is bad
+;   startup services           the programs it knows
+;   startup options PROGRAM    what PROGRAM takes, and what each word means
+;   startup presets            the presets there are, /etc/startup's
+;   startup use PRESET         start what the preset starts
+;   startup revert             start what started before the last change
+;                              (again, to undo that)
+;   startup add [N] PROGRAM [ARG ...]
+;                              PROGRAM started Nth, or last
+;   startup args N [ARG ...]   the Nth started with these arguments
+;   startup remove N           the Nth not started
+;   startup move N M           the Nth started Mth
+
+; Says why, as startup.
+(def complain ((why (list int))) int (complain_as "startup" why))
+
+; How it is used, a line each.
+(def usage () (list int)
+  "usage: startup [check [FILE] | services | options PROGRAM | presets | use PRESET | revert | add [N] PROGRAM [ARG ...] | args N [ARG ...] | remove N | move N M]")
+
+; ------------------------------------------------------------------ text
+
+; s's start lines numbered from 1, a line each, then what is wrong.
+(def listing ((s Startup)) (list int)
+  (rev (push (problems_text (startup_problems s)) (numbered (.lines s) 1 (push "/etc/system starts, in order:\n" (nil int))))))
+
+; Each of ls, from n, onto acc: its number, then what it starts.
+(def numbered ((ls (list StartupLine)) (n int) (acc (list int))) (list int)
+  (if (is_empty ls)
+      acc
+      (numbered (tail ls) (add n 1) (push "\n" (push (startup_command (head ls)) (push "  " (push (pad_left (digits n) 4) acc)))))))
+
+; Each of ps on a line of its own.
+(def problems_text ((ps (list StartupProblem))) (list int)
+  (if (is_empty ps) "" (append (startup_problem_text (head ps)) (append "\n" (problems_text (tail ps))))))
+
+; The programs the catalog knows, a line each: name, path, what it is.
+(def services_text () (list int)
+  (services_lines (startup_known) (nil int)))
+
+; services_text's loop, onto acc, reversed.
+(def services_lines ((ps (list (list int))) (acc (list int))) (list int)
+  (if (is_empty ps)
+      (rev acc)
+      (let v (startup_entry (head ps))
+        (services_lines (tail ps) (push "\n" (push (.summary v) (push (pad_right (.path v) 31) (push "  " acc))))))))
+
+; What v takes, its usage lines and then its words, and whether it needs
+; a dev line.
+(def options_text ((v StartupService)) (list int)
+  (let (forms (join_with "\n" (map_indent (startup_usage v)))
+        words (join_with "\n" (map_indent (.words v))))
+    (append (.summary v)
+            (append "\nusage:\n"
+                    (append forms
+                            (append (if (is_empty (.words v)) "" (append "\nwhere:\n" words))
+                                    (if (.driver v) "\nIt drives a device: the first stage's inittab needs a dev line for it.\n" "\n")))))))
+
+; Each of ls indented.
+(def map_indent ((ls (list (list int)))) (list (list int))
+  (if (is_empty ls) ls (cons (append "  " (head ls)) (map_indent (tail ls)))))
+
+; The presets named, a line each, with what each is.
+(def presets_text ((names (list (list int)))) (list int)
+  (if (is_empty names)
+      "no presets: /etc/startup holds none\n"
+      (presets_lines names (nil int))))
+
+; presets_text's loop, onto acc, reversed.
+(def presets_lines ((names (list (list int))) (acc (list int))) (list int)
+  (if (is_empty names)
+      (rev acc)
+      (presets_lines (tail names) (push "\n" (push (startup_preset_summary (head names)) (push (pad_right (head names) 12) (push "  " acc)))))))
+
+; ---------------------------------------------------------------- changes
+
+; The line number w is, from 1, as an index from 0 among n lines; or
+; -1 if it is none of them. With more, one past the end too.
+(def line_index ((w (list int)) (n int) (more bool)) int
+  (match (word_number w)
+    ((None) -1)
+    ((Some k) (if (and (ge k 1) (le k (if more (add n 1) n))) (sub k 1) -1))))
+
+; s changed as words ask, a change command and its arguments; or why not.
+(def edited ((s Startup) (words (list (list int)))) (Result Startup (list int))
+  (let (op (head words)
+        rest (tail words)
+        n (startup_count s))
+    (if (eq op "add") (edited_add s rest n)
+        (eq op "remove") (if (eq (length rest) 1) (edited_at s rest n) (bad_change "remove N"))
+        (eq op "move") (edited_move s rest n)
+        (eq op "args") (if (is_empty rest) (bad_change "args N [ARG ...]") (edited_args s rest n))
+        (bad_change (usage)))))
+
+; Why a change was refused: it is used so.
+(def bad_change ((how (list int))) (Result Startup (list int))
+  ((Err Startup (list int)) (append "usage: startup " how)))
+
+; A line number out of range, said.
+(def no_line ((w (list int)) (n int)) (Result Startup (list int))
+  ((Err Startup (list int)) (append "no line " (append w (append ": /etc/system starts " (append (digits n) " programs"))))))
+
+; add [N] PROGRAM [ARG ...].
+(def edited_add ((s Startup) (rest (list (list int))) (n int)) (Result Startup (list int))
+  (if (is_empty rest) (bad_change "add [N] PROGRAM [ARG ...]")
+      (and (is_number (head rest)) (not (is_empty (tail rest))))
+      (let i (line_index (head rest) n true)
+        (if (lt i 0)
+            (no_line (head rest) n)
+            ((Ok Startup (list int)) (startup_inserted s i (startup_line (startup_program_named (head (tail rest))) (tail (tail rest)))))))
+      ((Ok Startup (list int)) (startup_inserted s n (startup_line (startup_program_named (head rest)) (tail rest))))))
+
+; remove N.
+(def edited_at ((s Startup) (rest (list (list int))) (n int)) (Result Startup (list int))
+  (let i (line_index (head rest) n false)
+    (if (lt i 0) (no_line (head rest) n) ((Ok Startup (list int)) (startup_removed s i)))))
+
+; move N M.
+(def edited_move ((s Startup) (rest (list (list int))) (n int)) (Result Startup (list int))
+  (if (not (eq (length rest) 2))
+      (bad_change "move N M")
+      (let (i (line_index (head rest) n false)
+            j (line_index (head (tail rest)) n false))
+        (if (lt i 0) (no_line (head rest) n)
+            (lt j 0) (no_line (head (tail rest)) n)
+            ((Ok Startup (list int)) (startup_moved s i j))))))
+
+; args N [ARG ...].
+(def edited_args ((s Startup) (rest (list (list int))) (n int)) (Result Startup (list int))
+  (let i (line_index (head rest) n false)
+    (if (lt i 0)
+        (no_line (head rest) n)
+        ((Ok Startup (list int)) (startup_changed s i (.path (startup_at s i)) (tail rest))))))
+
+; Why s may not be written: its bad problems, or the programs it starts
+; that are not there, as missing says of each path; empty if none.
+(def refusal ((s Startup) (missing (list (list int)))) (list int)
+  (let bad (bad_only (startup_problems s))
+    (if (not (is_empty bad)) (append "not changed, since boot would not start it as meant:\n" (problems_text bad))
+        (not (is_empty missing)) (append "not changed: no program " (join_with ", no program " missing))
+        "")))
+
+; The bad ones of ps.
+(def bad_only ((ps (list StartupProblem))) (list StartupProblem)
+  (if (is_empty ps) ps (if (.bad (head ps)) (cons (head ps) (bad_only (tail ps))) (bad_only (tail ps)))))
+
+; The paths of s's lines that are not a program: each asked of / with
+; path_is_program.
+(def missing_programs ((ls (list StartupLine))) (list (list int))
+  (if (is_empty ls)
+      (nil (list int))
+      (let p (.path (head ls))
+        (if (path_is_program p) (missing_programs (tail ls)) (cons p (missing_programs (tail ls)))))))
+
+; What it says once a change is written.
+(def changed_text ((s Startup)) (list int)
+  (append (listing s)
+          "Changed: seen at the next boot. The last is kept as /etc/system.previous: startup revert brings it back.\n"))
+
+; ----------------------------------------------------------------- files
+
+; The text of the file at path, or why not.
+(def text_of ((path (list int))) (Result (list int) (list int))
+  (match (read_whole path)
+    ((Err why) ((Err (list int) (list int)) (append path (append ": " why))))
+    ((Ok b) ((Ok (list int) (list int)) (bytes_to_list b)))))
+
+; The text of the file at path, read: its startup, or why not.
+(def startup_of ((path (list int))) (Result Startup (list int))
+  (match (text_of path)
+    ((Err why) ((Err Startup (list int)) why))
+    ((Ok t) (startup_read t))))
+
+; /etc/system made text, the text it held kept as /etc/system.previous:
+; text written to /etc/system.new, old to /etc/system.previous, and the
+; new renamed over /etc/system, so /etc/system is always one or the other
+; whole. Empty, or why not.
+(def replaced ((text (list int)) (old (list int))) (list int)
+  (if (on_initramfs (startup_file))
+      "/ is the initramfs, which cannot be written: boot from a system volume to change what starts"
+      (let w (write_whole (startup_new_file) (bytes_from_list text))
+        (if (not (is_empty w))
+            (append (startup_new_file) (append ": " w))
+            (let p (write_whole (startup_previous_file) (bytes_from_list old))
+              (if (not (is_empty p))
+                  (append (startup_previous_file) (append ": " p))
+                  (let r (done_why (rename_file (startup_new_file) (startup_file)))
+                    (if (is_empty r) "" (append (startup_file) (append ": " r))))))))))
+
+; The text /etc/system holds, or empty if it holds none: what a change
+; keeps as the previous.
+(def current_text () (list int)
+  (match (text_of (startup_file)) ((Err why) "") ((Ok t) t)))
+
+; s written in place of what starts, if nothing about it is refused:
+; its listing said, 0; or why not, 1.
+(def written ((s Startup)) int
+  (let why (refusal s (missing_programs (.lines s)))
+    (if (not (is_empty why))
+        (complain why)
+        (let r (replaced (startup_text s) (current_text))
+          (if (is_empty r) (say (changed_text s)) (complain r))))))
+
+; The names in the folder at dir, of / wherever it is, sorted.
+(def names_in ((dir (list int))) (list (list int))
+  (if (on_initramfs dir)
+      (entry_children (entry_paths) dir)
+      (match (fs_list dir)
+        ((FsListRefused code) (nil (list int)))
+        ((FsFiles files) (sort (stats_names files))))))
+
+; -------------------------------------------------------------- commands
+
+; startup, with the words it was given.
+(def startup_main ((words (list (list int)))) int
+  (if (is_empty words) (shown (startup_file))
+      (let op (head words)
+        (if (eq op "check") (checked (if (is_empty (tail words)) (startup_file) (head (tail words))))
+            (eq op "services") (say (services_text))
+            (eq op "options") (if (eq (length words) 2) (options (head (tail words))) (complain "usage: startup options PROGRAM"))
+            (eq op "presets") (say (presets_text (names_in (startup_presets_dir))))
+            (eq op "use") (if (eq (length words) 2) (used (head (tail words))) (complain "usage: startup use PRESET"))
+            (eq op "revert") (reverted)
+            (any_eq op (split_spaces "add remove move args")) (changed words)
+            (complain (usage))))))
+
+; What path starts, and what is wrong with it.
+(def shown ((path (list int))) int
+  (match (startup_of path)
+    ((Err why) (complain why))
+    ((Ok s) (say (listing s)))))
+
+; What is wrong with the startup at path: 1 if anything is bad.
+(def checked ((path (list int))) int
+  (match (startup_of path)
+    ((Err why) (complain why))
+    ((Ok s)
+      (let ps (startup_problems s)
+        (let w (say (if (is_empty ps) (append path ": nothing wrong\n") (problems_text ps)))
+          (if (startup_any_bad ps) 1 0))))))
+
+; What the program what names takes.
+(def options ((what (list int))) int
+  (let path (startup_program_named what)
+    (match (startup_service path)
+      ((None) (complain (append path " is not a program startup knows: what it takes is its own")))
+      ((Some v) (say (options_text v))))))
+
+; What starts made the preset named's.
+(def used ((name (list int))) int
+  (if (any_eq 47 name)
+      (complain "a preset is named, as startup presets lists them")
+      (match (startup_of (append (startup_presets_dir) (append "/" name)))
+        ((Err why) (complain why))
+        ((Ok s) (written s)))))
+
+; What starts made what started before the last change, and that kept as
+; the previous in its place.
+(def reverted () int
+  (match (text_of (startup_previous_file))
+    ((Err why) (complain "no previous startup to go back to"))
+    ((Ok t)
+      (match (startup_read t)
+        ((Err why) (complain (append (startup_previous_file) (append ": " why))))
+        ((Ok s) (written s))))))
+
+; What starts changed as words ask.
+(def changed ((words (list (list int)))) int
+  (match (startup_of (startup_file))
+    ((Err why) (complain why))
+    ((Ok s)
+      (match (edited s words)
+        ((Err why) (complain why))
+        ((Ok t) (written t))))))
+
+; startup, as run.
+(def startup () int
+  (startup_main (args_given 0)))
+
+; The arguments from i on.
+(def args_given ((i int)) (list (list int))
+  (if (ge i (arg_count)) (nil (list int)) (cons (arg i) (args_given (add i 1)))))

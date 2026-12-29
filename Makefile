@@ -219,6 +219,12 @@ PROCS  := user/lib/sys/procs.l0
 # the fs protocol, and so its UUIDs.
 PATHS  := user/lib/format/uuid.l0 user/lib/proto/fs.l0 user/lib/sys/paths.l0
 
+# /etc/system's lines, read, changed and written back, which boot reads
+# by; and with them the programs it can start, their arguments, and what
+# is wrong with a startup, for Settings and the startup command.
+STARTUP      := user/lib/sys/startup.l0
+STARTUP_SVCS := $(STARTUP) user/lib/sys/startup_services.l0
+
 # Libraries only some programs link, as LIBS_NAME, grouped by what they
 # are under user/lib: sys, the kernel's calls and what every program
 # needs; proto, the protocols of servers, as their clients speak them;
@@ -462,7 +468,8 @@ LIBS_speech     := $(TRANSCRIBE) $(AUDIOLIB) $(AGENTLIB) $(SPEECHLIB) $(RECT) $(
 LIBS_wm         := $(RENDER) $(DISPLAY) $(UI_CORE) $(CLOCK) $(PATHS) $(APPLIB) $(APPOPEN) $(AUDIOLIB)
 LIBS_vt         := $(TTY) $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(PATHS)
 LIBS_init       := $(PATHS)
-LIBS_boot       := $(PATHS)
+LIBS_boot       := $(PATHS) $(STARTUP)
+LIBS_startup    := $(PATHS) $(STARTUP_SVCS)
 LIBS_install    := $(RELEASE) $(BOOTLOADER)
 LIBS_draw       := $(RENDER) $(WMLIB) $(UI_CORE)
 LIBS_showoff    := $(RECT) $(DISPLAY) $(FSLIB) $(UUIDLIB) $(MAILBOX) $(RAWIMAGE) $(SHOWBUNDLE) $(HEVC) $(CLIPPLAY)
@@ -473,6 +480,7 @@ LIBS_snip       := $(RECT) $(WMLIB) $(CLOCK) $(PATHS) $(CRC32) $(PNG)
 LIBS_open       := $(RECT) $(WMLIB)
 LIBS_widgets    := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
 LIBS_todo       := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
+LIBS_settings   := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(PATHS) $(STARTUP_SVCS)
 LIBS_calc       := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
 LIBS_chat       := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(AGENTLIB) $(SPEECHLIB) $(PATHS) $(PNGREAD)
 LIBS_about      := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
@@ -678,6 +686,8 @@ $(call l0_test,$(ULIB) $(VIRTIO) user/lib/sys/virtio_test.l0)
 $(call l0_test,$(ULIB) $(TTY) user/lib/sys/tty_test.l0)
 $(call l0_test,$(ULIB) $(KEYMAP) user/lib/sys/keymap_test.l0)
 $(call l0_test,$(ULIB) $(MAILBOX) user/lib/sys/mailbox_test.l0)
+$(call l0_test,$(ULIB) $(STARTUP) user/lib/sys/startup_test.l0)
+$(call l0_test,$(ULIB) $(STARTUP_SVCS) user/lib/sys/startup_services_test.l0)
 $(call l0_test,$(BASE) $(RP1) common/rp1_test.l0)
 $(call l0_test,$(ULIB) $(RECT) user/lib/gfx/rect_test.l0)
 $(call l0_test,$(ULIB) $(RENDER) user/lib/gfx/render_test.l0)
@@ -1215,10 +1225,15 @@ stage_etc = cp $(WALLPAPERS) $(1)/ && cp $(FACE) $(1)/face && cp $(ICON_FACE) $(
             && mkdir -p $(1)/fonts && cp $(ETC_FONTS) $(STRIKES) $(1)/fonts/ \
             && mkdir -p $(1)/images && cp $(IMAGE_FACES) $(1)/images/ \
             && mkdir -p $(1)/ssl && cp $(ROOTS_PEM) $(1)/ssl/roots.pem
+# The presets the startup command and Settings offer, /etc/startup/NAME:
+# the board's own system files, the desktop's and on the Pi 5 the
+# slideshow's, whichever /etc/system the build starts.
+stage_presets = mkdir -p $(1)/startup && cp $(2) $(1)/startup/desktop $(if $(3),&& cp $(3) $(1)/startup/slideshow)
 
 initramfs: images root $(ETC_DEPS)
 	rm -rf $(BUILD)/etc && cp -R demo/etc $(BUILD)/etc
 	$(call stage_etc,$(BUILD)/etc)
+	$(call stage_presets,$(BUILD)/etc,demo/etc/system)
 	@$(call stage_agent,$(BUILD)/etc)
 	@$(call stage_ssh,$(BUILD)/etc)
 	tools/mkinitramfs $(BUILD)/initramfs.cpio $(BUILD)/etc $(ROOT)
@@ -1453,6 +1468,7 @@ pi5-initramfs: images root $(ETC_DEPS) $(CHIME) $(BUILD)/kernel-pi5.img $(PI5_DT
 	rm -rf $(BUILD)/pi5-etc && cp -R $(PI5_ETC) $(BUILD)/pi5-etc && cp $(CHIME) $(BUILD)/pi5-etc/chime.wav
 	@for p in $(PI5_NO); do for f in inittab system; do grep -v "^start $$p\( \|$$\)" $(BUILD)/pi5-etc/$$f > $(BUILD)/pi5-etc/$$f.new; mv $(BUILD)/pi5-etc/$$f.new $(BUILD)/pi5-etc/$$f; done; echo "pi5-initramfs: not starting $$p"; done
 	$(call stage_etc,$(BUILD)/pi5-etc)
+	$(call stage_presets,$(BUILD)/pi5-etc,pi5/etc/system,pi5/show/system)
 	@$(call stage_agent,$(BUILD)/pi5-etc)
 	@$(call stage_ssh,$(BUILD)/pi5-etc)
 	$(if $(HEVC_CLIP),mkdir -p $(BUILD)/pi5-etc/hevc && cp $(foreach e,hevc record crcs,$(HEVC_CLIP).$(e)) $(BUILD)/pi5-etc/hevc/)

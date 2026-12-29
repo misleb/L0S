@@ -53,6 +53,7 @@ summary A terminal in a window, with its own shell
 | `Agent.app` | `chat` | Agent |
 | `Installer.app` | `installer` | Installer |
 | `ToDo.app` | `todo` | To Do |
+| `Settings.app` | `settings` | Settings |
 | `Calc.app` | `calc` | Calculator, in a release's system only, not the initramfs (the Makefile's `RELEASE_APPS`) |
 
 A bundle's name is one word, as the shell and the inittab split at
@@ -168,6 +169,53 @@ answered -5, with no initramfs left to go back to.
 start PATH [ARG ...]   start PATH, in order: the first is waited for; with ARGs, given those
 ```
 
+### What starts
+
+`boot` reads `/etc/system` with `sys/startup.l0`'s `startup_read`, the
+same reader the `startup` command and Settings use, so a file they
+accept boot accepts. A line that is neither a comment nor `start` stops
+boot, saying `/etc/system line N: not start PATH [ARG ...]`.
+
+`sys/startup_services.l0` knows every program a system starts: the
+shell, the services (`rtc`, `font`, `wm`, `audio`, `inet`, `ntp`,
+`agentd`, `speech`...), the Pi 5's and QEMU's drivers, `showoff` and
+Terminal's `vt`. It knows the arguments each takes, which one holds the
+display or the screen alone, and which must start before which. From
+that it says what is wrong with a system: an **error** where the system
+would not come up as written (nothing starts, the first is not
+`/bin/sh`, which boot waits for and stops with; arguments the program
+does not take; `hvs` and `hvs-show`, or `wm` and `showoff`, both), a
+**warning** where it may (a program it does not know; one before a
+program it needs, as `wm` before `font`). Boot itself checks none of
+this: it starts what the file says.
+
+### Changing what starts
+
+`/etc/system` is changed from inside L0S, by the `startup` command at a
+shell, as over the serial line when no desktop comes up, or by
+Settings' Startup panel. Both write it the same way, never in place:
+
+1. the new text to `/etc/system.new`;
+2. what `/etc/system` held to `/etc/system.previous`;
+3. `/etc/system.new` renamed over `/etc/system`, in one rename.
+
+A failure before the rename leaves `/etc/system` as it was. Going back,
+`startup revert` or Settings' Revert, is the same change with
+`/etc/system.previous`'s text, so the present text becomes the previous
+and a second revert undoes the first. Neither writes what has an error,
+and `startup` refuses a program `/` does not hold. The change is seen at
+the next boot. While `/` is the initramfs, nothing can be written, and
+both say so.
+
+The **presets** are `/etc/startup/NAME`, whole `/etc/system` files a
+change can start from: `desktop`, the build's own `/etc/system`, on
+every system, and on a Pi 5's also `slideshow`, `pi5/show/system`,
+which plays `/Volumes/SHOW/showoff` with `hvs-show` in place of the
+desktop. `startup use NAME` writes one; Settings loads one into its
+lines, to be looked over and applied.
+
+### Making a system volume
+
 To make a system volume:
 - **From the host**, `make sysdisk` makes `build/system.img`, 64 MB, with
   `System` filled from `build/initramfs.cpio` by mkfs and `data` empty, and
@@ -194,7 +242,7 @@ over, and nothing in it outlives `fs`. A program can
 use it as any volume, as the shell does (`cp /bin/hello /Volumes/tmp/bin`,
 `run /Volumes/tmp/bin/hello`). Booted with `root=tmpfs`, `boot` has
 `install tmp` copy the initramfs onto it, which takes the moments of its
-65 files, and then makes it `/` as for a system volume, so that `/` can be
+121 files, and then makes it `/` as for a system volume, so that `/` can be
 written, directories made, and apps installed (see [the
 launcher](desktop.md#the-desktop)), with no disk on the board. The inittab starts
 `fs ram` beside `boot`, as `tests/e2e/rootboot_tmpfs` does; without it,

@@ -1,0 +1,190 @@
+; jobs.l0 -- Settings' file work, done without waiting: a queue of reads,
+; writes, renames and listings, each a chain of the file server's
+; requests asked one at a time with ui_win_ask and answered as the
+; window's events, so a slow file server never holds the window. Its
+; steps are pure: what to ask next (sg_jobs_ask), and what an answer
+; makes of the queue (sg_jobs_answered); the window asks and hands the
+; answers in.
+;
+; A failed write or rename ends the rest of the queue: a change is a chain
+; that goes all the way or stops there. A failed read or listing is only
+; told: a file that is not there is an answer too.
+
+; A piece of file work: a file read whole; a file written anew, text
+; all of it; a file renamed, over one of that name; a folder's names.
+(data SgOp (SgRead (path (list int))) (SgWrite (path (list int)) (text (list int))) (SgRename (from (list int)) (to (list int))) (SgList (dir (list int))))
+
+; Where the op at the head of the queue is: not begun; open asked; open,
+; its handle, what is left to write and what has been read, reversed;
+; the close of a write asked.
+(data SgAt (SgAtStart) (SgAtOpen) (SgAtHandle (h int) (left (list int)) (got (list bytes))) (SgAtClose (h int)))
+
+; The queue: the ops still to do, the first under way; where it is; and
+; whether its next request is out.
+(data SgJobs (SgJobs (ops (list SgOp)) (at SgAt) (asked bool)))
+
+; What an op came to: a file's text, a file written, a rename done, a
+; folder's names sorted, or why it failed.
+(data SgDone (SgGot (path (list int)) (text (list int))) (SgWrote (path (list int))) (SgRenamed (to (list int))) (SgListed (dir (list int)) (names (list (list int)))) (SgFailed (op SgOp) (why (list int))))
+
+; A queue after an answer, and what an op came to, if one ended.
+(data SgAnswered (SgAnswered (jobs SgJobs) (done (Option SgDone))))
+
+; A request to make: the port, and its body.
+(data SgAsk (SgAsk (port int) (body (list int))))
+
+; Nothing to do.
+(def sg_jobs_none () SgJobs (SgJobs (nil SgOp) (SgAtStart) false))
+
+; j with ops after what it has.
+(def sg_jobs_more ((j SgJobs) (ops (list SgOp))) SgJobs
+  (.ops j (append (.ops j) ops)))
+
+; Whether j has work left.
+(def sg_jobs_busy ((j SgJobs)) bool (not (is_empty (.ops j))))
+
+; The most bytes one write sends: what a message holds, less the
+; request's words.
+(def sg_write_most () int 3072)
+
+; ------------------------------------------------------------------ asking
+
+; The request j makes next, if it has one to make and none is out.
+(def sg_jobs_ask ((j SgJobs)) (Option SgAsk)
+  (if (or (.asked j) (is_empty (.ops j)))
+      ((None SgAsk))
+      (Some (sg_ask_for (head (.ops j)) (.at j)))))
+
+; The request op makes, where it is.
+(def sg_ask_for ((op SgOp) (at SgAt)) SgAsk
+  (match op
+    ((SgRead path) (SgAsk (fs_path_port path) (match at
+                                                 ((SgAtHandle h left got) (fs_read_body h (fs_read_most)))
+                                                 ((SgAtStart) (fs_open_body path))
+                                                 ((SgAtOpen) (fs_open_body path))
+                                                 ((SgAtClose h) (fs_close_body h)))))
+    ((SgWrite path text) (SgAsk (fs_path_port path) (match at
+                                                       ((SgAtHandle h left got) (sg_write_body h left))
+                                                       ((SgAtClose h) (fs_close_body h))
+                                                       ((SgAtStart) (fs_path_body "open 2" path ""))
+                                                       ((SgAtOpen) (fs_path_body "open 2" path "")))))
+    ((SgRename from to) (SgAsk (fs_path_port from) (fs_rename_body from to)))
+    ((SgList dir) (SgAsk (fs_path_port dir) (fs_list_body dir 0)))))
+
+; A write of the first of left to handle h, at most sg_write_most bytes.
+(def sg_write_body ((h int) (left (list int))) (list int)
+  (append "write " (append (digits h) (append " " (take left (sg_write_most))))))
+
+; j with its request out.
+(def sg_jobs_asked ((j SgJobs)) SgJobs (.asked j true))
+
+; ---------------------------------------------------------------- answers
+
+; j after m, the answer to its request out: the op further on, or ended,
+; with what it came to.
+(def sg_jobs_answered ((j SgJobs) (m Message)) SgAnswered
+  (if (is_empty (.ops j))
+      (SgAnswered j ((None SgDone)))
+      (let (op (head (.ops j))
+            at (.at j))
+        (match op
+          ((SgRead path) (sg_read_answered j op path at m))
+          ((SgWrite path text) (sg_write_answered j op path at m))
+          ((SgRename from to) (sg_reply_ended j op m (SgRenamed to)))
+          ((SgList dir) (sg_list_answered j op dir m))))))
+
+; j with its op at at, its next request not yet out.
+(def sg_jobs_at ((j SgJobs) (at SgAt)) SgAnswered
+  (SgAnswered (.asked (.at j at) false) ((None SgDone))))
+
+; j with its first op ended as d: the next begun; after a failed write
+; or rename, none.
+(def sg_jobs_ended ((j SgJobs) (d SgDone)) SgAnswered
+  (let rest (if (sg_ends_all d) (nil SgOp) (tail (.ops j)))
+    (SgAnswered (SgJobs rest (SgAtStart) false) (Some d))))
+
+; Whether d ends the whole queue: a write or rename that failed.
+(def sg_ends_all ((d SgDone)) bool
+  (match d
+    ((SgFailed op why) (match op ((SgWrite p t) true) ((SgRename f t) true) ((SgRead p) false) ((SgList p) false)))
+    ((SgGot p t) false)
+    ((SgWrote p) false)
+    ((SgRenamed t) false)
+    ((SgListed d ns) false)))
+
+; Why a file request failed, its code said.
+(def sg_why ((op SgOp) (code int)) (list int)
+  (append (sg_op_path op) (append ": " (sg_code_why code))))
+
+; The path an op is about.
+(def sg_op_path ((op SgOp)) (list int)
+  (match op ((SgRead p) p) ((SgWrite p t) p) ((SgRename f t) t) ((SgList d) d)))
+
+; A file server's code in words.
+(def sg_code_why ((code int)) (list int)
+  (if (eq code -3) "not there"
+      (eq code -4) "not allowed"
+      (eq code -6) "no space left"
+      (eq code -9) "no such folder, or it cannot be written"
+      (eq code -10) "another file system"
+      (append "the file server refused, " (digits code))))
+
+; A read's answers: the open's handle, then each piece, the last empty;
+; the close told, not waited for.
+(def sg_read_answered ((j SgJobs) (op SgOp) (path (list int)) (at SgAt) (m Message)) SgAnswered
+  (match at
+    ((SgAtHandle h left got)
+      (match (fs_read_of m)
+        ((FsRead w b i k)
+          (if (lt w 0) (let t (fs_close_told (fs_path_port path) h) (sg_jobs_ended j (SgFailed op (sg_why op w))))
+              (eq w 0) (let t (fs_close_told (fs_path_port path) h)
+                         (sg_jobs_ended j (SgGot path (bytes_to_list (bytes_concat (rev got))))))
+              (sg_jobs_at j (SgAtHandle h left (cons (fs_read_piece (FsRead w b i k)) got)))))))
+    ((SgAtStart) (sg_opened j op m (nil int)))
+    ((SgAtOpen) (sg_opened j op m (nil int)))
+    ((SgAtClose h) (sg_jobs_ended j (SgFailed op (sg_why op -5))))))
+
+; An open's answer: its handle, and left to write; or why not.
+(def sg_opened ((j SgJobs) (op SgOp) (m Message) (left (list int))) SgAnswered
+  (match (fs_reply_msg m)
+    ((FsReply w rest) (if (lt w 0) (sg_jobs_ended j (SgFailed op (sg_why op w))) (sg_jobs_at j (SgAtHandle w left (nil bytes)))))))
+
+; A write's answers: the open's handle, how many bytes each write took,
+; and the close's, which says the file is whole.
+(def sg_write_answered ((j SgJobs) (op SgOp) (path (list int)) (at SgAt) (m Message)) SgAnswered
+  (match at
+    ((SgAtHandle h left got)
+      (match (fs_reply_msg m)
+        ((FsReply w rest)
+          (if (le w 0)
+              (let t (fs_close_told (fs_path_port path) h) (sg_jobs_ended j (SgFailed op (sg_why op (if (eq w 0) -5 w)))))
+              (let more (drop left w)
+                (sg_jobs_at j (if (is_empty more) (SgAtClose h) (SgAtHandle h more got))))))))
+    ((SgAtClose h) (sg_reply_ended j op m (SgWrote path)))
+    ((SgAtStart) (sg_write_opened j op m))
+    ((SgAtOpen) (sg_write_opened j op m))))
+
+; A write's open answered: the text to write left, or, for an empty
+; text, the close at once.
+(def sg_write_opened ((j SgJobs) (op SgOp) (m Message)) SgAnswered
+  (match op
+    ((SgWrite path text)
+      (match (fs_reply_msg m)
+        ((FsReply w rest)
+          (if (lt w 0) (sg_jobs_ended j (SgFailed op (sg_why op w)))
+              (is_empty text) (sg_jobs_at j (SgAtClose w))
+              (sg_jobs_at j (SgAtHandle w text (nil bytes)))))))
+    ((SgRead p) (sg_opened j op m (nil int)))
+    ((SgRename f t) (sg_opened j op m (nil int)))
+    ((SgList d) (sg_opened j op m (nil int)))))
+
+; An answer of a word alone: 0 ends op as ok, any other as failed.
+(def sg_reply_ended ((j SgJobs) (op SgOp) (m Message) (ok SgDone)) SgAnswered
+  (match (fs_reply_msg m)
+    ((FsReply w rest) (sg_jobs_ended j (if (lt w 0) (SgFailed op (sg_why op w)) ok)))))
+
+; A listing's answer: its names, sorted, a folder's ending in /.
+(def sg_list_answered ((j SgJobs) (op SgOp) (dir (list int)) (m Message)) SgAnswered
+  (match (fs_reply_msg m)
+    ((FsReply w rest)
+      (sg_jobs_ended j (if (lt w 0) (SgFailed op (sg_why op w)) (SgListed dir (sort (stats_names (fs_stats_of rest)))))))))

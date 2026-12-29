@@ -5,7 +5,7 @@
 #
 #   1. the launcher open: Applications on its pill, the page's ground,
 #      and Terminal's icon, GNOME Console's dark screen, in the grid's
-#      eighth cell
+#      ninth cell
 #   2. Esc, on the virtio keyboard, closes it: the desktop shows again
 #   3. a click on the page, away from the apps, closes it too
 #   4. a click on Terminal starts it: run windows, typed at the serial
@@ -117,14 +117,14 @@ shows() {
 # its label 70 in Source Sans 3 and 12 either side, and
 # while the launcher is open a pill, 404040, from 4 to 90 across and 4
 # to 28 down, is behind its label, which starts at 12. The page is under
-# the bar, 242424. Its nine apps, About, Agent, Disks, Files, Fonts,
-# Installer, System Monitor, Terminal and Widgets, in the archive's
-# order, are cells 136 wide, eight a row, (1280 - 2 * 48) / 136, from
-# (1280 - 8 * 136) / 2 = 96, 64 below the bar, Widgets under the first:
-# Terminal's cell, the eighth, is 1048 to 1184 across and 96 to 200
-# down on the screen, its icon 48 square at 1092, 108, GNOME Console's
-# (its icon.svg): its screen, 241f31, holds 1124, 138,
-# 32 in and 30 down, below its prompt.
+# the bar, 242424. Its apps, About, Agent, Disks, Files, Fonts,
+# Installer, System Monitor, Settings, Terminal, To Do and Widgets, in
+# the archive's order, are cells 136 wide and 104 high, eight a row,
+# (1280 - 2 * 48) / 136, from (1280 - 8 * 136) / 2 = 96, 64 below the
+# bar, the last three in the second row: Terminal's cell, the ninth, is
+# 96 to 232 across and 200 to 304 down on the screen, its icon 48
+# square at 140, 212, GNOME Console's (its icon.svg): its screen,
+# 241f31, holds 172, 242, 32 in and 30 down, below its prompt.
 # The desktop's wallpaper at 0, 32 is 15 26 39, as gpu-screen.sh pins it.
 # The front window's app's name starts at 94, 8 down: Source Sans 3's
 # T at 16 has its box at the pen, 2 down, its crossbar's top row 2, 4,
@@ -141,7 +141,7 @@ shows "closed, at the start" "40 16 0 0 0" "0 32 $desk"
 
 click 60 16
 shows "Applications opened it: the pill, the page, Terminal's icon" \
-  "40 16 $pill" "100 700 $page" "0 32 $page" "1124 138 $screen"
+  "40 16 $pill" "100 700 $page" "0 32 $page" "172 242 $screen"
 
 monitor "sendkey esc"
 shows "Esc closed it" "40 16 0 0 0" "0 32 $desk"
@@ -152,8 +152,8 @@ click 100 700
 shows "a click on the page closed it" "40 16 0 0 0" "0 32 $desk"
 
 click 60 16
-shows "opened a third time" "1124 138 $screen"
-click 1116 150
+shows "opened a third time" "172 242 $screen"
+click 164 254
 window
 [ "$w_front" = "front" ] || fail "the terminal's window opened, but not in front"
 echo "ok - launcher: a click on Terminal started it, its window titled /, in front"

@@ -29,7 +29,7 @@ move independently, so several can be active at once.
 | [0009](0009-alpha-layers.md) Alpha layers: shadows and smooth corners | Display | idea | – | – | display.md, desktop.md |
 | [0010](0010-output-events.md) Output events for mode changes | Display | idea | – | – | display.md, desktop.md |
 | [0013](0013-entry-editing.md) Entries that scroll, select, copy and paste | Toolkit | idea | – | 0012 | toolkit.md |
-| [0029](0029-settings-app.md) Settings, an app for the system's configuration | Desktop | idea | – | 0028, 0008 (met), 0020 | programs.md, desktop.md, toolkit.md, network.md, boot.md, pi5.md, testing.md |
+| [0029](0029-settings-app.md) Settings, an app for the system's configuration (its Startup panel is 0086's) | Desktop | idea | – | 0028, 0008 (met), 0020 | programs.md, desktop.md, toolkit.md, network.md, boot.md, pi5.md, testing.md |
 | [0036](0036-files-copy-paste.md) Files copies, cuts and pastes | Desktop | idea | – | – | desktop.md, programs.md |
 | [0037](0037-fs-serves-during-disk.md) `fs` serves other requests while a disk request is out | Storage | idea | – | – | storage.md |
 | [0040](0040-paint-at-scale-2.md) Painting at scale 2 as fast as at scale 1 | Toolkit | active | 3/5 | – | toolkit.md |
@@ -220,6 +220,7 @@ graph LR
 | [0082](0082-faster-card-reads.md) The Pi 5's card read faster | Storage | 2026-12-23 |
 | [0083](0083-hevc-decoder.md) H.265 clips decoded on the Pi 5, for the display to show | Display | 2026-12-24 |
 | [0084](0084-slideshow-clips.md) A slideshow plays its clips | Display | 2026-12-24 |
+| [0086](0086-settings-startup.md) Settings' Startup panel: what boot starts, changed safely from inside L0S | Desktop | 2026-12-28 |
 
 ## Template
 

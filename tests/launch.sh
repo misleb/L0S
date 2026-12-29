@@ -67,8 +67,9 @@ click() {
   events "$(button false)"
 }
 
-# A click on the launcher's app at x, $icon_y: Applications clicked,
-# and the launcher's pill waited for (launcher.sh), then the app.
+# A click on the launcher's app at x, and y if given, else $icon_y:
+# Applications clicked, and the launcher's pill waited for (launcher.sh),
+# then the app.
 launches() {
   local end=$((SECONDS + 30))
   click $apps_x 16
@@ -77,7 +78,7 @@ launches() {
     [ -s "$dump" ] && [ "$(pixel 40 16)" = "64 64 64" ] && break
     sleep 0.2
   done
-  click $1 $icon_y
+  click $1 ${2:-$icon_y}
 }
 
 waits_for() {
@@ -160,13 +161,15 @@ shows() {
   exit 1
 }
 
-# Applications is at 60, 16 on the top bar. The launcher's nine apps,
-# About, Agent, Disks, Files, Fonts, Installer, System Monitor, Terminal
-# and Widgets, are cells 136 wide, eight a row, from (1280 - 8 * 136) / 2
-# = 96, their icons 48 square 44 in and 12 down from 96 (launcher.sh):
-# Disks's icon is at 412 to 460, Files's at 548 to 596, Terminal's, the
-# eighth, at 1092 to 1140, each clicked at its middle, 150 down.
-apps_x=60; disks_x=436; files_x=572; terminal_x=1116; icon_y=150
+# Applications is at 60, 16 on the top bar. The launcher's apps, About,
+# Agent, Disks, Files, Fonts, Installer, System Monitor, Settings,
+# Terminal, To Do and Widgets, are cells 136 wide, eight a row, from
+# (1280 - 8 * 136) / 2 = 96, their icons 48 square 44 in and 12 down from
+# 96, a row 104 below the last (launcher.sh): Disks's icon is at 412 to
+# 460, Files's at 548 to 596, each clicked at its middle, 150 down;
+# Terminal's, the ninth, the first of the second row, at 140 to 188 and
+# 212 down, clicked at 164, 254.
+apps_x=60; disks_x=436; files_x=572; terminal_x=164; terminal_y=254; icon_y=150
 
 # Files's windows are 880 by 560, its content at the x, y run windows
 # gives: its sidebar's rows from 52, 48 each, Computer's middle 76 down
@@ -193,7 +196,7 @@ expects "Disks again: still one window, in front" Disks 1 Disks
 
 # 3. Terminal over Disks, then Disks again: Disks in front, with the
 # keyboard's focus, which goes to the front window.
-launches $terminal_x
+launches $terminal_x $terminal_y
 end=$((SECONDS + 40))
 until [ $SECONDS -ge $end ]; do
   listed
@@ -225,7 +228,7 @@ shows "at /Volumes: its Volumes row selected, Computer's not" \
 # apart by their shells.
 term_pid=$(printf '%s\n' "$wins" | grep -vE '^[0-9]+ (Files|Disks) ' | awk '{print $8}' | sort -u | head -1)
 [ -n "$term_pid" ] || fail "no Terminal window listed"
-launches $terminal_x
+launches $terminal_x $terminal_y
 end=$((SECONDS + 40))
 until [ $SECONDS -ge $end ]; do
   listed
