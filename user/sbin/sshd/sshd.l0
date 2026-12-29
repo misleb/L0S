@@ -13,6 +13,10 @@
 ; terminal at once (a port set), so at most sshd_most connections are
 ; served together; one more is reset. A connection that ends ends its
 ; process; a process that ends ends its session, with its exit status.
+;
+; A session of the sftp subsystem, as OpenSSH's sftp and scp open, has no
+; process: sshd reads and writes the files itself (files.l0), a request
+; at a time, each answered before anything else is served.
 
 ; What sshd says when it fails: 1.
 (def complain ((why (list int))) int (fail_as "sshd" why))
@@ -25,8 +29,8 @@
 ; notices' and the exits', with room to spare.
 (def sshd_most () int 16)
 
-; The server: the stack, the ports its notices, the exits and the
-; randomness come to, the host key, the connections, how many have been
+; The server: the stack, the ports its notices, the exits, and what it
+; asks and waits for (randomness, a file server) come to, the host key, the connections, how many have been
 ; accepted (for the next terminal's name), terminals' ports free for
 ; another, and notices kept while a write waited for room, to read next.
 (data Server
@@ -268,12 +272,14 @@
   (sshd_acts s (.k st) (.acts st)))
 
 ; s with k's acts as done; then k kept, its console's deliveries sent,
-; or, ended, forgotten: its name let go, its ring given up, its
-; terminal's port kept for another.
+; or, ended, forgotten: its name let go, its files closed, its ring
+; given up, its terminal's port kept for another. What an act gives to
+; send goes after the acts left, in the order it was sealed.
 (def sshd_acts ((s Server) (k Conn) (acts (list ConnAct))) Server
   (if (is_empty acts)
       (if (.ended k)
           (let (u (name_unregister (.name k))
+                e (sshd_files_shut k)
                 f (match (.rx k) ((None) 0) ((Some rx) (tcp_rx_free rx)))
                 rest (sshd_without (.conns s) (.id k) (nil Conn)))
             (sshd_ports (.free (.conns s rest) (cons (.term k) (.free s)))))
@@ -286,9 +292,37 @@
                 (if (is_empty why)
                     (sshd_acts s1 k (tail acts))
                     (sshd_acts s1 (.ended k true) (tail acts)))))))
-        ((ActStart argv) (let st (sshd_spawned s k argv) (sshd_acts s (.k st) (append (.acts st) (tail acts)))))
+        ((ActStart argv) (let st (sshd_spawned s k argv) (sshd_acts s (.k st) (append (tail acts) (.acts st)))))
+        ((ActSftp r) (let st (sshd_asked_file s k r) (sshd_acts s (.k st) (append (tail acts) (.acts st)))))
+        ((ActSftpEnd)
+          (let (e (sshd_files_shut k)
+                st (conn_exit (.sftp k ((None Sf))) 0))
+            (sshd_acts s (.k st) (append (tail acts) (.acts st)))))
         ((ActKill) (let z (if (gt (.pid k) 0) (proc_kill (.pid k)) (Killed)) (sshd_acts s (.pid k -1) (tail acts))))
         ((ActFinish) (let z (tcp_finish (.n s) (.id k)) (sshd_acts s (.ended k true) (tail acts)))))))
+
+; The SFTP request r of k carried out, and answered; a file opened only
+; while every connection's together are under sf_files_most.
+(def sshd_asked_file ((s Server) (k Conn) (r SftpReq)) ConnStep
+  (match (.sftp k)
+    ((None) (conn_step k))
+    ((Some sf)
+      (let (others (sshd_files_of (.conns s) (.id k) 0)
+            st (sf_do (.ap s) sf r (lt (add others (sf_files sf)) (sf_files_most))))
+        (conn_answer k (.sf st) (.reply st))))))
+
+; n and the files the connections ks have open, but for the one numbered
+; id.
+(def sshd_files_of ((ks (list Conn)) (id int) (n int)) int
+  (if (is_empty ks)
+      n
+      (sshd_files_of (tail ks) id
+        (if (eq (.id (head ks)) id) n
+            (match (.sftp (head ks)) ((None) n) ((Some sf) (add n (sf_files sf))))))))
+
+; The files k's SFTP has open closed: 0.
+(def sshd_files_shut ((k Conn)) int
+  (match (.sftp k) ((None) 0) ((Some sf) (sf_end sf))))
 
 ; ks without the connection numbered id, after the reversed acc.
 (def sshd_without ((ks (list Conn)) (id int) (acc (list Conn))) (list Conn)

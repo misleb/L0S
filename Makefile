@@ -324,6 +324,8 @@ SSH     := $(INETLIB) $(SSHPROTO) user/lib/proto/sshc.l0
 # its users' authentication by key, and the session channel
 # (roadmap 0087).
 SSHD_PROTO := $(SSHPROTO) user/lib/proto/sshd.l0 user/lib/proto/sshdauth.l0 user/lib/proto/sshdchan.l0
+# SFTP, the server's side, which sshd serves (roadmap 0088).
+SFTP    := user/lib/proto/sftp.l0
 # A model's API, Anthropic's Messages API through the host's proxy: its
 # configuration, a request's bytes and its streamed events.
 MODELLIB := $(HTTP) $(JSON) $(SSE) user/lib/proto/model.l0
@@ -456,7 +458,7 @@ LIBS_net        := $(INETLIB)
 LIBS_tftp       := $(INETLIB)
 LIBS_http       := $(HTTP) $(JSON) $(SSE)
 LIBS_ssh        := $(SSH)
-LIBS_sshd       := $(INETLIB) $(SSHD_PROTO) $(TTY) $(PATHS)
+LIBS_sshd       := $(INETLIB) $(SSHD_PROTO) $(SFTP) $(TTY) $(PATHS)
 LIBS_scp        := $(SSH)
 LIBS_ntp        := $(INETLIB) $(CLOCK) $(NTPLIB)
 LIBS_ask        := $(MODELLIB)
@@ -773,6 +775,7 @@ $(call l0_test,$(BASE) $(SSHPROTO) user/lib/proto/sshconn_test.l0)
 $(call l0_test,$(BASE) $(SSHD_PROTO) user/lib/proto/sshd_test.l0)
 $(call l0_test,$(BASE) $(SSHD_PROTO) user/lib/proto/sshdauth_test.l0)
 $(call l0_test,$(BASE) $(SSHD_PROTO) user/lib/proto/sshdchan_test.l0)
+$(call l0_test,$(BASE) $(SSHWIRE) $(SFTP) user/lib/proto/sftp_test.l0)
 $(call l0_test,$(ULIB) $(RELEASE) user/lib/sys/release_test.l0)
 $(call l0_test,$(BASE) $(SHA256) $(PIEEPROMLIB) user/lib/format/pieeprom_test.l0)
 $(call l0_test,$(ULIB) $(CLOCK) $(SHA256) $(BOOTLOADER) user/lib/sys/bootloader_test.l0)

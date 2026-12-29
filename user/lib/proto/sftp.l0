@@ -1,0 +1,249 @@
+; sftp.l0 -- SFTP version 3 (draft-ietf-secsh-filexfer-02), the server's
+; side, pure: what OpenSSH's sftp and scp speak over a session's sftp
+; subsystem. The client's bytes, in any pieces, are read as requests
+; (sftp_feed), each a SftpReq the caller carries out; and each answer is
+; built as a packet, a status, a handle, data, names or attributes.
+; Nothing here touches a file. Linked with sshwire.l0, whose types the
+; protocol uses.
+;
+; A packet is its length, its type, the request's id and its fields. Of
+; a file's attributes only the size and the permissions are read and
+; given: L0S keeps no owners or times. Of the extensions, only
+; posix-rename@openssh.com is offered, a rename that replaces.
+
+; Attributes as a request gives them: the size, and the permissions,
+; each -1 if not given.
+(data SftpAttrs (SftpAttrs (size int) (perm int)))
+
+; What is asked of one path: what is there; its attributes set; its
+; names listed; the file or the empty directory removed; a directory
+; made; the path itself, absolute.
+(data SftpOp (SftpStat) (SftpSet SftpAttrs) (SftpList) (SftpRemove) (SftpRmdir) (SftpMkdir) (SftpReal))
+
+; A request, its id first but for the version's: the version; a file
+; opened, with its flags (sftp_flag_) and attributes; a handle closed,
+; read, written, its attributes asked for or set, or its names read on;
+; an operation on a path; a rename, replacing what is there or not; and
+; one that cannot be carried out, with the status and why.
+(data SftpReq
+  (SftpInit int)
+  (SftpOpen int (list int) int SftpAttrs)
+  (SftpClose int int)
+  (SftpRead int int int int)
+  (SftpWrite int int int bytes)
+  (SftpFstat int int)
+  (SftpFset int int SftpAttrs)
+  (SftpReaddir int int)
+  (SftpPath int (list int) SftpOp)
+  (SftpRename int (list int) (list int) bool)
+  (SftpBad int int (list int)))
+
+; What sftp_feed read: the requests, in order; the bytes of one not yet
+; whole; and whether the client still speaks SFTP, or sent a length no
+; packet has.
+(data SftpFed (SftpFed (reqs (list SftpReq)) (rest bytes) (ok bool)))
+
+; A name a directory holds: a directory, or a file of a size, and
+; whether it is a program.
+(data SftpName (SftpName (name (list int)) (dir bool) (size int) (exec bool)))
+
+; ------------------------------------------------------------- numbers
+
+; The statuses a reply gives.
+(def sftp_ok () int 0)
+(def sftp_eof () int 1)
+(def sftp_no_file () int 2)
+(def sftp_denied () int 3)
+(def sftp_failure () int 4)
+(def sftp_bad_message () int 5)
+(def sftp_unsupported () int 8)
+
+; An open's flags: to write, at the end, made if it is not there,
+; emptied, and only if it is not there.
+(def sftp_flag_write () int 2)
+(def sftp_flag_append () int 4)
+(def sftp_flag_creat () int 8)
+(def sftp_flag_trunc () int 16)
+(def sftp_flag_excl () int 32)
+
+; The longest packet taken, OpenSSH's own limit; and the most bytes one
+; read is answered with, as much as OpenSSH asks for at a time.
+(def sftp_packet_most () int 262144)
+(def sftp_read_most () int 32768)
+
+; ------------------------------------------------------------- reading
+
+; The requests in the bytes held, of a packet begun, and then more.
+(def sftp_feed ((held bytes) (more bytes)) SftpFed
+  (let b (if (eq (bytes_len held) 0) more (bytes_concat (cons held (cons more (nil bytes)))))
+    (sftp_packets b 0 (nil SftpReq))))
+
+; The requests of b from i on, after the reversed acc.
+(def sftp_packets ((b bytes) (i int) (acc (list SftpReq))) SftpFed
+  (let left (sub (bytes_len b) i)
+    (if (lt left 4)
+        (SftpFed (rev acc) (bytes_slice b i (bytes_len b)) true)
+        (let n (ssh_u32 b i)
+          (if (or (lt n 5) (gt n (sftp_packet_most))) (SftpFed (rev acc) (bytes_from_list "") false)
+              (lt left (add n 4)) (SftpFed (rev acc) (bytes_slice b i (bytes_len b)) true)
+              (sftp_packets b (add (add i 4) n) (cons (sftp_req b (add i 4) (add (add i 4) n)) acc)))))))
+
+; The request whose type is at i of b and whose fields end at lim, at
+; least five bytes on.
+(def sftp_req ((b bytes) (i int) (lim int)) SftpReq
+  (let (t (bytes_get b i)
+        id (ssh_u32 b (add i 1))
+        at (add i 5))
+    (if (eq t 1) (SftpInit id)
+        (or (any_eq t (cons 4 (cons 5 (cons 6 (cons 8 (nil int)))))) (or (eq t 10) (eq t 12)))
+        (sftp_on_handle t id b at lim)
+        (sftp_on_path t id b at lim))))
+
+; A request whose fields end before they should.
+(def sftp_short ((id int)) SftpReq
+  (SftpBad id (sftp_bad_message) "the request is cut short"))
+
+; A request of type t on a handle, at i: its close, read, write,
+; attributes or names.
+(def sftp_on_handle ((t int) (id int) (b bytes) (i int) (lim int)) SftpReq
+  (match (ssh_string_at b i lim)
+    ((None) (sftp_short id))
+    ((Some f)
+      (let (h (if (eq (sub (.end f) (.start f)) 4) (ssh_u32 b (.start f)) -1)
+            at (.next f))
+        (if (eq t 4) (SftpClose id h)
+            (eq t 8) (SftpFstat id h)
+            (eq t 12) (SftpReaddir id h)
+            (eq t 10) (match (sftp_attrs_at b at lim) ((None) (sftp_short id)) ((Some a) (SftpFset id h a)))
+            (gt (add at 12) lim) (sftp_short id)
+            (eq t 5) (SftpRead id h (sftp_u64 b at) (ssh_u32 b (add at 8)))
+            (match (ssh_string_at b (add at 8) lim)
+              ((None) (sftp_short id))
+              ((Some d) (SftpWrite id h (sftp_u64 b at) (ssh_field_bytes b d)))))))))
+
+; A request of type t whose first field, at i, is a path, or an
+; extension's name.
+(def sftp_on_path ((t int) (id int) (b bytes) (i int) (lim int)) SftpReq
+  (match (ssh_string_at b i lim)
+    ((None) (sftp_short id))
+    ((Some f)
+      (let (p (ssh_field_text b f)
+            at (.next f))
+        (if (or (eq t 7) (eq t 17)) (SftpPath id p (SftpStat))
+            (eq t 11) (SftpPath id p (SftpList))
+            (eq t 13) (SftpPath id p (SftpRemove))
+            (eq t 14) (SftpPath id p (SftpMkdir))
+            (eq t 15) (SftpPath id p (SftpRmdir))
+            (eq t 16) (SftpPath id p (SftpReal))
+            (eq t 9) (match (sftp_attrs_at b at lim) ((None) (sftp_short id)) ((Some a) (SftpPath id p (SftpSet a))))
+            (eq t 3) (sftp_open_at id p b at lim)
+            (eq t 18) (sftp_rename_at id p b at lim false)
+            (and (eq t 200) (eq p "posix-rename@openssh.com")) (sftp_renames_at id b at lim)
+            (SftpBad id (sftp_unsupported) "sshd does not do that"))))))
+
+; An open of path p, its flags and attributes at i.
+(def sftp_open_at ((id int) (p (list int)) (b bytes) (i int) (lim int)) SftpReq
+  (if (gt (add i 4) lim)
+      (sftp_short id)
+      (match (sftp_attrs_at b (add i 4) lim)
+        ((None) (sftp_short id))
+        ((Some a) (SftpOpen id p (ssh_u32 b i) a)))))
+
+; A rename from p, to the path at i, replacing what is there if over.
+(def sftp_rename_at ((id int) (p (list int)) (b bytes) (i int) (lim int) (over bool)) SftpReq
+  (match (ssh_string_at b i lim)
+    ((None) (sftp_short id))
+    ((Some f) (SftpRename id p (ssh_field_text b f) over))))
+
+; posix-rename's two paths, at i.
+(def sftp_renames_at ((id int) (b bytes) (i int) (lim int)) SftpReq
+  (match (ssh_string_at b i lim)
+    ((None) (sftp_short id))
+    ((Some f) (sftp_rename_at id (ssh_field_text b f) b (.next f) lim true))))
+
+; The eight bytes at i as a number.
+(def sftp_u64 ((b bytes) (i int)) int
+  (bit_or (bit_shl (ssh_u32 b i) 32) (ssh_u32 b (add i 4))))
+
+; The attributes at i: which there are, then the size, the owner and
+; group, which are passed over, and the permissions; what follows, the
+; times and extensions, is not read.
+(def sftp_attrs_at ((b bytes) (i int) (lim int)) (Option SftpAttrs)
+  (if (gt (add i 4) lim)
+      ((None SftpAttrs))
+      (let (has (ssh_u32 b i)
+            size (add i 4)
+            owner (add size (if (sftp_has has 1) 8 0))
+            perm (add owner (if (sftp_has has 2) 8 0))
+            end (add perm (if (sftp_has has 4) 4 0)))
+        (if (gt end lim)
+            ((None SftpAttrs))
+            (Some (SftpAttrs (if (sftp_has has 1) (sftp_u64 b size) -1)
+                             (if (sftp_has has 4) (ssh_u32 b perm) -1)))))))
+
+; Whether flags has flag.
+(def sftp_has ((flags int) (flag int)) bool
+  (not (eq (bit_and flags flag) 0)))
+
+; ------------------------------------------------------------- answering
+
+; A packet of type t: its length, t, then ps.
+(def sftp_packet ((t int) (ps (list bytes))) bytes
+  (ssh_w_string (ssh_join (cons (ssh_w_byte t) ps))))
+
+; The version, 3, and the extension offered.
+(def sftp_version () bytes
+  (sftp_packet 2 (cons (ssh_w_u32 3)
+                       (cons (ssh_w_text "posix-rename@openssh.com") (cons (ssh_w_text "1") (nil bytes))))))
+
+; Request id's status, code, and why, in words.
+(def sftp_status ((id int) (code int) (why (list int))) bytes
+  (sftp_packet 101 (cons (ssh_w_u32 id) (cons (ssh_w_u32 code) (cons (ssh_w_text why) (cons (ssh_w_text "") (nil bytes)))))))
+
+; Request id done.
+(def sftp_done ((id int)) bytes (sftp_status id (sftp_ok) ""))
+
+; Request id's handle, h, as its four bytes.
+(def sftp_handle ((id int) (h int)) bytes
+  (sftp_packet 102 (cons (ssh_w_u32 id) (cons (ssh_w_string (ssh_w_u32 h)) (nil bytes)))))
+
+; Request id's data, d.
+(def sftp_data ((id int) (d bytes)) bytes
+  (sftp_packet 103 (cons (ssh_w_u32 id) (cons (ssh_w_string d) (nil bytes)))))
+
+; Request id's attributes, n's.
+(def sftp_attrs ((id int) (n SftpName)) bytes
+  (sftp_packet 105 (cons (ssh_w_u32 id) (cons (sftp_w_attrs n) (nil bytes)))))
+
+; Request id's one name, a path as realpath gives it, with no
+; attributes.
+(def sftp_real ((id int) (path (list int))) bytes
+  (sftp_packet 104 (cons (ssh_w_u32 id) (cons (ssh_w_u32 1)
+    (cons (ssh_w_text path) (cons (ssh_w_text path) (cons (ssh_w_u32 0) (nil bytes))))))))
+
+; Request id's names, ns, each with its line as ls -l has it and its
+; attributes.
+(def sftp_names ((id int) (ns (list SftpName))) bytes
+  (sftp_packet 104 (cons (ssh_w_u32 id) (cons (ssh_w_u32 (length ns)) (sftp_w_names ns (nil bytes))))))
+
+; The names ns as sftp_names has them, after the reversed acc.
+(def sftp_w_names ((ns (list SftpName)) (acc (list bytes))) (list bytes)
+  (if (is_empty ns)
+      (rev acc)
+      (let n (head ns)
+        (sftp_w_names (tail ns)
+          (cons (sftp_w_attrs n) (cons (ssh_w_text (sftp_long n)) (cons (ssh_w_text (.name n)) acc)))))))
+
+; n's attributes: its size and permissions.
+(def sftp_w_attrs ((n SftpName)) bytes
+  (ssh_join (cons (ssh_w_u32 5) (cons (ssh_w_u64 (.size n)) (cons (ssh_w_u32 (sftp_mode n)) (nil bytes))))))
+
+; n's type and permissions, as Unix has them: 040755 for a directory,
+; 0100755 for a program, 0100644 for any other file.
+(def sftp_mode ((n SftpName)) int
+  (if (.dir n) 16877 (.exec n) 33261 33188))
+
+; n's line as ls -l has it, with no time, as L0S keeps none.
+(def sftp_long ((n SftpName)) (list int)
+  (append (if (.dir n) "drwxr-xr-x" (.exec n) "-rwxr-xr-x" "-rw-r--r--")
+    (append " 1 root root " (append (digits (.size n)) (append " " (.name n))))))

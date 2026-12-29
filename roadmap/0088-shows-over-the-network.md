@@ -1,6 +1,6 @@
 # 0088: Shows sent to a Pi 5 over the network
 
-Track: Pi 5 · Status: blocked · Needs: 0087 · Spec: slideshow.md, network.md, programs.md, pi5.md, testing.md
+Track: Pi 5 · Status: active · Needs: 0087 (its server is in; its Pi 5 run is left) · Spec: slideshow.md, network.md, programs.md, pi5.md, testing.md
 
 ## Why
 
@@ -31,11 +31,10 @@ costs that slide.
 
 ## Steps
 
-- [ ] **Files over SSH**: `sshd` takes OpenSSH's file transfers. That is
-      the `sftp` subsystem, which `scp` uses by default since OpenSSH 9,
-      reading, writing, renaming, listing and making folders. Or, before
-      that, `scp -O`'s legacy protocol, the sink and source sides of
-      0071's `scp`.
+- [x] **Files over SSH**: `sshd` takes OpenSSH's file transfers, the
+      `sftp` subsystem, which `scp` uses by default since OpenSSH 9:
+      reading, writing, renaming, listing and making folders
+      (`proto/sftp.l0`, `sshd/files.l0`, the e2e case `sftp`).
 - [ ] **The sender**, `tools/showpush HOST DIR`: lists the board's
       `assets/`, sends what is missing, then the manifests and the
       catalog by `.new` and rename. It is written over OpenSSH's `sftp`,
@@ -51,7 +50,7 @@ costs that slide.
 ## Spec changes
 
 - slideshow.md: sending a show, and `reload`.
-- network.md: the SSH server's file transfers.
+- network.md: the SSH server's file transfers. (In.)
 - programs.md: `showpush`, and `showoff`'s name and requests.
 - pi5.md: a slideshow card updated over Ethernet.
 - testing.md: the case.
@@ -62,3 +61,13 @@ costs that slide.
   partition holds the show (`SHOW`), so the board writes there through
   `fs`'s FAT32. A show of photographs of some megabytes each crosses
   inet's TCP, whose speed on a Pi 5 has not been measured.
+- 2026-12-28: step 1 done, before 0087's Pi 5 run, as the user asked:
+  `sshd` serves SFTP, and OpenSSH 10.6's `scp` and `sftp` copy both ways
+  on QEMU, to L0FS and FAT32. `sftp`'s `rename` replaces in one step,
+  which the sender needs. A file is only written in order, which is how
+  OpenSSH sends one. On QEMU about 0.3 to 0.4 MB/s, the same as `cat` over
+  `ssh`; not timed on a Pi 5, where it decides how long a show takes to
+  send. `scp -O`'s protocol was not written: nothing here needs it.
+  `fs.l0`'s `fs_stat`, `fs_list`, `fs_mkdir` and `fs_chmod` each made a
+  reply port that is never given back, so each has an `_on` that takes
+  one, which `sshd` uses.

@@ -334,7 +334,7 @@ past the card's end, and reads its last sector.
 
 `tests/e2e.sh` builds each case's initramfs from every program and its
 `etc`, boots it, and compares; given case names, as `tests/e2e.sh cwd`,
-only those. Fifty-seven cases type a session through
+only those. Fifty-eight cases type a session through
 [tools/slowtype](../tools/slowtype), which pauses after each line and each
 Ctrl-C as a person would:
 - `shell` includes a backspace, Ctrl-U and an arrow key, and `run sh -c
@@ -615,6 +615,15 @@ Ctrl-C as a person would:
   staged in the case's `/etc/ssh`: a command's output, `exit 3`'s
   status, a shell on a pty to which a line is typed, another key
   refused, and `reboot`, from a session, ends the boot.
+- `sftp`, with the same forward, key and host key, and a disk of an L0FS
+  volume and a FAT32 one, has [the host's OpenSSH `scp` and
+  `sftp`](../tests/e2e/sftp/peer.sh) copy files to each volume and back,
+  the same bytes: one longer than a channel's window, a shorter over a
+  longer, an empty one, a folder; make and remove a directory, rename a
+  file over another, and list what is left; keep a program's mode on
+  L0FS; read the initramfs, and be refused a write to it and a file that
+  is not there; and log in 17 times more, over the 16 connections served
+  at once. It takes about 44 s.
 
 `files` reads the initramfs through `cat`. `virtio-gpu_nodev`,
 `virtio-blk_nodev` and `virtio-net_nodev` start a driver with no `dev`

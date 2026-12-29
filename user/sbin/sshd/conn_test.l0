@@ -52,6 +52,8 @@
       (match (head acts)
         ((ActSend b) (cn_sent (tail acts) (cons b acc)))
         ((ActStart a) (cn_sent (tail acts) acc))
+        ((ActSftp r) (cn_sent (tail acts) acc))
+        ((ActSftpEnd) (cn_sent (tail acts) acc))
         ((ActKill) (cn_sent (tail acts) acc))
         ((ActFinish) (cn_sent (tail acts) acc)))))
 (def cn_did ((acts (list ConnAct)) (acc (list int))) (list int)
@@ -62,6 +64,8 @@
           (match (head acts)
             ((ActSend b) "")
             ((ActStart a) (append "start:" (append (join_with "," a) " ")))
+            ((ActSftp r) "sftp ")
+            ((ActSftpEnd) "sftp-end ")
             ((ActKill) "kill ")
             ((ActFinish) "finish "))))))
 
@@ -192,3 +196,41 @@
   (let b (bytes_from_list "\nab\n\ncd")
     (add (check_str "all" (bytes_to_list (conn_crlf b 0 (bytes_len b))) "\r\nab\r\n\r\ncd")
          (check_str "part" (bytes_to_list (conn_crlf b 1 4)) "ab\r\n"))))
+
+; ------------------------------------------------------------- SFTP
+
+; Logged in, with the sftp subsystem asked for, and what was told so far
+; forgotten.
+(def cn_sftp () Pair
+  (let (l (cn_logged)
+        op (cn_then l (ssh_open_session (.s l)))
+        go (ssh_chan_request (.s op) "subsystem" true (cons (ssh_w_text "sftp") (nil bytes))))
+    (cn_then (cn_fresh op) go)))
+
+; Taken; each whole request an act, one in two pieces only once; and
+; the input's end SFTP's.
+(def test_conn_sftp_asks () int
+  (let (v (cn_sftp)
+        b (bytes_concat (cons (ssh_w_string (bytes_from_list "\x01\x00\x00\x00\x03"))
+                              (cons (ssh_w_string (bytes_from_list "\x01\x00\x00\x00\x03")) (nil bytes))))
+        one (cn_then (cn_fresh v) (ssh_chan_send (.s v) b 0 12))
+        two (cn_then (cn_fresh one) (ssh_chan_send (.s one) b 12 18))
+        end (cn_then (cn_fresh two) (ssh_chan_eof (.s two))))
+    (add (check_str "taken" (.cev v) "request-ok\n")
+         (add (check_str "asked" (append (.acts one) (append "|" (.acts two))) "sftp |sftp ")
+              (check_str "end" (.acts end) "sftp-end ")))))
+
+; An answer goes to the client as it is, no newline changed.
+(def test_conn_sftp_answer () int
+  (let (v (cn_sftp)
+        st (conn_answer (.k v) (sf_new) (bytes_from_list "a\nb"))
+        back (cn_sent (.acts st) (nil bytes))
+        c (ssh_more (.s v) back 0 (bytes_len back)))
+    (check_str "client" (cn_lines (.events c) "") "data:a\nb\n")))
+
+; What is not SFTP ends the connection.
+(def test_conn_not_sftp () int
+  (let (v (cn_fresh (cn_sftp))
+        t (cn_then v (ssh_chan_send (.s v) (bytes_from_list "hello there") 0 11)))
+    (add (check_str "did" (.acts t) "finish ")
+         (check_bool "ended" (.ended (.k t)) true))))

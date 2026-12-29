@@ -1,0 +1,491 @@
+; files.l0 -- the files sshd serves over SFTP: each request proto/sftp.l0
+; read from the client carried out (sf_do), on the initramfs, which
+; refuses every change, and on the volumes, and its answer built. What a
+; connection has open is its Sf, which conn.l0 keeps.
+;
+; L0S's files are read and written in order, from the start or at the
+; end, where SFTP gives each read and write a place. OpenSSH's sftp and
+; scp ask in order, so a read or a write at the handle's own place goes
+; straight through. A read elsewhere goes on to its place, or starts the
+; file again; a write elsewhere is refused. A file opened to be written
+; that is there, and not to be emptied, as scp opens every one, waits
+; for its first write to say which it is: at 0, it is written anew, and
+; at its end, added to.
+;
+; A path is taken from /, and may hold no space, as no file's on L0S
+; may. rp, in each def that takes one, is the port the file servers
+; answer on, kept by sshd, since a port made is never given back.
+
+; An open handle: a file read, where it has read to; one to be written,
+; with its size, not opened yet; one being written, where it has written
+; to, and whether every write is at the end; or a directory's names
+; still to give.
+(data SfHandle
+  (SfReading (list int) IoFile int)
+  (SfWaiting (list int) int)
+  (SfWriting (list int) IoFile int bool)
+  (SfListing (list SftpName)))
+
+; A connection's SFTP: the bytes of a request not yet whole, the next
+; handle's number, and the handles open.
+(data Sf (Sf (held bytes) (next int) (open (Map int SfHandle))))
+
+; A request carried out: the Sf after it, and the packet that answers it.
+(data SfStep (SfStep (sf Sf) (reply bytes)))
+
+; Nothing open.
+(def sf_new () Sf (Sf (bytes_from_list "") 1 ((MapEmpty int SfHandle))))
+
+; The most handles one connection has open; and the most files sshd has
+; open for them all, under the kernel's open_limit, so that it can still
+; read its own.
+(def sf_most () int 32)
+(def sf_files_most () int 12)
+
+; How many files sf has open, or will at a first write.
+(def sf_files ((sf Sf)) int (sf_files_in (map_values (.open sf)) 0))
+
+; sf_files's loop.
+(def sf_files_in ((hs (list SfHandle)) (n int)) int
+  (if (is_empty hs)
+      n
+      (sf_files_in (tail hs)
+        (match (head hs)
+          ((SfReading p f pos) (add n 1))
+          ((SfWaiting p size) (add n 1))
+          ((SfWriting p f pos end) (add n 1))
+          ((SfListing ns) n)))))
+
+; Every file sf has open closed, as the session ends: 0.
+(def sf_end ((sf Sf)) int (sf_end_all (map_values (.open sf))))
+
+; sf_end's loop.
+(def sf_end_all ((hs (list SfHandle))) int
+  (if (is_empty hs)
+      0
+      (let c (sf_shut (head hs)) (sf_end_all (tail hs)))))
+
+; h's file closed, if it has one: why a write to it was lost, or empty.
+(def sf_shut ((h SfHandle)) (list int)
+  (match h
+    ((SfReading p f pos) (let c (file_close f) ""))
+    ((SfWaiting p size) "")
+    ((SfWriting p f pos end) (done_why (file_close f)))
+    ((SfListing ns) "")))
+
+; ------------------------------------------------------------- answers
+
+; sf, and the status code for request id, with why.
+(def sf_said ((sf Sf) (id int) (code int) (why (list int))) SfStep
+  (SfStep sf (sftp_status id code why)))
+
+; sf, and request id failed: why.
+(def sf_failed ((sf Sf) (id int) (why (list int))) SfStep (sf_said sf id (sftp_failure) why))
+
+; sf, and request id done.
+(def sf_ok ((sf Sf) (id int)) SfStep (SfStep sf (sftp_done id)))
+
+; sf, and what a file call's code, 0 or negative (spec 6.3), says of
+; request id.
+(def sf_coded ((sf Sf) (id int) (code int)) SfStep
+  (if (ge code 0) (sf_ok sf id) (sf_said sf id (sf_status code) (io_error code))))
+
+; The status for a file call's negative code.
+(def sf_status ((code int)) int
+  (if (or (eq code -3) (eq code -9)) (sftp_no_file)
+      (eq code -4) (sftp_denied)
+      (sftp_failure)))
+
+; The statuses for why a file did not open, to read or to write, was not
+; removed, and was not renamed.
+(def sf_open_status ((e OpenFault)) int
+  (if (eq e (OpenMissing)) (sftp_no_file) (eq e (OpenDenied)) (sftp_denied) (sftp_failure)))
+(def sf_create_status ((e CreateFault)) int
+  (if (eq e (CreateNoDirectory)) (sftp_no_file) (eq e (CreateDenied)) (sftp_denied) (sftp_failure)))
+(def sf_remove_status ((e RemoveFault)) int
+  (if (eq e (RemoveMissing)) (sftp_no_file) (eq e (RemoveDenied)) (sftp_denied) (sftp_failure)))
+(def sf_rename_status ((e RenameFault)) int
+  (if (or (eq e (RenameMissing)) (eq e (RenameNoDirectory))) (sftp_no_file)
+      (eq e (RenameDenied)) (sftp_denied)
+      (sftp_failure)))
+
+; ------------------------------------------------------------- requests
+
+; The request r carried out for sf; a file may be opened only if room.
+(def sf_do ((rp int) (sf Sf) (r SftpReq) (room bool)) SfStep
+  (match r
+    ((SftpInit v) (SfStep sf (sftp_version)))
+    ((SftpOpen id p flags a) (sf_at_path rp sf id p (SftpOpen id p flags a) room))
+    ((SftpClose id h) (sf_close sf id h))
+    ((SftpRead id h off n) (sf_read sf id h off n))
+    ((SftpWrite id h off d) (sf_write sf id h off d))
+    ((SftpFstat id h) (sf_fstat rp sf id h))
+    ((SftpFset id h a) (sf_fset rp sf id h a))
+    ((SftpReaddir id h) (sf_readdir sf id h))
+    ((SftpPath id p op) (sf_at_path rp sf id p r room))
+    ((SftpRename id a b over) (sf_at_path rp sf id a r room))
+    ((SftpBad id code why) (sf_said sf id code why))))
+
+; r, whose first path is p, carried out if p can be a file's on L0S,
+; that path made absolute.
+(def sf_at_path ((rp int) (sf Sf) (id int) (p (list int)) (r SftpReq) (room bool)) SfStep
+  (if (not (sf_path_ok p))
+      (sf_failed sf id "a path on L0S holds no spaces, and at most 1024 bytes")
+      (let path (path_resolve "/" p)
+        (match r
+          ((SftpOpen i q flags a)
+            (if (or (not room) (ge (map_size (.open sf)) (sf_most)))
+                (sf_failed sf id "too many files are open")
+                (sf_open rp sf id path flags a (sf_kind rp path))))
+          ((SftpPath i q op) (sf_op rp sf id path op))
+          ((SftpRename i q to over)
+            (if (sf_path_ok to)
+                (sf_rename rp sf id path (path_resolve "/" to) over)
+                (sf_failed sf id "a path on L0S holds no spaces, and at most 1024 bytes")))
+          ((SftpInit v) (sf_ok sf id))
+          ((SftpClose i h) (sf_ok sf id))
+          ((SftpRead i h off n) (sf_ok sf id))
+          ((SftpWrite i h off d) (sf_ok sf id))
+          ((SftpFstat i h) (sf_ok sf id))
+          ((SftpFset i h a) (sf_ok sf id))
+          ((SftpReaddir i h) (sf_ok sf id))
+          ((SftpBad i code why) (sf_ok sf id))))))
+
+; Whether p can be a path on L0S: no byte of it a space or a control's,
+; since a file server's requests are words, and not too long.
+(def sf_path_ok ((p (list int))) bool
+  (and (le (length p) (path_limit)) (sf_plain p)))
+
+; Whether every byte of p is past a space, and none is DEL.
+(def sf_plain ((p (list int))) bool
+  (if (is_empty p) true
+      (or (le (head p) 32) (eq (head p) 127)) false
+      (sf_plain (tail p))))
+
+; op done at path.
+(def sf_op ((rp int) (sf Sf) (id int) (path (list int)) (op SftpOp)) SfStep
+  (match op
+    ((SftpStat) (sf_stat sf id (base_name path) (sf_kind rp path)))
+    ((SftpSet a) (sf_set rp sf id path (sf_kind rp path) a))
+    ((SftpList) (sf_opendir rp sf id path))
+    ((SftpRemove) (sf_remove sf id path (sf_kind rp path) false))
+    ((SftpRmdir) (sf_remove sf id path (sf_kind rp path) true))
+    ((SftpMkdir) (sf_coded sf id (if (on_initramfs path) -4 (sf_mkdir_code (fs_mkdir_on rp path)))))
+    ((SftpReal) (SfStep sf (sftp_real id path)))))
+
+; fs_mkdir's code as SFTP has it: -4, something is there already, is a
+; plain failure.
+(def sf_mkdir_code ((code int)) int (if (eq code -4) -5 code))
+
+; ------------------------------------------------------------- what is there
+
+; What is at path, absolute: /, /Volumes, an entry of the initramfs, or
+; what its file server says.
+(def sf_kind ((rp int) (path (list int))) FsKind
+  (if (or (eq path "/") (eq path "/Volumes")) (FsIsDir)
+      (on_initramfs path) (sf_entry_kind path (entry_paths))
+      (fs_stat_on rp path)))
+
+; What is at path among names, the initramfs's entries.
+(def sf_entry_kind ((path (list int)) (names (list (list int)))) FsKind
+  (let e (index_of path names)
+    (if (ge e 0) (FsIsFile (entry_size_of e) (entry_is_program e))
+        (or (any_eq (append path "/") names) (not (is_empty (entry_children names path)))) (FsIsDir)
+        (FsNoKind -3))))
+
+; The attributes of what is there, k, or why there are none.
+(def sf_stat ((sf Sf) (id int) (name (list int)) (k FsKind)) SfStep
+  (match k
+    ((FsIsDir) (SfStep sf (sftp_attrs id (SftpName name true 0 false))))
+    ((FsIsFile size exec) (SfStep sf (sftp_attrs id (SftpName name false size exec))))
+    ((FsNoKind code) (sf_coded sf id code))))
+
+; The directory at path opened, its names listed now and given as they
+; are asked for.
+(def sf_opendir ((rp int) (sf Sf) (id int) (path (list int))) SfStep
+  (if (ge (map_size (.open sf)) (sf_most)) (sf_failed sf id "too many files are open")
+      (eq path "/Volumes") (sf_opened sf id (SfListing (sf_volumes (fs_volumes) (nil SftpName))))
+      (on_initramfs path)
+      (match (sf_kind rp path)
+        ((FsIsDir) (sf_opened sf id (SfListing (sf_with_volumes path (sf_entries (entry_paths) 0 (if (eq path "/") path (append path "/")) (nil SftpName))))))
+        ((FsIsFile size exec) (sf_failed sf id "it is no directory"))
+        ((FsNoKind code) (sf_coded sf id code)))
+      (match (fs_list_on rp path)
+        ((FsFiles fs) (sf_opened sf id (SfListing (sf_with_volumes path (sf_listed fs (nil SftpName))))))
+        ((FsListRefused code) (sf_coded sf id code)))))
+
+; ns, with /Volumes's name if they are /'s.
+(def sf_with_volumes ((path (list int)) (ns (list SftpName))) (list SftpName)
+  (if (eq path "/") (cons (SftpName "Volumes" true 0 false) ns) ns))
+
+; The volumes' names, each a directory, after the reversed acc.
+(def sf_volumes ((vs (list (list int))) (acc (list SftpName))) (list SftpName)
+  (if (is_empty vs) (rev acc) (sf_volumes (tail vs) (cons (SftpName (base_name (head vs)) true 0 false) acc))))
+
+; The names a file server listed, after the reversed acc. It does not
+; say which files are programs, which a stat does.
+(def sf_listed ((fs (list FsStat)) (acc (list SftpName))) (list SftpName)
+  (if (is_empty fs)
+      (rev acc)
+      (sf_listed (tail fs) (match (head fs) ((FsStat name size) (cons (sf_name name size false) acc))))))
+
+; A name as a listing has it, a directory's with a final /, which goes.
+(def sf_name ((name (list int)) (size int) (exec bool)) SftpName
+  (if (ends_with name "/")
+      (SftpName (take name (sub (length name) 1)) true 0 false)
+      (SftpName name false size exec)))
+
+; The entries of the initramfs in the directory prefix, which ends in /,
+; names from entry i on, after the reversed acc.
+(def sf_entries ((names (list (list int))) (i int) (prefix (list int)) (acc (list SftpName))) (list SftpName)
+  (if (is_empty names)
+      (rev acc)
+      (let r (if (starts_with (head names) prefix) (drop_n (head names) (length prefix)) "")
+        (sf_entries (tail names) (add i 1) prefix
+          (if (entry_is_child r) (cons (sf_name r (entry_size_of i) (entry_is_program i)) acc) acc)))))
+
+; ------------------------------------------------------------- handles
+
+; sf with h open, and its handle given for request id.
+(def sf_opened ((sf Sf) (id int) (h SfHandle)) SfStep
+  (let n (.next sf)
+    (SfStep (.open (.next sf (add n 1)) (map_put (.open sf) n h)) (sftp_handle id n))))
+
+; sf with h in place of handle n.
+(def sf_kept ((sf Sf) (n int) (h SfHandle)) Sf
+  (.open sf (map_put (.open sf) n h)))
+
+; What request id asks of a handle that is not open, or is no such one.
+(def sf_no_handle ((sf Sf) (id int)) SfStep (sf_failed sf id "it is no handle for that"))
+
+; The file at path, where k is, opened by flags.
+(def sf_open ((rp int) (sf Sf) (id int) (path (list int)) (flags int) (a SftpAttrs) (k FsKind)) SfStep
+  (if (not (sftp_has flags (sftp_flag_write)))
+      (match (open_in path)
+        ((IoFailed e why) (sf_said sf id (sf_open_status e) why))
+        ((IoOpened f) (sf_opened sf id (SfReading path f 0))))
+      (match k
+        ((FsIsDir) (sf_failed sf id (io_error -8)))
+        ((FsNoKind code)
+          (if (and (eq code -3) (sftp_has flags (sftp_flag_creat)))
+              (sf_made rp sf id path a)
+              (sf_coded sf id code)))
+        ((FsIsFile size exec)
+          (if (sftp_has flags (sftp_flag_excl)) (sf_failed sf id "it is there already")
+              (on_initramfs path) (sf_coded sf id -4)
+              (sftp_has flags (sftp_flag_append)) (sf_writing sf id path (open_appending path) size true)
+              (sftp_has flags (sftp_flag_trunc)) (sf_writing sf id path (open_out path) 0 false)
+              (sf_opened sf id (SfWaiting path size)))))))
+
+; A new file at path, opened to be written: a program if its permissions
+; say it may be run, on a volume that keeps programs.
+(def sf_made ((rp int) (sf Sf) (id int) (path (list int)) (a SftpAttrs)) SfStep
+  (let (o (open_out path)
+        x (if (sf_exec a) (fs_chmod_on rp path true) 0))
+    (sf_writing sf id path o 0 false)))
+
+; Whether the permissions a gives let the file be run.
+(def sf_exec ((a SftpAttrs)) bool
+  (and (ge (.perm a) 0) (sftp_has (.perm a) 73)))
+
+; The file o opened to be written from pos; or why it was not.
+(def sf_writing ((sf Sf) (id int) (path (list int)) (o (IoOpened CreateFault)) (pos int) (end bool)) SfStep
+  (match o
+    ((IoFailed e why) (sf_said sf id (sf_create_status e) why))
+    ((IoOpened f) (sf_opened sf id (SfWriting path f pos end)))))
+
+; Handle n closed, and said if anything written to it was lost.
+(def sf_close ((sf Sf) (id int) (n int)) SfStep
+  (match (map_get (.open sf) n)
+    ((None) (sf_no_handle sf id))
+    ((Some h)
+      (let (why (sf_shut h)
+            sf1 (.open sf (map_remove (.open sf) n)))
+        (if (is_empty why) (sf_ok sf1 id) (sf_failed sf1 id why))))))
+
+; The next names of handle n, or the end.
+(def sf_readdir ((sf Sf) (id int) (n int)) SfStep
+  (match (map_get (.open sf) n)
+    ((None) (sf_no_handle sf id))
+    ((Some h)
+      (match h
+        ((SfReading p f pos) (sf_no_handle sf id))
+        ((SfWaiting p size) (sf_no_handle sf id))
+        ((SfWriting p f pos end) (sf_no_handle sf id))
+        ((SfListing ns)
+          (if (is_empty ns)
+              (sf_said sf id (sftp_eof) "")
+              (SfStep (sf_kept sf n (SfListing (drop ns (sf_names_most)))) (sftp_names id (take ns (sf_names_most))))))))))
+
+; The most names one answer has.
+(def sf_names_most () int 64)
+
+; The attributes of handle n's file: what is at its path, but for one
+; being written, how far it has been.
+(def sf_fstat ((rp int) (sf Sf) (id int) (n int)) SfStep
+  (match (map_get (.open sf) n)
+    ((None) (sf_no_handle sf id))
+    ((Some h)
+      (match h
+        ((SfReading p f pos) (sf_stat sf id (base_name p) (sf_kind rp p)))
+        ((SfWaiting p size) (sf_stat sf id (base_name p) (sf_kind rp p)))
+        ((SfWriting p f pos end) (SfStep sf (sftp_attrs id (SftpName (base_name p) false pos false))))
+        ((SfListing ns) (SfStep sf (sftp_attrs id (SftpName "" true 0 false))))))))
+
+; ------------------------------------------------------------- reading
+
+; At most want bytes of handle n's file from off: its place gone on to,
+; or the file started again.
+(def sf_read ((sf Sf) (id int) (n int) (off int) (want int)) SfStep
+  (match (map_get (.open sf) n)
+    ((None) (sf_no_handle sf id))
+    ((Some h)
+      (match h
+        ((SfWaiting p size) (sf_no_handle sf id))
+        ((SfWriting p f pos end) (sf_no_handle sf id))
+        ((SfListing ns) (sf_no_handle sf id))
+        ((SfReading p f pos)
+          (if (lt off 0) (sf_said sf id (sftp_eof) "")
+              (ge off pos) (sf_read_at sf id n p f (sf_skip f pos off) off want)
+              (let c (file_close f)
+                (match (open_in p)
+                  ((IoFailed e why) (sf_said (.open sf (map_remove (.open sf) n)) id (sf_open_status e) why))
+                  ((IoOpened f2) (sf_read_at sf id n p f2 (sf_skip f2 0 off) off want))))))))))
+
+; f read on from pos to off: where that came to, short of off at the
+; file's end, or a negative code.
+(def sf_skip ((f IoFile) (pos int) (off int)) int
+  (if (ge pos off)
+      pos
+      (match (file_read_some f (min (sub off pos) (sftp_read_most)))
+        ((IoReadFailed code) code)
+        ((IoBytes b) (if (eq (bytes_len b) 0) pos (sf_skip f (add pos (bytes_len b)) off))))))
+
+; f, now at pos, read for request id, if that is off, and kept as handle
+; n; short of off, the file has ended.
+(def sf_read_at ((sf Sf) (id int) (n int) (p (list int)) (f IoFile) (pos int) (off int) (want int)) SfStep
+  (if (lt pos 0) (sf_coded sf id pos)
+      (lt pos off) (sf_said (sf_kept sf n (SfReading p f pos)) id (sftp_eof) "")
+      (match (sf_read_full f (min want (sftp_read_most)) (nil bytes))
+        ((IoReadFailed code) (sf_coded sf id code))
+        ((IoBytes b)
+          (let sf1 (sf_kept sf n (SfReading p f (add pos (bytes_len b))))
+            (if (eq (bytes_len b) 0)
+                (sf_said sf1 id (sftp_eof) "")
+                (SfStep sf1 (sftp_data id b))))))))
+
+; The next n bytes of f, fewer only at its end, after the reversed acc:
+; a client takes a short answer for the file's end or asks again for the
+; rest, out of order.
+(def sf_read_full ((f IoFile) (n int) (acc (list bytes))) IoBytes
+  (if (le n 0)
+      (IoBytes (bytes_concat (rev acc)))
+      (match (file_read_some f n)
+        ((IoReadFailed code) (IoReadFailed code))
+        ((IoBytes b)
+          (if (eq (bytes_len b) 0)
+              (IoBytes (bytes_concat (rev acc)))
+              (sf_read_full f (sub n (bytes_len b)) (cons b acc)))))))
+
+; ------------------------------------------------------------- writing
+
+; d written at off to handle n's file: opened first, if it waited for
+; this; refused anywhere but where it has been written to.
+(def sf_write ((sf Sf) (id int) (n int) (off int) (d bytes)) SfStep
+  (match (map_get (.open sf) n)
+    ((None) (sf_no_handle sf id))
+    ((Some h)
+      (match h
+        ((SfReading p f pos) (sf_no_handle sf id))
+        ((SfListing ns) (sf_no_handle sf id))
+        ((SfWriting p f pos end)
+          (if (or end (eq off pos))
+              (sf_put sf id n p f pos end d)
+              (sf_failed sf id "a file is written in order")))
+        ((SfWaiting p size)
+          (if (or (eq off 0) (eq off size))
+              (match (if (eq off 0) (open_out p) (open_appending p))
+                ((IoFailed e why) (sf_said sf id (sf_create_status e) why))
+                ((IoOpened f) (sf_put sf id n p f off false d)))
+              (sf_failed sf id "a file is written anew or at its end")))))))
+
+; d written to f, which is at pos, and delivered, so that a full disk is
+; said of the write that filled it.
+(def sf_put ((sf Sf) (id int) (n int) (p (list int)) (f IoFile) (pos int) (end bool) (d bytes)) SfStep
+  (let (w (file_write_bytes f d 0 (bytes_len d))
+        why (done_why (file_flush f))
+        sf1 (sf_kept sf n (SfWriting p f (add pos (bytes_len d)) end)))
+    (if (is_empty why) (sf_ok sf1 id) (sf_failed sf1 id why))))
+
+; ------------------------------------------------------------- changing
+
+; The attributes a set of handle n's file. Its size may be what it is,
+; as scp sets it after the last write, or 0 before the first.
+(def sf_fset ((rp int) (sf Sf) (id int) (n int) (a SftpAttrs)) SfStep
+  (match (map_get (.open sf) n)
+    ((None) (sf_no_handle sf id))
+    ((Some h)
+      (match h
+        ((SfReading p f pos) (sf_set rp sf id p (sf_kind rp p) a))
+        ((SfListing ns) (sf_ok sf id))
+        ((SfWriting p f pos end)
+          (if (or (lt (.size a) 0) (eq (.size a) pos))
+              (sf_moded rp sf id p a)
+              (sf_failed sf id "a file is not cut short")))
+        ((SfWaiting p size)
+          (if (or (lt (.size a) 0) (eq (.size a) size)) (sf_moded rp sf id p a)
+              (not (eq (.size a) 0)) (sf_failed sf id "a file is not cut short")
+              (match (open_out p)
+                ((IoFailed e why) (sf_said sf id (sf_create_status e) why))
+                ((IoOpened f) (sf_moded rp (sf_kept sf n (SfWriting p f 0 false)) id p a)))))))))
+
+; The attributes a set of what is at path, k: a file's size only what it
+; is, or 0; a directory's not at all, which is passed over.
+(def sf_set ((rp int) (sf Sf) (id int) (path (list int)) (k FsKind) (a SftpAttrs)) SfStep
+  (match k
+    ((FsNoKind code) (sf_coded sf id code))
+    ((FsIsDir) (sf_ok sf id))
+    ((FsIsFile size exec)
+      (if (on_initramfs path) (sf_coded sf id -4)
+          (or (lt (.size a) 0) (eq (.size a) size)) (sf_moded rp sf id path a)
+          (not (eq (.size a) 0)) (sf_failed sf id "a file is not cut short")
+          (match (open_out path)
+            ((IoFailed e why) (sf_said sf id (sf_create_status e) why))
+            ((IoOpened f)
+              (let why (done_why (file_close f))
+                (if (is_empty why) (sf_moded rp sf id path a) (sf_failed sf id why)))))))))
+
+; The file at path made a program or not, as the permissions a gives
+; say, if it gives any. A volume that keeps none, FAT32's, refuses -8,
+; which is passed over.
+(def sf_moded ((rp int) (sf Sf) (id int) (path (list int)) (a SftpAttrs)) SfStep
+  (if (lt (.perm a) 0)
+      (sf_ok sf id)
+      (let code (fs_chmod_on rp path (sf_exec a))
+        (sf_coded sf id (if (eq code -8) 0 code)))))
+
+; What is at path, k, removed: a directory, if dir, which must be empty;
+; else a file.
+(def sf_remove ((sf Sf) (id int) (path (list int)) (k FsKind) (dir bool)) SfStep
+  (match k
+    ((FsNoKind code) (sf_coded sf id code))
+    ((FsIsDir) (if dir (sf_removed sf id path) (sf_failed sf id "it is a directory")))
+    ((FsIsFile size exec) (if dir (sf_failed sf id "it is no directory") (sf_removed sf id path)))))
+
+; What is at path removed, or why not.
+(def sf_removed ((sf Sf) (id int) (path (list int))) SfStep
+  (match (remove_file path)
+    ((Done) (sf_ok sf id))
+    ((NotDone e why) (sf_said sf id (sf_remove_status e) why))))
+
+; What is at from renamed to, over what is there only if over.
+(def sf_rename ((rp int) (sf Sf) (id int) (from (list int)) (to (list int)) (over bool)) SfStep
+  (if (and (not over) (sf_there (sf_kind rp to)))
+      (sf_failed sf id "it is there already")
+      (match (rename_file from to)
+        ((Done) (sf_ok sf id))
+        ((NotDone e why) (sf_said sf id (sf_rename_status e) why)))))
+
+; Whether k is anything.
+(def sf_there ((k FsKind)) bool
+  (match k ((FsIsDir) true) ((FsIsFile size exec) true) ((FsNoKind code) false)))

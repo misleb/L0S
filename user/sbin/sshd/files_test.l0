@@ -1,0 +1,165 @@
+; files_test.l0 -- tests of files.l0 on the host: files of the host's,
+; in build/, read and written through handles as a client's requests
+; have it, in order and not; names listed from entries given; and what
+; is refused. What a file server answers is the e2e case sshd's.
+
+; An answer as text: its type, and for a status its code, for data its
+; bytes, for a handle its number, for names how many.
+(def ft_text ((b bytes)) (list int)
+  (let t (bytes_get b 4)
+    (if (eq t 101) (append "status " (digits (ssh_u32 b 9)))
+        (eq t 102) (append "handle " (digits (ssh_u32 b 13)))
+        (eq t 103) (append "data " (bytes_to_list (bytes_slice b 13 (bytes_len b))))
+        (eq t 104) (append "names " (digits (ssh_u32 b 9)))
+        (eq t 105) (append "attrs " (digits (sftp_u64 b 13)))
+        (append "type " (digits t)))))
+
+; The requests rs carried out in turn from sf: their answers as text, a
+; semicolon after each, after acc.
+(def ft_run ((sf Sf) (rs (list SftpReq)) (acc (list int))) (list int)
+  (if (is_empty rs)
+      acc
+      (let st (sf_do 0 sf (head rs) true)
+        (ft_run (.sf st) (tail rs) (append acc (append (ft_text (.reply st)) ";"))))))
+
+; An Sf with h open as handle 1.
+(def ft_with ((h SfHandle)) Sf (.sf (sf_opened (sf_new) 9 h)))
+
+; A write of s at off to handle 1; a read of n there; its size set; and
+; its close.
+(def ft_w ((off int) (s (list int))) SftpReq (SftpWrite 9 1 off (bytes_from_list s)))
+(def ft_r ((off int) (n int)) SftpReq (SftpRead 9 1 off n))
+(def ft_size ((n int)) SftpReq (SftpFset 9 1 (SftpAttrs n -1)))
+(def ft_close () SftpReq (SftpClose 9 1))
+
+; Two, three and four requests as a list.
+(def ft_2 ((a SftpReq) (b SftpReq)) (list SftpReq) (cons a (cons b (nil SftpReq))))
+(def ft_3 ((a SftpReq) (b SftpReq) (c SftpReq)) (list SftpReq) (cons a (ft_2 b c)))
+(def ft_4 ((a SftpReq) (b SftpReq) (c SftpReq) (d SftpReq)) (list SftpReq) (cons a (ft_3 b c d)))
+
+; What the file at path holds, or why it cannot be read.
+(def ft_holds ((path (list int))) (list int)
+  (match (read_whole path) ((Ok b) (bytes_to_list b)) ((Err why) why)))
+
+; The file at path made to hold s, and path.
+(def ft_made ((path (list int)) (s (list int))) (list int)
+  (let w (write_whole path (bytes_from_list s)) path))
+
+; ------------------------------------------------------------- reading
+
+; A path is taken from /, so a file of the current directory is not
+; found by its name alone: 2, no such file.
+(def test_open_from_root () int
+  (let p (ft_made "build/sshd_files_read.tmp" "abcdefgh")
+    (check_str "open" (ft_run (sf_new) (cons (SftpOpen 9 p 1 (SftpAttrs -1 -1)) (nil SftpReq)) "") "status 2;")))
+
+; In order, to the end, and once more past it, as a client that asks
+; ahead does.
+(def test_read_in_order () int
+  (match (open_in (ft_made "build/sshd_files_read1.tmp" "abcdefgh"))
+    ((IoFailed e why) (fail_because "open" why))
+    ((IoOpened f)
+      (check_str "reads" (ft_run (ft_with (SfReading "build/sshd_files_read1.tmp" f 0)) (ft_4 (ft_r 0 5) (ft_r 5 5) (ft_r 10 5) (ft_close)) "")
+                 "data abcde;data fgh;status 1;status 0;"))))
+
+; Ahead of the handle's place, and back before it.
+(def test_read_elsewhere () int
+  (match (open_in (ft_made "build/sshd_files_read2.tmp" "abcdefgh"))
+    ((IoFailed e why) (fail_because "open" why))
+    ((IoOpened f)
+      (check_str "reads" (ft_run (ft_with (SfReading "build/sshd_files_read2.tmp" f 0)) (ft_4 (ft_r 6 1) (ft_r 1 2) (ft_r 3 2) (ft_close)) "")
+                 "data g;data bc;data de;status 0;"))))
+
+; ------------------------------------------------------------- writing
+
+; As scp writes over a file longer than the new one: opened, not
+; emptied; written from 0, in order; its size set to what was written.
+(def test_write_anew () int
+  (let (p (ft_made "build/sshd_files_write1.tmp" "a longer file")
+        said (ft_run (ft_with (SfWaiting p 13)) (ft_4 (ft_w 0 "abc") (ft_w 3 "de") (ft_size 5) (ft_close)) ""))
+    (add (check_str "said" said "status 0;status 0;status 0;status 0;")
+         (check_str "holds" (ft_holds p) "abcde"))))
+
+; At its end: added to.
+(def test_write_at_end () int
+  (let (p (ft_made "build/sshd_files_write2.tmp" "abc")
+        said (ft_run (ft_with (SfWaiting p 3)) (ft_3 (ft_w 3 "de") (ft_w 5 "f") (ft_close)) ""))
+    (add (check_str "said" said "status 0;status 0;status 0;")
+         (check_str "holds" (ft_holds p) "abcdef"))))
+
+; Anywhere else: refused, and the file as it was.
+(def test_write_elsewhere () int
+  (let (p (ft_made "build/sshd_files_write3.tmp" "abc")
+        said (ft_run (ft_with (SfWaiting p 3)) (ft_2 (ft_w 1 "x") (ft_close)) ""))
+    (add (check_str "said" said "status 4;status 0;")
+         (check_str "holds" (ft_holds p) "abc"))))
+
+; Out of order once writing: refused, and what was written kept.
+(def test_write_out_of_order () int
+  (let (p (ft_made "build/sshd_files_write4.tmp" "")
+        said (ft_run (ft_with (SfWaiting p 0)) (ft_4 (ft_w 0 "abc") (ft_w 5 "x") (ft_size 2) (ft_close)) ""))
+    (add (check_str "said" said "status 0;status 4;status 4;status 0;")
+         (check_str "holds" (ft_holds p) "abc"))))
+
+; An empty file sent over another: nothing written, its size set to 0.
+(def test_write_empty () int
+  (let (p (ft_made "build/sshd_files_write5.tmp" "abc")
+        said (ft_run (ft_with (SfWaiting p 3)) (ft_2 (ft_size 0) (ft_close)) ""))
+    (add (check_str "said" said "status 0;status 0;")
+         (check_str "holds" (ft_holds p) ""))))
+
+; ------------------------------------------------------------- handles
+
+; A handle closed, or never given, is refused.
+(def test_no_handle () int
+  (check_str "said" (ft_run (ft_with (SfListing (nil SftpName))) (ft_4 (ft_r 0 1) (ft_close) (ft_close) (SftpReaddir 9 7)) "")
+             "status 4;status 0;status 4;status 4;"))
+
+; Names given 64 at a time, then the end.
+(def test_readdir () int
+  (check_str "said" (ft_run (ft_with (SfListing (ft_many 70 (nil SftpName)))) (ft_3 (SftpReaddir 9 1) (SftpReaddir 9 1) (SftpReaddir 9 1)) "")
+             "names 64;names 6;status 1;"))
+
+; n names onto acc.
+(def ft_many ((n int) (acc (list SftpName))) (list SftpName)
+  (if (eq n 0) acc (ft_many (sub n 1) (cons (SftpName "f" false n false) acc))))
+
+; Files are counted, a listing not; no room, and none opens.
+(def test_files_counted () int
+  (let (sf (ft_with (SfWaiting "/x" 0))
+        two (.sf (sf_opened sf 9 (SfListing (nil SftpName))))
+        n (sf_files two)
+        st (sf_do 0 two (SftpOpen 9 "/x" 1 (SftpAttrs -1 -1)) false))
+    (add (check_int "files" n 1)
+         (check_str "no room" (ft_text (.reply st)) "status 4"))))
+
+; ------------------------------------------------------------- paths
+
+; Made absolute from /, with its . and .. taken out; one with a space
+; refused, as a file server would read it as two words.
+(def test_paths () int
+  (let real (sf_do 0 (sf_new) (SftpPath 9 "a/./b/../c" (SftpReal)) true)
+    (add (check_str "real" (bytes_to_list (bytes_slice (.reply real) 17 21)) "/a/c")
+         (add (check_bool "space" (sf_path_ok "/a b") false)
+              (check_bool "newline" (sf_path_ok "/a\nb") false)))))
+
+; What is there among an initramfs's entries: a directory by its entry
+; or by what is in it; and nothing.
+(def test_entry_kind () int
+  (let names (split_spaces "/bin/ /bin/sh /etc/motd")
+    (add (check_true "directory" (eq (sf_entry_kind "/bin" names) (FsIsDir)))
+         (add (check_true "implied" (eq (sf_entry_kind "/etc" names) (FsIsDir)))
+              (check_true "nothing" (eq (sf_entry_kind "/no" names) (FsNoKind -3)))))))
+
+; The names in a directory of entries: its own only, a directory's
+; without its /.
+(def test_entries () int
+  (let names (split_spaces "/bin/ /bin/sh /etc/ /etc/motd /init")
+    (add (check_str "root" (ft_names (sf_entries names 0 "/" (nil SftpName)) "") "bin/ etc/ init ")
+         (check_str "etc" (ft_names (sf_entries names 0 "/etc/" (nil SftpName)) "") "motd "))))
+
+; Names as text, a / after a directory's, a space after each.
+(def ft_names ((ns (list SftpName)) (acc (list int))) (list int)
+  (if (is_empty ns)
+      acc
+      (ft_names (tail ns) (append acc (append (.name (head ns)) (if (.dir (head ns)) "/ " " "))))))

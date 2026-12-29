@@ -4,9 +4,14 @@
 ; Console as uart's are. What the client sends goes in by conn_bytes;
 ; what the process writes, by conn_output; its end, by conn_exit. Each
 ; gives the connection after it and what sshd must do (ConnAct): bytes
-; to send the client, a shell or command to start, the process to end,
-; the connection to finish. sshd sends the console's deliveries itself
-; after each step, as uart does, since sending is no pure function's.
+; to send the client, a shell or command to start, a file request to
+; carry out, the process to end, the connection to finish. sshd sends
+; the console's deliveries itself after each step, as uart does, since
+; sending is no pure function's.
+;
+; A session of the sftp subsystem has no process: what the client sends
+; is read as SFTP's requests (sftp.l0), each an act, and what sshd
+; answers (files.l0) goes back by conn_answer.
 ;
 ; With a pty, as ssh asks for a login, the client's own terminal is raw:
 ; what is typed is echoed here, and each newline the process writes
@@ -15,16 +20,22 @@
 
 ; A connection: inet's number for it, its ring, the transport, the
 ; login, the session, the console, the terminal's port and registered
-; name, the process on it (-1, none), whether the user is in, and
-; whether it has ended, to be forgotten.
+; name, the process on it (-1, none), whether the user is in, whether
+; it has ended, to be forgotten, and its SFTP, if that is its session.
 (data Conn
   (Conn (id int) (rx (Option TcpRx)) (d Sshd) (a SshdAuth) (c SshdChan)
-        (con Console) (term int) (name (list int)) (pid int) (in bool) (ended bool)))
+        (con Console) (term int) (name (list int)) (pid int) (in bool) (ended bool)
+        (sftp (Option Sf))))
 
 ; What sshd must do for a connection: send the client bytes; start
-; /bin/sh with these arguments, on the connection's terminal; end its
-; process; finish the TCP connection, after what was sent.
-(data ConnAct (ActSend bytes) (ActStart (list (list int))) (ActKill) (ActFinish))
+; /bin/sh with these arguments, on the connection's terminal; carry out
+; an SFTP request; end its SFTP, after those; end its process; finish
+; the TCP connection, after what was sent.
+;
+; A packet is sealed, and numbered, as it is made, so packets are sent in
+; the order made: what an act itself makes to send goes after every act
+; already there.
+(data ConnAct (ActSend bytes) (ActStart (list (list int))) (ActSftp SftpReq) (ActSftpEnd) (ActKill) (ActFinish))
 
 ; A step: the connection after it, and what to do, in order.
 (data ConnStep (ConnStep (k Conn) (acts (list ConnAct))))
@@ -32,7 +43,7 @@
 ; A connection accepted as id, with its ring rx, its transport begun as
 ; d, the keys authorized_keys lets in, and its terminal's port and name.
 (def conn_new ((id int) (rx (Option TcpRx)) (d Sshd) (keys (list bytes)) (term int) (name (list int))) Conn
-  (Conn id rx d (sshd_auth_new keys) (sshd_chan_new) (console_new) term name -1 false false))
+  (Conn id rx d (sshd_auth_new keys) (sshd_chan_new) (console_new) term name -1 false false ((None Sf))))
 
 ; ------------------------------------------------------------- steps
 
@@ -108,10 +119,36 @@
         (match (head es)
           ((SshdShell) (conn_do st (ActStart (cons (.name (.k st)) (nil (list int))))))
           ((SshdExec cmd) (conn_do st (ActStart (cons "-c" (cons cmd (nil (list int)))))))
-          ((SshdInput b) (conn_typed st b 0))
-          ((SshdInputEnd) (ConnStep (.con (.k st) (.ended (.con (.k st)) true)) (.acts st)))
+          ((SshdSftp) (ConnStep (.sftp (.k st) (Some (sf_new))) (.acts st)))
+          ((SshdInput b)
+            (match (.sftp (.k st))
+              ((None) (conn_typed st b 0))
+              ((Some sf) (conn_asked st sf b))))
+          ((SshdInputEnd)
+            (match (.sftp (.k st))
+              ((None) (ConnStep (.con (.k st) (.ended (.con (.k st)) true)) (.acts st)))
+              ((Some sf) (conn_do st (ActSftpEnd)))))
           ((SshdChanGone) (conn_end (conn_sent st (sshd_disconnect (.d (.k st)) "the session ended")))))
         (tail es))))
+
+; st after the client's bytes b for its SFTP, sf: each whole request to
+; be carried out; one of no length SFTP has ends the connection.
+(def conn_asked ((st ConnStep) (sf Sf) (b bytes)) ConnStep
+  (let (fed (sftp_feed (.held sf) b)
+        st1 (ConnStep (.sftp (.k st) (Some (.held sf (.rest fed)))) (conn_asks (.reqs fed) (.acts st))))
+    (if (.ok fed)
+        st1
+        (conn_end (conn_sent st1 (sshd_disconnect (.d (.k st1)) "that is not SFTP"))))))
+
+; The requests rs, each to be carried out, onto the reversed acts.
+(def conn_asks ((rs (list SftpReq)) (acts (list ConnAct))) (list ConnAct)
+  (if (is_empty rs) acts (conn_asks (tail rs) (cons (ActSftp (head rs)) acts))))
+
+; k with its SFTP now sf, and b, its answer to a request, sent on the
+; session as it is, pty or not.
+(def conn_answer ((k Conn) (sf Sf) (b bytes)) ConnStep
+  (let o (sshd_chan_write (.c k) b 0 (bytes_len b))
+    (conn_done (conn_sent (ConnStep (.sftp (.c k (.c o)) (Some sf)) (nil ConnAct)) (sshd_send_all (.d k) (.send o))))))
 
 ; st after the bytes of b from i typed on the console, and what they
 ; echo written back, with a pty.

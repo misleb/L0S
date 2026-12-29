@@ -480,9 +480,10 @@ An SSH 2 client, in libraries `ssh` and `scp` link (the Makefile's
 | [ssh.l0](../user/lib/proto/ssh.l0) | the transport (RFC 4253): version lines, the key exchange, keys, packets sealed and opened, as `SshOut`s: the connection after a step, the bytes to send and the `SshEvent`s that happened |
 | [sshconn.l0](../user/lib/proto/sshconn.l0) | the user's authentication (RFC 4252, 4256) and one session channel (RFC 4254) |
 | [sshc.l0](../user/lib/proto/sshc.l0) | the connection over `inet`'s TCP, its ring read, and the login run to its end: the host's key, the methods, the prompts |
-| [sshd.l0](../user/lib/proto/sshd.l0) | the server's side of the transport, as `SshdOut`s: the client's version line and KEXINIT read, the exchange answered and signed by an Ed25519 host key, `ssh-userauth` accepted, and every packet after that handed to the caller (`SshdPacket`); no program links it yet |
+| [sshd.l0](../user/lib/proto/sshd.l0) | the server's side of the transport, as `SshdOut`s: the client's version line and KEXINIT read, the exchange answered and signed by an Ed25519 host key, `ssh-userauth` accepted, and every packet after that handed to the caller (`SshdPacket`) |
 | [sshdauth.l0](../user/lib/proto/sshdauth.l0) | the server's side of the user's authentication: `authorized_keys` read, and each request answered, by `publickey` only |
-| [sshdchan.l0](../user/lib/proto/sshdchan.l0) | the server's side of the session channel: the open, pty-req, shell and exec, data both ways within the windows, and the exit status, EOF and close |
+| [sshdchan.l0](../user/lib/proto/sshdchan.l0) | the server's side of the session channel: the open, pty-req, shell, exec and the `sftp` subsystem, data both ways within the windows, and the exit status, EOF and close |
+| [sftp.l0](../user/lib/proto/sftp.l0) | SFTP version 3, the server's side: a client's requests read from its bytes (`sftp_feed`, `SftpReq`) and each answer built |
 
 **The server's transport.** `sshd_start KEY SECRET COOKIE` makes the
 version line and a KEXINIT offering `curve25519-sha256`, OpenSSH's
@@ -520,12 +521,12 @@ over the transport, let in and refused.
 
 **The server's session.** `sshdchan.l0` keeps one session channel a
 connection (`sshd_chan_step`), our number for it 0. A second session,
-any other channel type, `env`, a subsystem and every global request
-wanting a reply are refused; `pty-req` is answered success and kept
-(`.pty`), `window-change` taken quietly. A `shell` or an `exec`, the
-first only, is told the caller (`SshdShell`, `SshdExec CMD`), and so is
-the client's data (`SshdInput`), its EOF and its close. The caller's
-output goes with `sshd_chan_write`, as much as the client's window and
+any other channel type, `env`, a subsystem but `sftp` and every global
+request wanting a reply are refused; `pty-req` is answered success and
+kept (`.pty`), `window-change` taken quietly. A `shell`, an `exec` or
+the `sftp` subsystem, the first only, is told the caller (`SshdShell`,
+`SshdExec CMD`, `SshdSftp`), and so is the client's data (`SshdInput`),
+its EOF and its close. The caller's output goes with `sshd_chan_write`, as much as the client's window and
 packet size let, the rest held until a WINDOW_ADJUST; our own window of
 2 MB is opened again once half is taken. `sshd_chan_exit STATUS` sends,
 after what is held, EOF, `exit-status` and the close. `sshdchan_test.l0`
@@ -552,6 +553,32 @@ process's exit ends the session with its status; the connection's end
 ends the process. Its connections' pure part is
 [conn.l0](../user/sbin/sshd/conn.l0), tested by running `ssh.l0`'s client
 against it; the e2e case `sshd` logs in with the host's OpenSSH `ssh`.
+
+**Files over SSH.** `sshd` serves SFTP version 3, which OpenSSH's `sftp`
+speaks, and its `scp` since OpenSSH 9: files read and written, listed,
+renamed and removed, directories made and removed, on the volumes, and
+read on the initramfs, which refuses every change. A session of the
+`sftp` subsystem has no process: `conn.l0` gives `sshd` each request
+`sftp.l0` read, and [files.l0](../user/sbin/sshd/files.l0) carries it out
+with the ordinary file calls and the `fs` protocol, one at a time, before
+anything else is served. A path is from `/`. `posix-rename@openssh.com`,
+the one extension offered and what `sftp`'s `rename` uses, replaces what
+is there in one step; the protocol's own rename refuses to. A write is
+delivered before it is answered, so a full disk is said of the write that
+filled it. Permissions say only whether a file is a program: a new file
+sent with an execute bit is marked one on L0FS, and FAT32, which marks
+none, takes any.
+
+L0S's files are read and written in order, where SFTP names a place for
+each. OpenSSH's clients ask in order. A read elsewhere is read on to, or
+the file started again; a write elsewhere is refused. `scp` opens the
+file it writes over without emptying it, and sets its size after the last
+write, so a file opened so waits for its first write: at 0 it is written
+anew, at its end added to. `sftp_test.l0` tests the requests and answers
+as bytes, `files_test.l0` the handles on the host's files, and the e2e
+case `sftp` the host's `scp` and `sftp`, on an L0FS volume and a FAT32
+one. Under QEMU's emulation 2.2 MB takes about 5 s up and 7 s down, no
+slower than `cat` over `ssh`; on a Pi 5 it has not been timed.
 
 **The transport.** `ssh_start secret cookie` makes the version line,
 `SSH-2.0-L0S_1.0`, and the KEXINIT; `ssh_more s b i j` reads what the
@@ -1052,22 +1079,32 @@ address and the PHY's ID (0x600d84a2 for this PHY's revision 2):
   go to `ssh` while it runs, even after the remote shell has ended. A
   command gets no input. `scp` copies one file, whole in memory, with
   no `-r` and no times or modes kept. Not constant-time, as TLS.
-- **`sshd` gives a shell or a command, by key, to anyone whose key is
-  listed.** L0S has no users, so every login is the same and its user
-  name is passed over; there are no passwords, no `authorized_keys`
+- **`sshd` gives a shell, a command or every file, by key, to anyone
+  whose key is listed.** L0S has no users, so every login is the same
+  and its user name is passed over; there are no passwords, no `authorized_keys`
   options (a line with them lets nothing in), no certificates, and no
   limit by address. The host key is Ed25519 alone; one it makes on the
   initramfs, which cannot be written, is new at each start, so a
   client warns of a changed key. One key exchange, as the client's: a
   client's second, which OpenSSH asks for after a gigabyte, ends the
-  connection. One session a connection, a shell or a command: no
-  forwarding of ports, X11 or the agent, no `env`, no subsystems, so no
-  SFTP and no `scp` (roadmap 0088). The terminal is of lines, as uart's:
+  connection. One session a connection, a shell, a command or
+  SFTP: no forwarding of ports, X11 or the agent, no `env`, no other
+  subsystem. The terminal is of lines, as uart's:
   a pty's size and modes are passed over, so full-screen programs cannot
   be used, and a command's input is edited into lines as a shell's is,
   CR a newline and Ctrl-D on an empty line its end. At most 16
   connections at once; one more is reset. The authorized keys are read
   again for each connection, the host key only at the start.
+- **SFTP is what OpenSSH's `sftp` and `scp` need.** `scp -O`, the older
+  protocol, is not served, which L0S's own `scp` speaks, so one board
+  cannot `scp` to another. A file is written in order, anew or at its
+  end, never in its middle, and cut only to nothing; one written over
+  loses what is past the last write. No times or owners, no links, no
+  `df`; a name with a space is refused, as `fs`'s requests are words. A
+  listing does not say which files are programs, which a file's own
+  attributes do. A copy that stops partway leaves what was written. At
+  most 32 handles a connection and 12 files open over all of them; every
+  other connection waits while a file is read or written.
 - **A model's API is the host's, unless reached over TLS.** Through the
   proxy, the key and the TLS are the host's: the board speaks plain HTTP to it over the local network,
   so a board is tied to a host that runs it, and anything on that

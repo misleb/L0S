@@ -1,0 +1,162 @@
+; sftp_test.l0 -- tests of sftp.l0: requests built by hand as OpenSSH
+; builds them, read back as text; packets in pieces, cut short and of no
+; length SFTP has; and each answer's bytes.
+
+; A request of type t: its length, t, its id, 9, and its fields.
+(def st_req ((t int) (fs (list bytes))) bytes
+  (ssh_w_string (ssh_join (cons (ssh_w_byte t) (cons (ssh_w_u32 9) fs)))))
+
+; One field, and two, as a list.
+(def st_one ((a bytes)) (list bytes) (cons a (nil bytes)))
+(def st_two ((a bytes) (b bytes)) (list bytes) (cons a (cons b (nil bytes))))
+
+; Handle h as a client sends it back; and no attributes.
+(def st_h ((h int)) bytes (ssh_w_string (ssh_w_u32 h)))
+(def st_none () bytes (ssh_w_u32 0))
+
+; Numbers as words, a comma between.
+(def st_nums ((ns (list int)) (acc (list int))) (list int)
+  (if (is_empty ns)
+      acc
+      (st_nums (tail ns) (append acc (append (if (is_empty acc) "" ",") (digits_signed (head ns)))))))
+
+; n in decimal, a minus before one below 0.
+(def digits_signed ((n int)) (list int) (if (lt n 0) (append "-" (digits (sub 0 n))) (digits n)))
+
+; Three numbers as a list.
+(def st_three ((a int) (b int) (c int)) (list int) (cons a (cons b (cons c (nil int)))))
+
+; An operation as a word.
+(def st_op ((op SftpOp)) (list int)
+  (match op
+    ((SftpStat) "stat")
+    ((SftpSet a) (append "set:" (st_attrs a)))
+    ((SftpList) "list")
+    ((SftpRemove) "remove")
+    ((SftpRmdir) "rmdir")
+    ((SftpMkdir) "mkdir")
+    ((SftpReal) "real")))
+
+; Attributes as SIZE,PERM.
+(def st_attrs ((a SftpAttrs)) (list int) (st_nums (cons (.size a) (cons (.perm a) (nil int))) ""))
+
+; A request as text.
+(def st_word ((r SftpReq)) (list int)
+  (match r
+    ((SftpInit v) (append "init " (digits v)))
+    ((SftpOpen id p flags a) (append "open " (append p (append " " (append (digits flags) (append " " (st_attrs a)))))))
+    ((SftpClose id h) (append "close " (digits_signed h)))
+    ((SftpRead id h off n) (append "read " (st_nums (st_three h off n) "")))
+    ((SftpWrite id h off d) (append "write " (append (st_nums (cons h (cons off (nil int))) "") (append " " (bytes_to_list d)))))
+    ((SftpFstat id h) (append "fstat " (digits h)))
+    ((SftpFset id h a) (append "fset " (append (digits h) (append " " (st_attrs a)))))
+    ((SftpReaddir id h) (append "readdir " (digits h)))
+    ((SftpPath id p op) (append (st_op op) (append " " p)))
+    ((SftpRename id a b over) (append (if over "over " "rename ") (append a (append " " b))))
+    ((SftpBad id code why) (append "bad " (st_nums (cons id (cons code (nil int))) "")))))
+
+; What sftp_feed read, as text: each request, a semicolon after, then how
+; many bytes are left, or not ok.
+(def st_text ((f SftpFed)) (list int)
+  (append (st_words (.reqs f) "") (if (.ok f) (digits (bytes_len (.rest f))) "not ok")))
+
+; The requests rs as text, after acc.
+(def st_words ((rs (list SftpReq)) (acc (list int))) (list int)
+  (if (is_empty rs) acc (st_words (tail rs) (append acc (append (st_word (head rs)) ";")))))
+
+; The bytes b read whole, as text.
+(def st_read ((b bytes)) (list int) (st_text (sftp_feed (bytes_from_list "") b)))
+
+; ------------------------------------------------------------- requests
+
+; The version's packet has no id: 3 is where one would be.
+(def test_init () int
+  (check_str "init" (st_read (ssh_w_string (ssh_join (st_two (ssh_w_byte 1) (ssh_w_u32 3))))) "init 3;0"))
+
+; An open with permissions 0644, 420, as scp sends; and one with a size,
+; an owner and permissions, the owner passed over.
+(def test_open () int
+  (let (perm (ssh_join (st_two (ssh_w_u32 4) (ssh_w_u32 420)))
+        full (ssh_join (cons (ssh_w_u32 7) (cons (ssh_w_u64 5) (cons (ssh_w_u64 0) (cons (ssh_w_u32 493) (nil bytes)))))))
+    (add (check_str "perm" (st_read (st_req 3 (cons (ssh_w_text "/a") (cons (ssh_w_u32 10) (st_one perm))))) "open /a 10 -1,420;0")
+         (check_str "full" (st_read (st_req 3 (cons (ssh_w_text "/a") (cons (ssh_w_u32 26) (st_one full))))) "open /a 26 5,493;0"))))
+
+; The requests on a handle; a place past 4 GB; a handle of another
+; length than ours is none.
+(def test_handles () int
+  (add (check_str "read" (st_read (st_req 5 (cons (st_h 2) (st_two (ssh_w_u64 4294967301) (ssh_w_u32 32768))))) "read 2,4294967301,32768;0")
+       (add (check_str "write" (st_read (st_req 6 (cons (st_h 2) (st_two (ssh_w_u64 7) (ssh_w_text "abc"))))) "write 2,7 abc;0")
+            (check_str "close" (st_read (st_req 4 (st_one (ssh_w_text "x")))) "close -1;0"))))
+(def test_handles_more () int
+  (add (check_str "fstat" (st_read (st_req 8 (st_one (st_h 3)))) "fstat 3;0")
+       (add (check_str "fset" (st_read (st_req 10 (cons (st_h 3) (st_two (ssh_w_u32 1) (ssh_w_u64 11))))) "fset 3 11,-1;0")
+            (check_str "readdir" (st_read (st_req 12 (st_one (st_h 3)))) "readdir 3;0"))))
+
+; The requests on a path: lstat and stat alike.
+(def test_paths () int
+  (let p (st_one (ssh_w_text "/d"))
+    (check_str "paths"
+               (st_read (bytes_concat (cons (st_req 7 p) (cons (st_req 17 p) (cons (st_req 11 p) (cons (st_req 13 p)
+                 (cons (st_req 14 (cons (ssh_w_text "/d") (st_one (st_none)))) (cons (st_req 15 p) (cons (st_req 16 p) (nil bytes))))))))))
+               "stat /d;stat /d;list /d;remove /d;mkdir /d;rmdir /d;real /d;0")))
+
+; A rename, and OpenSSH's, which replaces.
+(def test_renames () int
+  (add (check_str "rename" (st_read (st_req 18 (st_two (ssh_w_text "/a") (ssh_w_text "/b")))) "rename /a /b;0")
+       (check_str "posix" (st_read (st_req 200 (cons (ssh_w_text "posix-rename@openssh.com") (st_two (ssh_w_text "/a") (ssh_w_text "/b"))))) "over /a /b;0")))
+
+; A readlink and an extension not offered: 8, unsupported.
+(def test_unsupported () int
+  (add (check_str "readlink" (st_read (st_req 19 (st_one (ssh_w_text "/a")))) "bad 9,8;0")
+       (check_str "extension" (st_read (st_req 200 (st_one (ssh_w_text "hardlink@openssh.com")))) "bad 9,8;0")))
+
+; Requests whose fields end early, 5, never read past their packet.
+(def test_cut_short () int
+  (add (check_str "no field" (st_read (st_req 5 (nil bytes))) "bad 9,5;0")
+       (add (check_str "no place" (st_read (st_req 5 (st_one (st_h 1)))) "bad 9,5;0")
+            (check_str "no flags" (st_read (st_req 3 (st_one (ssh_w_text "/a")))) "bad 9,5;0"))))
+
+; ------------------------------------------------------------- packets
+
+; Two requests given a byte at a time are read as they are whole.
+(def test_in_pieces () int
+  (let b (bytes_concat (st_two (st_req 8 (st_one (st_h 1))) (st_req 4 (st_one (st_h 1)))))
+    (check_str "pieces" (st_bytewise b 0 (bytes_from_list "") "") "fstat 1;close 1;")))
+
+; b from i given a byte at a time, held what is not whole: the requests
+; read, as text after acc.
+(def st_bytewise ((b bytes) (i int) (held bytes) (acc (list int))) (list int)
+  (if (ge i (bytes_len b))
+      acc
+      (let f (sftp_feed held (bytes_slice b i (add i 1)))
+        (st_bytewise b (add i 1) (.rest f) (st_words (.reqs f) acc)))))
+
+; A length under a type and an id, or over 256 KB: not SFTP.
+(def test_lengths () int
+  (add (check_str "short" (st_read (ssh_w_text "abcd")) "not ok")
+       (check_str "long" (st_read (ssh_w_u32 262145)) "not ok")))
+
+; ------------------------------------------------------------- answers
+
+; b in hexadecimal, from i on.
+(def st_hex ((b bytes) (i int) (acc (list int))) (list int)
+  (if (ge i (bytes_len b)) acc (st_hex b (add i 1) (append acc (hex_digits (bytes_get b i) 2)))))
+
+; A status: length 17, type 101, id 9, code 1, two empty strings.
+(def test_eof_status () int
+  (check_str "eof" (st_hex (sftp_status 9 (sftp_eof) "") 0 "") "000000116500000009000000010000000000000000"))
+
+; A handle: length 13, type 102, id 9, four bytes, 5.
+(def test_handle () int
+  (check_str "handle" (st_hex (sftp_handle 9 5) 0 "") "0000000d66000000090000000400000005"))
+
+; Attributes: size and permissions, flags 5; a program 0100755, 0x81ed,
+; and a directory 040755, 0x41ed.
+(def test_attrs () int
+  (add (check_str "program" (st_hex (sftp_w_attrs (SftpName "sh" false 258 true)) 0 "") "000000050000000000000102000081ed")
+       (check_str "directory" (st_hex (sftp_w_attrs (SftpName "bin" true 0 false)) 0 "") "000000050000000000000000000041ed")))
+
+; A name's line, as ls -l has it.
+(def test_long () int
+  (add (check_str "file" (sftp_long (SftpName "motd" false 12 false)) "-rw-r--r-- 1 root root 12 motd")
+       (check_str "directory" (sftp_long (SftpName "bin" true 0 false)) "drwxr-xr-x 1 root root 0 bin")))

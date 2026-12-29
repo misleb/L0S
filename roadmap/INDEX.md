@@ -52,7 +52,7 @@ move independently, so several can be active at once.
 | [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | idea | – | 0078 (met) | display.md, slideshow.md, programs.md, pi5.md |
 | [0080](0080-card-of-several-systems.md) A Pi 5 card of several systems, and the way back between them | Pi 5 | ready | 0/4 | – | pi5.md, slideshow.md, programs.md, testing.md |
 | [0087](0087-ssh-server.md) An SSH server: a shell on the board from another machine | Network | active | 6/7 | 0071's libraries (met) | network.md, programs.md, pi5.md, testing.md |
-| [0088](0088-shows-over-the-network.md) Shows sent to a Pi 5 over the network | Pi 5 | blocked | 0/5 | 0087 | slideshow.md, network.md, programs.md, pi5.md, testing.md |
+| [0088](0088-shows-over-the-network.md) Shows sent to a Pi 5 over the network | Pi 5 | active | 1/5 | 0087 (its server is in) | slideshow.md, network.md, programs.md, pi5.md, testing.md |
 
 ## Ready
 
@@ -111,7 +111,9 @@ gives OpenSSH's `ssh` a shell or a command on QEMU (the e2e case
 `sshd`), and the Pi 5's desktop and slideshow start it; next, a
 slideshow card reached from a laptop.
 [0088](0088-shows-over-the-network.md), shows sent to a Pi 5 over the
-network, waits for it.
+network, is active: `sshd` serves SFTP, and OpenSSH's `scp` and `sftp`
+copy files both ways on QEMU (the `sftp` e2e case); the sender,
+`tools/showpush`, is next.
 Every other goal left is an `idea`, without steps. On the display,
 [0050](0050-hvs-crowded-lines.md) (crowded lines and the whole-screen
 flash at 4K) follows from 0038's runs.

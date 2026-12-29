@@ -118,3 +118,9 @@ over a channel.
 - 2026-12-28: sshd exited on a Pi 5 before DHCP gave inet an address:
   `inet_open` waits only 5 s. It now waits for inet as long as it takes,
   and says so once; the e2e case starts inet 8 s after sshd.
+- 2026-12-28: on a Pi 5 running the desktop preset, OpenSSH 10.6's `ssh`
+  from a PC on its network logs in by key. The login and `echo hello`
+  took 131, 141 and 139 ms, `exit 3` gave 3, and `dmesg`, `ps`, `ls` and
+  `cat` ran; sshd had waited for DHCP's address, as above. The last
+  step stays open: no slideshow was playing, and `startup revert` over
+  SSH is untried.
