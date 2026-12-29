@@ -105,7 +105,7 @@ make pi5-card PI5_ETC=pi5/show
 ```
 
 ([slideshow.md](slideshow.md#on-a-raspberry-pi-5) has the steps, with the
-sample show and what a 4K monitor needs) makes the same card with
+sample show and what [a 4K monitor](slideshow.md#on-a-4k-monitor) needs) makes the same card with
 [pi5/show](../pi5/show/inittab) as its `/etc` in place of `pi5/etc`: the first stage is the same, and the second is `sh` on
 the console, `rtc clock`, [`hvs-show`](display.md#photographs-hvs-show) in
 place of `hvs`, and `showoff` ([slideshow.md](slideshow.md)), which plays
