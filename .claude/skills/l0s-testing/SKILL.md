@@ -205,7 +205,8 @@ and starts Terminal from it, the top bar then naming it), and
 connections kept open, as QEMU's sockets take one client at a time) and
 `partitions.sh` (that with the clock and the disk's driver and file
 server, `tests/disks/etc`, on a disk each makes itself, from
-`tools/mkdisk` or `build/mkfs`, and passes as `QEMU_DISK`), and
+`tools/mkdisk` or `build/mkfs`, and passes as `QEMU_DISK`; and
+`big-volume.sh [GB]`, on a sparse file), and
 `make launcher-install-initramfs` for `launcher-install.sh` (boot and the
 disk's driver and file server, `tests/launcher-install/etc`, copied onto a
 System volume of its disk and booted with `root=`; it installs an app from

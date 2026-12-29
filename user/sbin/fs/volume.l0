@@ -6,7 +6,7 @@
 ; change writes comes back as pieces, a sector and its bytes, for both.
 ;
 ; The formats differ where fs sees it: a FAT32 cluster is 512 bytes to
-; 32 KB, not 4 KB; a name's slots there depend on the name; FAT holds no
+; 32 KB, L0FS's 4 to 32 KB; a name's slots there depend on the name; FAT holds no
 ; programs; and a FAT32 volume dates what changes in the zone's local
 ; time, as FAT keeps it, from an epoch and a zone fs gives it once the
 ; clock answers, and again once the zone changes.
@@ -22,16 +22,16 @@
 (def fv_root ((v Fv)) int (match v ((FvL0 x) (vol_root x)) ((FvFat x) (fat_root x))))
 
 ; A cluster's bytes, and its sectors.
-(def fv_csize ((v Fv)) int (match v ((FvL0 x) (vol_cluster_size)) ((FvFat x) (fat_csize x))))
+(def fv_csize ((v Fv)) int (match v ((FvL0 x) (vol_csize (.layout_of x))) ((FvFat x) (fat_csize x))))
 (def fv_csectors ((v Fv)) int (div (fv_csize v) (vol_sector_size)))
 
 ; The sector of the disk cluster c begins at, the partition from start.
 (def fv_cluster_sector ((v Fv) (start int) (c int)) int
-  (match v ((FvL0 x) (vol_cluster_sector start c)) ((FvFat x) (add start (fat_cluster_at (.geom x) c)))))
+  (match v ((FvL0 x) (vol_cluster_sector (.layout_of x) start c)) ((FvFat x) (add start (fat_cluster_at (.geom x) c)))))
 
 ; Whether name may name a file on v.
 (def fv_name_ok ((v Fv) (name (list int))) bool
-  (match v ((FvL0 x) (vol_name_ok name)) ((FvFat x) (fat_name_ok name))))
+  (match v ((FvL0 x) (vol_name_ok (.layout_of x) name)) ((FvFat x) (fat_name_ok name))))
 
 ; Whether v keeps programs, which chmod marks: FAT has no such mark.
 (def fv_has_programs ((v Fv)) bool (not (fv_is_fat v)))
@@ -62,20 +62,26 @@
 (def fv_dir_empty ((v Fv) (dc int)) bool
   (match v ((FvL0 x) (vol_dir_empty x dc)) ((FvFat x) (fat_dir_empty x dc))))
 
-; The clusters whose marks removing or emptying r changes, for L0FS;
-; FAT keeps its own count of what it dirties.
-(def fv_file_clusters ((v Fv) (r VolRef)) (list int)
-  (match v ((FvL0 x) (vol_file_clusters x r)) ((FvFat x) (nil int))))
+; The marks to write once r is removed or emptied, for L0FS: a cluster
+; or so for each sector of the table its own are in; FAT keeps its own
+; count of what it dirties.
+(def fv_file_marks ((v Fv) (r VolRef)) (list int)
+  (match v ((FvL0 x) (vol_file_marks x r)) ((FvFat x) (nil int))))
+
+; have with what to write for the marks of cs of v, as vol_marks_onto
+; gives it; FAT changes none here.
+(def fv_marks_onto ((v Fv) (cs (list int)) (have (list int))) (list int)
+  (match v ((FvL0 x) (vol_marks_onto (.layout_of x) cs have)) ((FvFat x) have)))
 
 ; What df answers: the sectors, the clusters of data, those free, and
-; the files. Clusters are counted in 4 KB, as df's are, so FAT32's of
+; the files. Clusters are counted in 4 KB, as df's are, so those of
 ; another size come to as many 4 KB as they hold.
 (def fv_df ((v Fv)) (list int)
   (match v
     ((FvL0 x)
-      (let l (.layout_of x)
-        (fs_space_text (match l ((VolLayout n c t d) n)) (sub (.clusters l) (.first_data l))
-                       (vol_free_count (.table x)) (vol_file_count x))))
+      (let (l (.layout_of x) cb (vol_csize l))
+        (fs_space_text (.n l) (div (mul (vol_data_clusters l) cb) 4096)
+                       (div (mul (.free (.table x)) cb) 4096) (vol_file_count x))))
     ((FvFat x)
       (let (g (.geom x) cb (fat_cluster_bytes g))
         (fs_space_text (.sectors g) (div (mul (.clusters g) cb) 4096) (div (mul (.free x) cb) 4096) (fat_file_count x))))))
@@ -145,7 +151,7 @@
     ((FvL0 x)
       (match (vol_mkdir x r name)
         ((VolNoRoom) (FvNoRoom))
-        ((VolMade x2 c cs) (FvMade (FvL0 x2) c cs (vol_cluster_refs c 0)))))
+        ((VolMade x2 c cs) (let rs (vol_cluster_refs (.layout_of x2) c 0) (FvMade (FvL0 x2) c cs rs)))))
     ((FvFat x)
       (match (fat_mkdir x r name (fv_now v))
         ((FatNoRoom) (FvNoRoom))
@@ -189,7 +195,7 @@
 (def fv_rename_over ((v Fv) (r VolRef) (old VolRef) (to (list int))) FvMoved
   (match v
     ((FvL0 x)
-      (let cs (vol_file_clusters x old)
+      (let cs (vol_file_marks x old)
         (FvMoved (FvL0 (vol_move (vol_remove x old) r old to)) old cs (nil VolRef))))
     ((FvFat x)
       (match old
@@ -202,9 +208,17 @@
 (def fv_relabel ((v Fv) (label (list int))) Fv
   (match v ((FvL0 x) (FvL0 (.label x label))) ((FvFat x) (FvFat (fat_relabel x label)))))
 
-; v emptied, its label kept.
+; v emptied, its label kept: L0FS of version 2 as version 3.
 (def fv_format ((v Fv)) Fv
   (match v ((FvL0 x) (FvL0 (vol_format x))) ((FvFat x) (FvFat (fat_format x)))))
+
+; Whether v is L0FS of version 2, which upgrade makes 3.
+(def fv_is_old ((v Fv)) bool (match v ((FvL0 x) (vol_is_old x)) ((FvFat x) false)))
+
+; v upgraded to fill a partition of count sectors, or why not
+; (vol_upgraded); FAT32 never is.
+(def fv_upgraded ((v Fv) (count int)) VolUp
+  (match v ((FvL0 x) (vol_upgraded x count)) ((FvFat x) (VolUpNot "the volume is FAT32"))))
 
 ; ------------------------------------------------------- reading, writing
 
@@ -234,7 +248,7 @@
 
 ; Where a write of n bytes from offset, of spans, ended.
 (def fv_spans_end ((v Fv) (spans (list VolSpan)) (offset int) (n int)) VolAt
-  (match v ((FvL0 x) (vol_spans_end spans offset n)) ((FvFat x) (fat_spans_end spans (fat_csize x) offset n))))
+  (match v ((FvL0 x) (vol_spans_end spans (vol_csize (.layout_of x)) offset n)) ((FvFat x) (fat_spans_end spans (fat_csize x) offset n))))
 
 ; ------------------------------------------------------- what is written
 
@@ -251,19 +265,24 @@
   (if (is_empty rs)
       (nil FatPiece)
       (match (head rs)
-        ((VolRun s n) (cons (FatPiece s (bytes_from_list (vol_run_bytes x (head rs)))) (fv_run_pieces x (tail rs)))))))
+        ((VolRun s n ss) (cons (FatPiece s (bytes_from_list (vol_run_bytes x (head rs)))) (fv_run_pieces x (tail rs)))))))
 
-; Every sector a new or emptied volume writes, as pieces.
+; ps, l0fs.l0's pieces, as fat.l0's, onto the reversed acc.
+(def fv_as_pieces ((ps (list VolPiece)) (acc (list FatPiece))) (list FatPiece)
+  (if (is_empty ps) (rev acc) (match (head ps) ((VolPiece s b) (fv_as_pieces (tail ps) (cons (FatPiece s b) acc))))))
+
+; Every sector a new or emptied volume writes, as pieces, L0FS's
+; superblock the last.
 (def fv_all_pieces ((v Fv)) (list FatPiece)
   (match v
-    ((FvL0 x) (cons (FatPiece 0 (bytes_from_list (vol_meta x))) (nil FatPiece)))
+    ((FvL0 x) (fv_as_pieces (vol_all_pieces x) (nil FatPiece)))
     ((FvFat x) (fat_all_pieces x))))
 
 ; The sectors a relabel writes: L0FS's superblock; FAT's boot sectors
 ; and the root's label slot.
 (def fv_label_pieces ((v Fv)) (list FatPiece)
   (match v
-    ((FvL0 x) (cons (FatPiece 0 (bytes_from_list (vol_super (.label x) (.layout_of x)))) (nil FatPiece)))
+    ((FvL0 x) (fv_as_pieces (cons (vol_super_piece x) (nil VolPiece)) (nil FatPiece)))
     ((FvFat x) (fat_pieces x))))
 
 ; v once what it dirtied is written.

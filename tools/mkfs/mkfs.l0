@@ -16,6 +16,10 @@
 ; disk needs, to be booted from by it. It says each volume's label and
 ; UUID, a line each.
 ;
+; A volume is of L0FS's version 3; an ARCHIVE of l0fs2, or l0fs2=PATH,
+; makes it one of version 2, as older L0S made them, for the tests of
+; upgrading one.
+;
 ; An ARCHIVE of fat32, or fat32=PATH, makes the volume FAT32
 ; (user/lib/format/fat.l0) instead, empty or filled from the archive at
 ; PATH, on a partition of the basic data type; FAT32 needs 33 MB at
@@ -33,9 +37,19 @@
 (def is_fat_archive ((a (list int))) bool
   (or (eq a "fat32") (starts_with a "fat32=")))
 
-; The archive a volume is filled from: PATH of fat32=PATH, none of fat32.
+; Whether a volume's ARCHIVE makes it L0FS of version 2: l0fs2, or
+; l0fs2=PATH.
+(def is_old_archive ((a (list int))) bool
+  (or (eq a "l0fs2") (starts_with a "l0fs2=")))
+
+; The archive a volume is filled from: PATH of fat32=PATH or l0fs2=PATH,
+; none of fat32 or l0fs2.
 (def archive_path ((a (list int))) (list int)
-  (if (eq a "fat32") "" (starts_with a "fat32=") (drop a 6) a))
+  (if (or (is_fat_archive a) (is_old_archive a)) (drop a 6) a))
+
+; The layout of the L0FS volume of count sectors ARCHIVE a makes.
+(def archive_layout ((a (list int)) (count int)) VolLayout
+  (if (is_old_archive a) (vol_layout_2 count) (vol_layout count)))
 
 ; Fails, saying why.
 (def complain ((why (list int))) int (complain_as "mkfs" why))
@@ -112,7 +126,7 @@
           (append label (append " is not inside the disk's usable sectors, 34 to " (digits (gpt_last_usable n))))
           (is_fat_archive archive)
           (fat_why label count before start)
-          (not (vol_layout_ok (vol_layout count)))
+          (not (vol_layout_ok (archive_layout archive count)))
           (append label " is too small for a volume")
           (overlap_why label start count before)))))
 
@@ -200,7 +214,7 @@
 
 ; The first of names made in directory dc, and the rest in it.
 (def dir_made ((v Vol) (dc int) (names (list (list int)))) Dir
-  (if (not (vol_name_ok (head names)))
+  (if (not (vol_name_ok (.layout_of v) (head names)))
       (DirBad (append "a name a volume cannot hold: " (head names)))
       (match (vol_slot v dc)
         ((VolNoSlot) (DirBad "the volume is too small for the archive"))
@@ -216,7 +230,7 @@
     ((DirBad why) (FillBad why))
     ((DirAt v2 dc)
       (let name (last names)
-        (if (not (vol_name_ok name))
+        (if (not (vol_name_ok (.layout_of v2) name))
             (FillBad (append "a name a volume cannot hold: " name))
             (ge (vol_find v2 dc name) 0)
             (FillBad (append "a file twice: " (.path e)))
@@ -231,34 +245,27 @@
       (Filled v (nil Piece))
       (match (vol_write v r 0 (entry_size e) (vol_at_none))
         ((VolNoSpace) (FillBad "the volume is too small for the archive"))
-        ((VolWrote v2 spans fresh marked) (Filled v2 (span_pieces spans b (.start e) base (nil Piece)))))))
+        ((VolWrote v2 spans fresh marked)
+          (let cb (vol_csize (.layout_of v2))
+            (Filled v2 (span_pieces spans cb b (.start e) base (nil Piece))))))))
 
-; The pieces of spans, the bytes of b from at in order, onto acc.
-(def span_pieces ((spans (list VolSpan)) (b bytes) (at int) (base int) (acc (list Piece))) (list Piece)
+; The pieces of spans, over clusters of cb bytes, the bytes of b from at
+; in order, onto acc.
+(def span_pieces ((spans (list VolSpan)) (cb int) (b bytes) (at int) (base int) (acc (list Piece))) (list Piece)
   (if (is_empty spans)
       acc
       (match (head spans)
         ((VolSpan c off k)
-          (span_pieces (tail spans) b (add at k) base
-                       (cons (Piece (add base (add (mul c (vol_cluster_size)) off)) (ChunkOf b at (add at k))) acc))))))
+          (span_pieces (tail spans) cb b (add at k) base
+                       (cons (Piece (add base (add (mul c cb) off)) (ChunkOf b at (add at k))) acc))))))
 
-; v's metadata and every cluster of its directories, as pieces from base.
-(def vol_pieces ((v Vol) (base int)) (list Piece)
-  (cons (Piece base (ChunkList (vol_run_bytes v (VolRun 0 (vol_meta_sectors (.layout_of v))))))
-        (dir_pieces v base (dir_clusters v (map_keys (.dirs v)) (nil int)) (nil Piece))))
-
-; The clusters of the directories dcs, onto acc.
-(def dir_clusters ((v Vol) (dcs (list int)) (acc (list int))) (list int)
-  (if (is_empty dcs) acc (dir_clusters v (tail dcs) (rev_onto (vol_dir_clusters v (head dcs)) acc))))
-
-(def dir_pieces ((v Vol) (base int) (cs (list int)) (acc (list Piece))) (list Piece)
-  (if (is_empty cs)
+; ps, a volume's metadata and directories, as pieces from base, onto acc.
+(def vol_pieces ((ps (list VolPiece)) (base int) (acc (list Piece))) (list Piece)
+  (if (is_empty ps)
       acc
-      (let c (head cs)
-        (dir_pieces v base (tail cs)
-                    (cons (Piece (add base (mul c (vol_cluster_size)))
-                                 (ChunkList (vol_run_bytes v (VolRun (mul c (vol_cluster_sectors)) (vol_cluster_sectors)))))
-                          acc)))))
+      (match (head ps)
+        ((VolPiece s b)
+          (vol_pieces (tail ps) base (cons (Piece (add base (mul s (vol_sector_size))) (ChunkOf b 0 (bytes_len b))) acc))))))
 
 ; ------------------------------------------------------------- volumes
 
@@ -274,9 +281,9 @@
       (let base (mul s (vol_sector_size))
         (if (is_fat_archive a)
             (fat_made l s c (match u ((Some x) x) ((None) id)) b es)
-            (match (fill (vol_new l (vol_layout c)) b es 0 base (nil Piece))
+            (match (fill (vol_new l (archive_layout a c)) b es 0 base (nil Piece))
               ((FillBad why) (MadeBad (append l (append ": " why))))
-              ((Filled v ps) (Made l (match u ((Some x) x) ((None) id)) (append (vol_pieces v base) ps)))))))))
+              ((Filled v ps) (Made l (match u ((Some x) x) ((None) id)) (vol_pieces (vol_all_pieces v) base ps)))))))))
 
 ; ------------------------------------------------------------------ FAT32
 

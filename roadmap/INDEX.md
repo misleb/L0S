@@ -231,6 +231,7 @@ graph LR
 | [0083](0083-hevc-decoder.md) H.265 clips decoded on the Pi 5, for the display to show | Display | 2026-12-24 |
 | [0084](0084-slideshow-clips.md) A slideshow plays its clips | Display | 2026-12-24 |
 | [0086](0086-settings-startup.md) Settings' Startup panel: what boot starts, changed safely from inside L0S | Desktop | 2026-12-28 |
+| [0089](0089-larger-volumes.md) L0FS version 3: volumes of up to 256 GB, and version 2's upgraded in place | Storage | 2026-12-28 |
 
 ## Template
 

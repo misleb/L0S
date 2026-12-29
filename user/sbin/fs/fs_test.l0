@@ -571,9 +571,14 @@
 (def meta_kept ((f Fs) (vi int)) bool
   (let v (l0v (fs_vol f vi))
     (match (vol_of (.label v) (.layout_of v)
-                   (bytes_from_list (sectors f (fs_start f vi) (match (.layout_of v) ((VolLayout n c t d) n)))))
+                   (bytes_from_list (sectors f (fs_start f vi) (.n (.layout_of v)))))
       ((VolGot w) (eq w v))
       ((VolBad why) false))))
+
+; s with all of v's metadata and directories written, its partition from
+; start.
+(def meta_put ((s Store) (start int) (v Vol)) Store
+  (match (write_pieces_at s start (fv_all_pieces (FvL0 v))) ((Put s2) s2) ((PutNot s2 why) s2)))
 
 ; Made, written, emptied, replaced by a rename and removed: what is on
 ; the disk is what fs has, each change writing only its own sectors.
@@ -621,8 +626,8 @@
     (add (check_true "read back" (eq (read_back f "/Volumes/data/big") (append (pattern 65536) (append (pattern 65536) (pattern 65536)))))
          (check_true "on the disk" (meta_kept (after (obey f 5 "close 1")) 0)))))
 
-; On a volume of 33 clusters of metadata, a write is one request, its
-; data, and its close two, not the 33 of all of it: a sector of the
+; On a volume of 129 clusters of metadata, a write is one request, its
+; data, and its close two, not all of it: a sector of the
 ; table, one of the directory; and the disk then holds what fs has.
 (def test_write_big_volume () int
   (let (f (.fs (run (big_fs) (reqs1 "open 2 /Volumes/big/a")))
@@ -635,7 +640,7 @@
 ; A server of a volume of 2^20 sectors, its metadata on the disk.
 (def big_fs () Fs
   (let v (vol_new "big" (vol_layout 1048576))
-    (fs_new (put_at (StoreMem ((MapEmpty int (list int))) 1048576 0 0) 0 (vol_meta v)) 7
+    (fs_new (meta_put (StoreMem ((MapEmpty int (list int))) 1048576 0 0) 0 v) 7
             (array_from (cons (FsVol 0 0 "" (FvL0 v)) (nil FsVol)) (FsVol 0 0 "" (FvL0 v))))))
 
 ; Random appends of up to 5000 bytes to two files read back as what was
@@ -828,6 +833,74 @@
 (def test_format_open () int
   (check_str "a file open" (answers (reqs2 "open 2 /Volumes/data/a" "format /Volumes/data")) "1:|-4:"))
 
+; --------------------------------------------------------------- upgrade
+
+; A server of one volume of L0FS's version 2, data, of n sectors, on a
+; partition of count from sector 40 of a disk of 2048 with a GPT.
+(def old_fs ((n int) (count int)) Fs
+  (let (v (vol_new "data" (vol_layout_2 n))
+        t (table_on (StoreMem ((MapEmpty int (list int))) 2048 0 0)
+                    (GptDisk (test_uuid 0) (cons (GptPart (gpt_l0fs_type) (test_uuid 1) 40 count "data") (nil GptPart))))
+        fv (FsVol 0 40 (uuid_text (test_uuid 1)) (FvL0 v)))
+    (fs_new (meta_put t 40 v) 7 (array_from (cons fv (nil FsVol)) fv))))
+
+; Upgraded, a file and one in a directory read as they did, a new file
+; may have a name version 2 could not hold, and the disk holds what fs
+; has. The volume of 800 sectors now fills its partition of 1496, 187
+; clusters, less 1 of metadata.
+(def test_upgrade () int
+  (let (r (run (old_fs 800 1496)
+               (append (written_notes)
+                       (append (reqs4 "mkdir /Volumes/data/d" "open 2 /Volumes/data/d/x" "write 2 deep" "close 2")
+                               (reqs2 "upgrade /Volumes/data" (append "mkdir /Volumes/data/" (same_letters 80))))))
+        f (.fs r))
+    (add (check_str "answers" (.text r) "1:|10:|0:|0:|2:|4:|0:|0:|0:")
+         (add (check_str "notes" (read_back f "/Volumes/data/notes") "hello disk")
+              (add (check_str "d/x" (read_back f "/Volumes/data/d/x") "deep")
+                   (check_true "on the disk" (meta_kept f 0)))))))
+
+; n letters a.
+(def same_letters ((n int)) (list int) (if (eq n 0) "" (cons 97 (same_letters (sub n 1)))))
+
+; What df says before and after: 100 clusters, 1 metadata and 1 the
+; root's, then 187, the old root's cluster free and the new table's and
+; root's taken.
+(def test_upgrade_df () int
+  (check_str "grown" (.text (run (old_fs 800 1496) (reqs3 "df /Volumes/data" "upgrade /Volumes/data" "df /Volumes/data")))
+             "0:800 99 98 0|0:|0:1496 185 184 0"))
+
+; Read again from the disk, it is of version 3, with its file.
+(def test_upgrade_rescan () int
+  (let r (run (old_fs 800 1496) (append (written_notes) (reqs3 "upgrade /Volumes/data" "rescan" "upgrade /Volumes/data")))
+    (add (check_str "answers" (.text r) "1:|10:|0:|0:|1:data\n|-5:the volume is L0FS version 3 already")
+         (check_str "notes" (read_back (.fs r) "/Volumes/data/notes") "hello disk"))))
+
+(def test_upgrade_refused () int
+  (add (check_str "a file open" (.text (run (old_fs 800 1496) (reqs2 "open 2 /Volumes/data/a" "upgrade /Volumes/data")))
+                  "1:|-4:a file on it is open")
+       (add (check_str "no volume" (.text (run (old_fs 800 1496) (reqs1 "upgrade /Volumes/x"))) "-3:")
+            (check_str "version 3" (answers (reqs1 "upgrade /Volumes/data")) "-5:the volume is L0FS version 3 already"))))
+
+; A volume of 5 clusters, its 3 of data all a file's, has no room for the
+; new table, and is as it was.
+(def test_upgrade_no_room () int
+  (let r (run (old_fs 40 40) (reqs4 "open 2 /Volumes/data/a" (append "write 1 " (pattern 12000)) "close 1" "upgrade /Volumes/data"))
+    (add (check_str "answers" (.text r) "1:|12000:|0:|-6:it needs 4 KB free in one piece; remove some files first")
+         (add (check_true "read" (eq (read_back (.fs r) "/Volumes/data/a") (pattern 12000)))
+              (check_true "on the disk" (meta_kept (.fs r) 0))))))
+
+; A volume of version 2 is served as it always was.
+(def test_old_served () int
+  (let r (run (old_fs 800 1496) (append (written_notes) (reqs2 "remove /Volumes/data/notes" "mkdir /Volumes/data/d")))
+    (add (check_str "answers" (.text r) "1:|10:|0:|0:|0:")
+         (check_true "on the disk" (meta_kept (.fs r) 0)))))
+
+; Formatted, it is of version 3.
+(def test_format_old () int
+  (let f (.fs (run (old_fs 800 1496) (append (written_notes) (reqs1 "format /Volumes/data"))))
+    (add (check_int "version" (.version (.layout_of (l0v (fs_vol f 0)))) 3)
+         (check_true "on the disk" (meta_kept f 0)))))
+
 ; ---------------------------------------------------------------- rescan
 
 ; Volumes as tools/mkdisk makes them, empty, and another in scratch's
@@ -854,11 +927,11 @@
       (nil GptPart)
       (match (head vols)
         ((FsVol di start u v)
-          (cons (GptPart (gpt_l0fs_type) (test_uuid n) start (match (.layout_of (l0v v)) ((VolLayout s c t d) s)) (fv_label v))
+          (cons (GptPart (gpt_l0fs_type) (test_uuid n) start (.n (.layout_of (l0v v))) (fv_label v))
                 (parts_of (tail vols) (add n 1)))))))
 
 (def metas_on ((s Store) (vols (list FsVol))) Store
-  (if (is_empty vols) s (match (head vols) ((FsVol di start u v) (metas_on (put_at s start (vol_meta (l0v v))) (tail vols))))))
+  (if (is_empty vols) s (match (head vols) ((FsVol di start u v) (metas_on (meta_put s start (l0v v)) (tail vols))))))
 
 ; A volume loaded from the disk knows its partition's UUID, to be mounted
 ; with: data's is the first partition's.
@@ -1252,7 +1325,7 @@
 ; store of memory, mounted from port 8, tmpfs's; fs's port 7.
 (def ram_store_vol () Ran
   (let (l (vol_layout 16384) v (vol_new "tmp" l))
-    (match (store_write_all (StoreRam ((MapEmpty int bytes)) 16384 8) 0 (vol_meta v))
+    (match (write_pieces_at (StoreRam ((MapEmpty int bytes)) 16384 8) 0 (fv_all_pieces (FvL0 v)))
       ((PutNot s why) (Ran (blank_fs) why))
       ((Put s) (Ran (fs_new s 7 (array_from (cons (FsVol 0 0 (ram_uuid) (FvL0 v)) (nil FsVol)) (FsVol 0 0 "" (FvL0 (vol_new "x" (vol_layout 16)))))) "")))))
 

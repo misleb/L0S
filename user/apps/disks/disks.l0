@@ -11,7 +11,9 @@
 ; each mounted volume is. Refresh has the file server read the disks
 ; again and mount what is new, as it does at the start, and takes on any
 ; disk registered since; Format Volume empties a volume, once a dialog
-; has asked. It keeps one buffer shared with each disk's driver, for as
+; has asked; Upgrade Volume, which a mounted volume of L0FS's version 2
+; offers, makes it version 3 in place, its files kept, once a dialog has
+; asked. It keeps one buffer shared with each disk's driver, for as
 ; long as it runs. Every request, a sector's read, a volume's df, a
 ; change, is asked and never waited on (ui_win_ask), one out at a time,
 ; the next asked as each answer comes (DkWait, DkRead); meanwhile the
@@ -27,11 +29,14 @@
 
 ; ------------------------------------------------------------------ model
 
+; A volume's format: L0FS, of a version, or FAT32.
+(data DkFormat (DkL0fs int) (DkFat))
+
 ; What a partition holds: a volume, mounted, with its label, clusters of
-; data, those free, files, a cluster's bytes, and whether it is FAT32;
-; one no server serves, with its label and whether it is FAT32; or
+; data, those free, files, the bytes of a cluster as df counts them, and
+; its format; one no server serves, with its label and format; or
 ; anything else, and why it is no volume.
-(data DkContent (DkVolume (list int) int int int int bool) (DkUnmounted (list int) bool) (DkUnknown (list int)))
+(data DkContent (DkVolume (list int) int int int int DkFormat) (DkUnmounted (list int) DkFormat) (DkUnknown (list int)))
 
 ; A part of the disk: a partition, its number in the table from 1, first
 ; sector, sectors, its entry in the table, and what it holds; or free
@@ -47,13 +52,14 @@
 (def dk_mbr () int 2)
 
 ; A dialog over the window: none; asking whether to format a mounted
-; volume, by its label; asking how much of the free space from a sector,
-; of so many, a new partition is to have, the size typed so far; or
-; asking what a new volume on partition N, of a UUID, is to be called,
-; the label it had if it held a volume no server serves, the name typed
-; so far, and whether it is to be FAT32; or asking whether to format the
-; whole drive, a new, empty GPT in place of all it holds.
-(data DkDialog (DkNoDialog) (DkConfirm (list int)) (DkCreate int int UiEntryText) (DkMkfs int Uuid (list int) UiEntryText bool) (DkErase))
+; volume, by its label, or whether to upgrade one; asking how much of
+; the free space from a sector, of so many, a new partition is to have,
+; the size typed so far; or asking what a new volume on partition N, of
+; a UUID, is to be called, the label it had if it held a volume no
+; server serves, the name typed so far, and whether it is to be FAT32;
+; or asking whether to format the whole drive, a new, empty GPT in place
+; of all it holds.
+(data DkDialog (DkNoDialog) (DkConfirm (list int)) (DkUpgrade (list int)) (DkCreate int int UiEntryText) (DkMkfs int Uuid (list int) UiEntryText bool) (DkErase))
 
 ; What can be done with the selected part: free space made a partition,
 ; from its first sector, of its sectors; a mounted volume formatted, by
@@ -103,18 +109,21 @@
 ; volume's label is the one fs mounts it at, of its boot sector's.
 (def dk_content_of ((bs bytes) (space FsSpace)) DkContent
   (match (vol_super_of bs)
-    ((VolSuper label l) (dk_content_with label (vol_cluster_size) false space))
+    ((VolSuper label l) (dk_content_with label (DkL0fs (.version l)) space))
     ((VolNotSuper why)
       (match (fat_boot_of bs)
-        ((FatBoot g label) (dk_content_with (fat_mount_label label (.serial g)) (vol_cluster_size) true space))
+        ((FatBoot g label) (dk_content_with (fat_mount_label label (.serial g)) (DkFat) space))
         ((FatNotBoot why2) (DkUnknown (if (eq why2 "no FAT32 volume") why why2)))))))
 
-; A volume labelled label, of clusters of cb bytes, FAT32's if fat:
-; mounted if space says how full it is.
-(def dk_content_with ((label (list int)) (cb int) (fat bool) (space FsSpace)) DkContent
+; The bytes of a cluster as df counts them, whatever the volume's are.
+(def dk_df_cluster () int 4096)
+
+; A volume labelled label, of format fm: mounted if space says how full
+; it is.
+(def dk_content_with ((label (list int)) (fm DkFormat) (space FsSpace)) DkContent
   (match space
-    ((FsSpace sectors clusters free files) (DkVolume label clusters free files cb fat))
-    ((FsSpaceRefused code) (DkUnmounted label fat))))
+    ((FsSpace sectors clusters free files) (DkVolume label clusters free files (dk_df_cluster) fm))
+    ((FsSpaceRefused code) (DkUnmounted label fm))))
 
 ; The label a volume whose first sector is bs is mounted at, if it is
 ; one: L0FS's superblock's, or FAT32's as fs makes it; else empty.
@@ -159,7 +168,7 @@
 (def dk_mbr_type ((ty int)) Uuid (Uuid (append "MBR" (append (zeros 12) (cons ty (nil int))))))
 
 ; The name of a volume's format.
-(def dk_format_name ((fat bool)) (list int) (if fat "FAT32" "L0FS"))
+(def dk_format_name ((fm DkFormat)) (list int) (match fm ((DkFat) "FAT32") ((DkL0fs ver) "L0FS")))
 
 ; The bytes of sectors.
 (def dk_bytes ((sectors int)) int (mul sectors (dk_sector)))
@@ -193,7 +202,8 @@
     ((DkUnknown why) (append "Unknown - " why))))
 
 ; A volume's format as Contents names it.
-(def dk_format_long ((fat bool)) (list int) (if fat "FAT32" "L0FS version 2"))
+(def dk_format_long ((fm DkFormat)) (list int)
+  (match fm ((DkFat) "FAT32") ((DkL0fs ver) (append "L0FS version " (digits ver)))))
 
 ; How full a volume of clusters of cb bytes is: used, then free.
 (def dk_usage_text ((clusters int) (free int) (cb int)) (list int)
@@ -265,6 +275,20 @@
 ; can be emptied by Format Volume; else empty.
 (def dk_formattable ((m Disks)) (list int)
   (match (dk_act m) ((DkActFormat label) label) ((DkActCreate s c) "") ((DkActMkfs n u h) "") ((DkActNone) "")))
+
+; The label of the selected part, if it is a mounted volume of L0FS's
+; version 2, which Upgrade Volume makes version 3; else empty.
+(def dk_upgradable ((m Disks)) (list int)
+  (match (dk_selected_seg m)
+    ((None) "")
+    ((Some s)
+      (match s
+        ((DkFree start count) "")
+        ((DkPart n start count p c)
+          (match c
+            ((DkVolume label a b e cb fm) (if (eq fm (DkL0fs (vol_version_2))) label ""))
+            ((DkUnmounted label fm) "")
+            ((DkUnknown why) "")))))))
 
 ; The key of the part that is the partition whose UUID is u, or "".
 (def dk_uuid_key ((segs (list DkSeg)) (u Uuid)) (list int)
@@ -342,6 +366,7 @@
       (let vk (ui_select_key (dk_vols) action)
         (if (not (is_empty vk)) (Disks d vk dlg st)
             (any_eq action (split_spaces "app.format app.create app.mkfs")) (Disks d sel (dk_opened (dk_act m) action dlg) st)
+            (eq action "app.upgrade") (Disks d sel (let label (dk_upgradable m) (if (is_empty label) dlg (DkUpgrade label))) st)
             (eq action "app.erase") (Disks d sel (match d ((DkDrive n gpt segs) (DkErase)) ((DkNoDrive why) dlg)) st)
             (eq action (ui_cancel_action)) (Disks d sel (DkNoDialog) st)
             (dk_keyed (Disks d sel (dk_edited dlg action ev) st) ev))))))
@@ -372,6 +397,7 @@
   (match dlg
     ((DkNoDialog) dlg)
     ((DkConfirm label) dlg)
+    ((DkUpgrade label) dlg)
     ((DkErase) dlg)
     ((DkCreate start count t) (DkCreate start count (ui_entry_update (dk_size_entry) t action ev)))
     ((DkMkfs n u had t fat)
@@ -394,6 +420,7 @@
   (match dlg
     ((DkNoDialog) "")
     ((DkConfirm label) "")
+    ((DkUpgrade label) "")
     ((DkErase) "")
     ((DkCreate start count t) (ui_entry_action (dk_size_entry)))
     ((DkMkfs n u had t fat) (ui_entry_action (dk_label_entry)))))
@@ -409,6 +436,7 @@
             (match dlg
               ((DkNoDialog) (Disks d (ui_segbar_key (dk_segments_of m) sel code) dlg st))
               ((DkConfirm label) (dk_escaped m code))
+              ((DkUpgrade label) (dk_escaped m code))
               ((DkErase) (dk_escaped m code))
               ((DkCreate start count t) (dk_escaped m code))
               ((DkMkfs n u had t fat) (dk_escaped m code))))))))
@@ -437,6 +465,7 @@
         (match dlg
           ((DkNoDialog) page)
           ((DkConfirm label) (UiModal page (dk_alert label)))
+          ((DkUpgrade label) (UiModal page (dk_upgrade_alert label)))
           ((DkErase) (UiModal page (dk_erase_alert name (match d ((DkDrive n gpt segs) n) ((DkNoDrive why) 0)))))
           ((DkCreate start count t) (UiModal page (dk_create_alert count t)))
           ((DkMkfs n u had t fat) (UiModal page (dk_mkfs_alert n had t fat))))))))
@@ -446,6 +475,15 @@
   (ui_alert "Format Volume?" (cons (append "Every file on " (append label " will be lost.")) (nil (list int)))
             (cons (ui_cancel_button)
                   (cons (UiButton "dialog.format" "" "Format" (UiBtnDestructive) true) (nil UiWidget)))))
+
+; The dialog asking whether to upgrade label: not red, as nothing is
+; lost, but it is not undone, and an older L0S cannot read it after.
+(def dk_upgrade_alert ((label (list int))) UiWidget
+  (ui_alert "Upgrade Volume?"
+            (cons (append label " will be L0FS version 3, for larger volumes and files. Every file on it is kept.")
+                  (cons "Older versions of L0S will not be able to read it." (nil (list int))))
+            (cons (ui_cancel_button)
+                  (cons (UiButton "dialog.upgrade" "" "Upgrade" (UiBtnSuggested) true) (nil UiWidget)))))
 
 ; The dialog asking whether to format the drive name, of sectors, whole,
 ; as GNOME Disks's Format Disk asks.
@@ -527,7 +565,7 @@
               (cons (UiLabel "Volumes" (UiHeading) (UiStart))
               (cons (UiSegmentBar (dk_vols) (dk_ui_segments segs (nil UiSegment)) sel (ui_segbar_h))
               (cons (UiBox (UiH) (ui_space_s)
-                      (cons (dk_act_button (dk_act m) (is_empty busy)) (nil UiWidget)))
+                      (cons (dk_act_button (dk_act m) (is_empty busy)) (dk_upgrade_buttons m (is_empty busy))))
               (cons (UiProps (dk_seg_props (dk_selected_seg m)))
               (cons (UiExpand (UiSpace 0 0))
               (cons (UiLabel (if (is_empty busy) st busy) (UiDimmed) (UiStart)) (nil UiWidget))))))))))))))))
@@ -542,6 +580,13 @@
     ((DkActFormat label) (UiButton "app.format" "" "Format Volume..." (UiBtnRegular) live))
     ((DkActMkfs n u had) (UiButton "app.mkfs" "" "Format..." (UiBtnRegular) live))
     ((DkActNone) (UiButton "app.format" "" "Format Volume..." (UiBtnRegular) false))))
+
+; Upgrade Volume..., beside it, for a volume that can be; else nothing:
+; insensitive while the window waits, not live.
+(def dk_upgrade_buttons ((m Disks) (live bool)) (list UiWidget)
+  (if (is_empty (dk_upgradable m))
+      (nil UiWidget)
+      (cons (UiButton "app.upgrade" "" "Upgrade Volume..." (UiBtnRegular) live) (nil UiWidget))))
 
 ; The drive's name, large, and at the row's end Format Disk..., which
 ; asks before it gives the drive a new, empty GPT, and Refresh, both
@@ -784,10 +829,10 @@
 ; to select by its UUID, if any; or what the rescan itself says.
 (data DkAfter (DkAfterSay (list int) (list Uuid)) (DkAfterRescan))
 
-; A change asked of the file server: a volume formatted, by its label;
-; the drive given a new, empty GPT; a partition of so many sectors
-; created; a volume made.
-(data DkChange (DkChgFormat (list int)) (DkChgErase) (DkChgCreate int) (DkChgMkfs))
+; A change asked of the file server: a volume formatted, by its label, or
+; upgraded; the drive given a new, empty GPT; a partition of so many
+; sectors created; a volume made.
+(data DkChange (DkChgFormat (list int)) (DkChgUpgrade (list int)) (DkChgErase) (DkChgCreate int) (DkChgMkfs))
 
 ; What an action starts: nothing; the drive read; a rescan, then the
 ; read; or a change, its ask, then a rescan and the read.
@@ -808,6 +853,7 @@
     ((DkChanging t c)
       (match c
         ((DkChgFormat label) (append "Formatting " (append label "...")))
+        ((DkChgUpgrade label) (append "Upgrading " (append label "...")))
         ((DkChgErase) "Formatting the disk...")
         ((DkChgCreate n) "Creating the partition...")
         ((DkChgMkfs) "Formatting the partition...")))
@@ -897,6 +943,10 @@
       (match r
         ((FsReply w rest)
           (DkAfterSay (if (eq w 0) (append "Formatted " label) (append "Could not format " (append label (append ": " (dk_why w rest))))) (nil Uuid)))))
+    ((DkChgUpgrade label)
+      (match r
+        ((FsReply w rest)
+          (DkAfterSay (if (eq w 0) (append "Upgraded " (append label " to L0FS version 3")) (append "Could not upgrade " (append label (append ": " (dk_why w rest))))) (nil Uuid)))))
     ((DkChgErase) (DkAfterSay (dk_erased_text (fs_erase_of r)) (nil Uuid)))
     ((DkChgCreate n)
       (match (fs_partition_of r)
@@ -948,6 +998,7 @@
 ; entry is its button. The rest is dk_update.
 (def dk_acted ((io DkIo) (m Disks) (action (list int)) (ev UiEvent)) DkActed
   (if (eq action "dialog.format") (dk_formatted m)
+      (eq action "dialog.upgrade") (dk_upgraded m)
       (eq action "dialog.erase") (dk_erased io m)
       (any_eq action (cons "dialog.create" (cons (ui_entry_activate_action (dk_size_entry)) (nil (list int))))) (dk_created io m)
       (any_eq action (cons "dialog.mkfs" (cons (ui_entry_activate_action (dk_label_entry)) (nil (list int))))) (dk_made io m)
@@ -964,6 +1015,19 @@
       (let vol (append "/Volumes/" label)
         (DkActed (dk_closed m) (DkStartChange (DkChgFormat label) (DkAskVolume vol (fs_format_body vol))))))
     ((DkNoDialog) (DkActed m (DkStartNone)))
+    ((DkUpgrade label) (DkActed m (DkStartNone)))
+    ((DkErase) (DkActed m (DkStartNone)))
+    ((DkCreate start count t) (DkActed m (DkStartNone)))
+    ((DkMkfs n u had t fat) (DkActed m (DkStartNone)))))
+
+; The dialog's volume upgraded, asked of its server.
+(def dk_upgraded ((m Disks)) DkActed
+  (match (.dialog m)
+    ((DkUpgrade label)
+      (let vol (append "/Volumes/" label)
+        (DkActed (dk_closed m) (DkStartChange (DkChgUpgrade label) (DkAskVolume vol (fs_upgrade_body vol))))))
+    ((DkNoDialog) (DkActed m (DkStartNone)))
+    ((DkConfirm label) (DkActed m (DkStartNone)))
     ((DkErase) (DkActed m (DkStartNone)))
     ((DkCreate start count t) (DkActed m (DkStartNone)))
     ((DkMkfs n u had t fat) (DkActed m (DkStartNone)))))
@@ -974,6 +1038,7 @@
   (match (.dialog m)
     ((DkErase) (DkActed (dk_closed m) (DkStartChange (DkChgErase) (DkAskFs (fs_erase_body (dk_io_name io))))))
     ((DkNoDialog) (DkActed m (DkStartNone)))
+    ((DkUpgrade label) (DkActed m (DkStartNone)))
     ((DkConfirm label) (DkActed m (DkStartNone)))
     ((DkCreate start count t) (DkActed m (DkStartNone)))
     ((DkMkfs n u had t fat) (DkActed m (DkStartNone)))))
@@ -988,6 +1053,7 @@
             (DkActed m (DkStartNone))
             (DkActed (dk_closed m) (DkStartChange (DkChgCreate n) (DkAskFs (fs_partition_body (dk_io_name io) n start)))))))
     ((DkNoDialog) (DkActed m (DkStartNone)))
+    ((DkUpgrade label) (DkActed m (DkStartNone)))
     ((DkErase) (DkActed m (DkStartNone)))
     ((DkConfirm label) (DkActed m (DkStartNone)))
     ((DkMkfs n u had t fat) (DkActed m (DkStartNone)))))
@@ -1002,6 +1068,7 @@
             (DkActed m (DkStartNone))
             (DkActed (dk_closed m) (DkStartChange (DkChgMkfs) (DkAskFs (fs_mkfs_body u label fat)))))))
     ((DkNoDialog) (DkActed m (DkStartNone)))
+    ((DkUpgrade label) (DkActed m (DkStartNone)))
     ((DkErase) (DkActed m (DkStartNone)))
     ((DkConfirm label) (DkActed m (DkStartNone)))
     ((DkCreate start count t) (DkActed m (DkStartNone)))))

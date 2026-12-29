@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # disks.sh -- boots tests/disks/etc's initramfs, the compositor with no
 # window and the disk's driver and file server, on a fresh disk from
-# tools/mkdisk. Writes a file on data, types run disks & at the serial
+# tools/mkdisk whose volume data is L0FS version 2. Writes a file on data, types run disks & at the serial
 # shell, which opens Disks (user/apps/disks) in a window, learns where it is
 # from run windows, and checks, by QEMU's screendump:
 #
@@ -14,7 +14,10 @@
 #   4. a click on Format Volume...: the dialog, its Format button red,
 #      over the window dimmed, the sidebar's ground mixed with black
 #   5. Esc, through the monitor's sendkey: the dialog gone
-#   6. data selected again, Format Volume..., and the dialog's Format:
+#   6. Upgrade Volume..., beside it: the dialog, its Upgrade button in
+#      the accent; Upgrade: the dialog and Upgrade Volume... gone, data
+#      version 3, as the serial shell's upgrade says, its file kept
+#   7. data selected again, Format Volume..., and the dialog's Format:
 #      the dialog gone, and ls /Volumes/data at the serial shell listing
 #      no file
 #
@@ -32,7 +35,7 @@ dump="$BUILD/disks.ppm"
 disk="$BUILD/disks-test.img"
 rm -f "$sock" "$qmp" "$fifo" "$dump"
 mkfifo "$fifo"
-tools/mkdisk "$disk"
+tools/mkdisk "$disk" 2048 data:40:1496:l0fs2 scratch:1536:479 > /dev/null
 
 QEMU_DISK="$disk" QEMU_MONITOR="unix:$sock,server=on,wait=off" QEMU_QMP="unix:$qmp,server=on,wait=off" \
   tools/qemu-boot.sh "$BUILD/disks.cpio" < "$fifo" > "$out" 2>&1 &
@@ -143,6 +146,9 @@ said() {
 # The dialog's card is 320 by 156 in the middle of the window's 880 by
 # 520, from 280, 182; its buttons' row from 280, 34 high, each in a half
 # of the 272 inside it, 12 apart, its Format button, 68 wide, from 477.
+# Upgrade Volume... is from 361, 6 after Format Volume..., 122 wide; its
+# dialog's card is wider and has a line more, its Upgrade button from
+# 513, 294, 68 by 34.
 bar=46
 sidebar="46 46 50"; side_sel="67 67 71"; ground="36 36 36"; view="30 30 30"
 accent="53 132 228"; red="224 27 36"; side_dim="32 32 35"
@@ -173,6 +179,14 @@ shows "Format Volume... asks, over the window dimmed" "$((cx + 500)) $((cy + 284
 
 monitor "sendkey esc"
 shows "Esc closed the dialog" "$((cx + 100)) $((cy + 300)) $sidebar" "$data_x $segy $accent"
+
+click $((cx + 420)) $format_y
+shows "Upgrade Volume... asks" "$((cx + 558)) $((cy + 298)) $accent" "$((cx + 100)) $((cy + 300)) $side_dim"
+click $((cx + 546)) $((cy + 310))
+shows "Upgrade closed it, and is offered no more" "$((cx + 100)) $((cy + 300)) $sidebar" "$((cx + 420)) $((cy + 244)) $ground"
+said 'upgrade data' | grep -q "version 3 already" || fail "data was not upgraded; it showed:"
+said 'cat /Volumes/data/hello' | grep -q "^hi" || fail "the upgrade lost the file; it showed:"
+echo "ok - disks: data is L0FS version 3, its file kept"
 
 click $format_x $format_y
 shows "the dialog again" "$((cx + 500)) $((cy + 284)) $red"

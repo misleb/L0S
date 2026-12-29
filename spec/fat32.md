@@ -60,7 +60,8 @@ change one, `config.txt` or `cmdline.txt`, made by anything else.
   chains claim, a loop, or a file shorter than its size, and says so if
   the volume was not put away cleanly, then serves it all the same.
 
-`tools/mkfs` makes FAT32 volumes too, an ARCHIVE of `fat32`, or
+`tools/mkfs` makes L0FS's version 2 too, an ARCHIVE of `l0fs2`, or
+`l0fs2=PATH`, to try an upgrade on, and FAT32 volumes, an ARCHIVE of `fat32`, or
 `fat32=PATH` to fill one from a cpio, and with `mbr` before the volumes
 writes an MBR, as Imager does, in place of a GPT:
 `tools/mkdisk build/card.img 71680 mbr bootfs:2048:67584:fat32=build/initramfs.cpio`.
@@ -103,8 +104,8 @@ absolute, to where it is mounted:
 **The fs protocol** ([user/lib/proto/fs.l0](../user/lib/proto/fs.l0)) is what a file
 server serves on the port it mounts from. The kernel sends the first
 six; programs send `list`, `mkdir`, `stat`, `chmod`, `df`, `format`,
-`relabel` and `unmount` themselves, to the port `mount_at` gives, as `ls`, `mkdir`,
-`df`, `format`, `relabel` and `unmount` in the shell do (`fs_server_path` gives a path of the system
+`upgrade`, `relabel` and `unmount` themselves, to the port `mount_at` gives, as `ls`, `mkdir`,
+`df`, `format`, `upgrade`, `relabel` and `unmount` in the shell do (`fs_server_path` gives a path of the system
 volume as its server knows it, in `/Volumes/LABEL`), and `rescan`,
 `partition` and `mkfs` to the port registered as `fs`. `fs_df_on`,
 `fs_format_on`, `fs_relabel_on`, `fs_rescan_on`, `fs_partition_on` and `fs_mkfs_on` take
@@ -126,6 +127,7 @@ refusal's word may be followed by why, in words.
 | `chmod PATH +x` | 0, the file at PATH marked a program, or with `-x` not; -8 for a directory, and for any file of a FAT32 volume, which keeps no programs |
 | `df VOLUME` | 0, then `SECTORS CLUSTERS FREE FILES`: its sectors, its clusters of data, those free, and its files, in every directory; clusters of 4 KB, a FAT32 volume's counted as so many 4 KB |
 | `format VOLUME` | 0, the volume empty, its label kept; -4 while a file on it is open, or for the system volume |
+| `upgrade VOLUME` | 0, the volume, of L0FS's version 2, made version 3 in place, its files kept ([Volumes](storage.md#volumes)), the system volume too; -4 while a file on it is open, -3 for a volume not served, -6 and why with no room for it, and -5 and why for one of version 3 already or of FAT32, or if the disk could not be written |
 | `unmount VOLUME` | 0, the volume no longer served, and unmounted with `fs_unmount`, its label free, until a rescan finds it again; -4 while any file is open, since a handle names its volume by where it is among them, and for the system volume; -3 for a volume not served |
 | `relabel VOLUME LABEL` | 0, then LABEL: the volume called LABEL, written in its superblock and as its partition's name in the GPT, mounted at `/Volumes/LABEL` with `fs_mount` first, so that a label mounted already by any server changes nothing, and then unmounted from its old place; it keeps its place among the volumes, so open files stay open. -5 for a label that is none, -4 for one served or mounted already and for the system volume, whose label the kernel keeps, -3 for a volume not served; -5 on a RAM file system, and if the disk cannot be written, the old label kept |
 | `rescan` | every disk taken on, those registered since too, and each one's partition table and every volume read again, as at the start, and served in place of those before, each new label mounted and each that has gone unmounted: how many volumes there are now, then a line `LABEL` for each; -4 while any file is open. A disk whose table is bad has no volumes, and is said so on stderr. The system volume's label stays mounted though it has gone, and is answered as a volume not served: -3, or -9 to write |
@@ -156,8 +158,9 @@ before the data it points at; only the sectors
 that changed: the table's that hold the marks a change made, and the
 directory's that holds the entry, every sector of a directory's new
 cluster, those within a cluster of each other in one request:
-on these volumes a write's metadata is one request, and on the largest,
-whose metadata is 33 clusters, at most two rather than 33. A handle
+on a small volume a write's metadata is one request, and on a large one,
+whose table's sector and directory lie apart, a few, however large the
+table. A handle
 open to read can hold a run of up to 32 KB of the file's bytes in
 consecutive disk clusters, with its place in the file's chain. The next read
 takes what it can from there and walks on from the run's end. A file read in

@@ -233,6 +233,7 @@ which refuse every change (`permission denied`), and the disk's, under
 | `mkdir DIRECTORY ...` | makes each directory, empty, in one that is there, on a volume |
 | `df` | each volume's size, the room its files and directories take and what is free, in kilobytes of 4 KB clusters (a FAT32 volume's counted as so many 4 KB), and how many files it has |
 | `format VOLUME` | empties a volume, `/Volumes/LABEL` or just `LABEL`; refused while a file on it is open, and for the system volume |
+| `upgrade VOLUME` | makes a volume of L0FS version 2 version 3 in place, its files kept (see [Volumes](storage.md#volumes)), the system volume too; refused while a file on it is open, and with no room for it |
 | `unmount VOLUME` | takes a volume away: `fs` stops serving it and the kernel unmounts it, until a rescan (Disks' Refresh) finds it again; refused while any file is open, and for the system volume |
 | `relabel VOLUME LABEL` | renames a volume: `fs` writes LABEL in its superblock and as its partition's name in the GPT, and the kernel mounts it at `/Volumes/LABEL` in place of where it was; its open files stay open. Refused for a label served or mounted already, one that is no label, and the system volume. A process whose current directory was on it under its old name is left there, as after `unmount` |
 | `partition [DISK] SECTORS [START]` | a new partition of SECTORS in the GPT of DISK, `disk0` unless named, from START or where it first fits, and says its UUID (see [Volumes](storage.md#volumes)) |

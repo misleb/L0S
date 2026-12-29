@@ -233,32 +233,55 @@ On the demo's disk, whose only room is the 6 sectors before data, that
 `partition 400` is refused; [tests/partitions.sh](../tests/partitions.sh)'s
 disk has room.
 
-A volume, its sectors counted from its partition's first, in clusters of
-8 sectors, 4 KB:
+A volume, L0FS's version 3, its sectors counted from its partition's
+first, in clusters of 4 KB below 8 GB, 8 KB below 16 GB, 16 KB below 32
+GB, and 32 KB from there up:
 
 | Where | What |
 |---|---|
-| sector 0 | the superblock: `L0FS`, version 2, the label (1 to 15 letters, digits, `-`, `_`) in 16 bytes from 8, then u32s from 24: its sectors, clusters, the table's first sector and sectors, the first cluster of data, and the root directory's first cluster, the same |
-| sector 1 on | the cluster table, a u16 a cluster, a sector for each 256: 0 free, `FFFF` a chain's last, `FFFE` the metadata's, else the next cluster, so each file and each directory is a chain, as in FAT |
+| sector 0 | the superblock: `L0FS`, version 3, the label (1 to 15 letters, digits, `-`, `_`) in 16 bytes from 8, its sectors, a u64 at 24, then u32s from 32: the sectors of a cluster, its clusters, the table's first sector and sectors, and the root directory's first cluster |
+| sector 1 on, in a volume made so | the cluster table, a u32 a cluster, a sector for each 128: 0 free, `FFFFFFFF` a chain's last, `FFFFFFFE` the metadata's, else the next cluster, so each file and each directory is a chain, as in FAT |
 | from the first cluster after these | the root directory's first cluster, then the files' data and the other directories' clusters |
 
-A **directory** is a chain of clusters like a file's, 64 entries of 64
-bytes each: a name of 1 to 55 printable bytes with no space or `/`, nor
-`.` or `..`, NUL padded in 56; the size at 56; the first cluster at 60
-(0 for an empty file); and flags at 62: 1 in use, 2 a directory, 4 a
-program. A directory with every entry in use grows by a cluster, and
+A **directory** is a chain of clusters like a file's, of entries of 128
+bytes each, 32 in 4 KB: a name of 1 to 95 printable bytes with no space
+or `/`, nor `.` or `..`, NUL padded in 96; the size, a u64 at 96; the
+first cluster at 104 (0 for an empty file); and flags at 108: 1 in use,
+2 a directory, 4 a program. A directory with every entry in use grows by a cluster, and
 never shrinks. A path is a walk from the root, a directory at a time.
 A volume of version 1, whose one directory was flat, is not read: `fs`
-says so (`L0FS version 1, not 2`), and `mkfs` on its partition makes it
-anew.
+says so (`L0FS version 1, not 2 or 3; format makes it 3`), and `mkfs` on
+its partition makes it anew.
 
 The superblock and table, rounded up to whole clusters, are the
-metadata: for these volumes cluster 0, one 8-sector read. A volume holds
-at most 65534 clusters, so 256 MB. `fs` checks all of it, the layout
+metadata: for these volumes cluster 0. A volume has at most 8,388,608
+clusters, so 256 GB; a larger partition's volume uses that much of it.
+`fs` reads the table 64 sectors at a time, and checks all of it, the layout
 against the size, every mark of the table, and every directory from the
 root down, each entry's name and every file's chain against its size,
 and refuses a directory met twice, before it serves a volume, so a
 damaged disk is refused rather than followed.
+
+**Version 2**, which L0S made before, is read and written as it was: u16
+marks, so at most 65534 clusters of 4 KB, 256 MB, and entries of 64
+bytes, with names of at most 55. `upgrade VOLUME`, a request of the fs
+protocol ([FAT32 volumes](fat32.md#fat32-volumes)), which the shell's
+`upgrade` and Disks' Upgrade Volume... ask, makes one version 3 in place:
+
+- No file's data moves. A new table, in one run of free clusters or, if
+  the partition goes on past the old volume's end, there, and new, larger
+  copies of every directory, in free clusters, are written first; then
+  the disk is flushed, the superblock written, which alone makes the
+  volume version 3, and the disk flushed again. Stopped before the
+  superblock, by a crash or a failed write, the volume is still the
+  version 2 it was. The old table and directories are then free.
+- It is refused, the volume unchanged, while a file on it is open, and if
+  it has no room for the new table and directories, which it says. The
+  system volume can be upgraded while it is `/`.
+- It keeps clusters of 4 KB, so it can be of at most 32 GB, and an L0S
+  from before version 3 cannot read it. There is no way back.
+
+`format` and `mkfs` always make version 3.
 
 ## Limits
 
@@ -272,11 +295,15 @@ damaged disk is refused rather than followed.
   disks, `disk0` to `disk15`, are named; a disk's name is its driver's
   place in the order they register, so a driver that registers late gets
   a later name.
-- **The volumes are small and simple** (see [Volumes](#volumes)). Their
-  directories hold names of at most 55 bytes with no spaces, and a
+- **The volumes are simple** (see [Volumes](#volumes)). Their
+  directories hold names of at most 95 bytes with no spaces, and a
   program mark, but no other permissions, owners or times; a directory
-  never shrinks; a volume has at most 65534 clusters of 4 KB; and a disk
-  at most the GPT's 128. FAT32 ([FAT32 volumes](fat32.md#fat32-volumes)) is read
+  never shrinks; a volume has at most 8,388,608 clusters, 256 GB, or 32
+  GB for one upgraded from version 2; its whole table and every directory
+  are held in `fs`'s memory, and read before it is served, so that on
+  QEMU a board with an empty volume of 256 GB served it 8 s after it was
+  started (`tests/big-volume.sh`); and a disk has at most the GPT's 128
+  volumes. FAT32 ([FAT32 volumes](fat32.md#fat32-volumes)) is read
   only with 512-byte sectors, clusters of up to 32 KB and at most 2M of
   them (64 GB of 32 KB clusters), the whole FAT and every directory held
   in `fs`'s memory, and no smaller than its 65525 clusters, 33 MB; not

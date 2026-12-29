@@ -1333,7 +1333,7 @@ showoff-initramfs: images root
 # the chime, which usbaudio's cases play. The screen tests are listed
 # longest first, so the last to start are short.
 SCREEN_TESTS := vt files launch responsive disks-create resize status-menu screenshot procmon disks launcher launcher-install \
-                installer agent showoff sdhci fontview partitions usb fat hidpi widgets keyboard gpu-screen todo
+                installer agent showoff sdhci fontview partitions big-volume usb fat hidpi widgets keyboard gpu-screen todo
 
 e2e: images root initramfs screen-initramfs screenshot-initramfs usb-initramfs vt-initramfs disks-initramfs launcher-install-initramfs installer-initramfs agent-screen-initramfs showoff-initramfs $(BUILD)/showoff.img $(BUILD)/mkfs $(CHIME) $(PROXY_VENV)/.installed
 	tests/e2e.sh

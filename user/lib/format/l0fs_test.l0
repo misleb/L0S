@@ -19,16 +19,30 @@
     ((VolNoSpace) (scratch))))
 
 ; Every sector of v that is metadata or a directory's, and zeros for the
-; rest: v as a disk image of scratch's 512 sectors holds it, but its
-; files' bytes.
+; rest: v as a disk image of all its sectors holds it, but its files'
+; bytes.
 (def image ((v Vol)) bytes
-  (bytes_from_list (vol_run_bytes v (VolRun 0 512))))
+  (written_onto (bytes_from_list (zeros (mul 512 (.n (.layout_of v))))) (vol_all_pieces v)))
 
-; v read back from its image.
+; The image b with the pieces ps written, in order.
+(def written_onto ((b bytes) (ps (list VolPiece))) bytes
+  (if (is_empty ps)
+      b
+      (let (i (mul 512 (.sector (head ps))) body (.body (head ps)) j (add i (bytes_len body)))
+        (written_onto (bytes_concat (cons (bytes_slice b 0 i) (cons body (cons (bytes_slice b j (bytes_len b)) (nil bytes))))) (tail ps)))))
+
+; v read back from its image, its superblock and all.
 (def reads_back ((v Vol)) bool
-  (match (vol_of "scratch" (scratch_layout) (image v))
-    ((VolGot w) (eq w v))
-    ((VolBad why) false)))
+  (is_volume (image v) v))
+
+; Whether the image b holds v.
+(def is_volume ((b bytes) (v Vol)) bool
+  (match (vol_super_of (bytes_slice b 0 512))
+    ((VolNotSuper why) false)
+    ((VolSuper label l)
+      (match (vol_of label l b)
+        ((VolGot w) (eq w v))
+        ((VolBad why) false)))))
 
 ; ------------------------------------------------------------- layout
 
@@ -37,23 +51,34 @@
 ; end is all zeros.
 (def test_clusters_bytes () int
   (let (b (bytes_from_list (append (zeros 4096) "wxyz"))
-        c (vol_clusters_bytes b (cons 1 (cons 0 (cons 5 (nil int))))))
+        c (vol_clusters_bytes b 4096 (cons 1 (cons 0 (cons 5 (nil int))))))
     (add (check_int "three clusters" (bytes_len c) 12288)
          (add (check_str "cluster 1 first" (bytes_to_list (bytes_slice c 0 5)) "wxyz\x00")
               (check_int "past the end" (bytes_get c 12287) 0)))))
 
-; 1528 sectors are 191 clusters, a table of 382 bytes, one sector: with
-; the superblock 2 sectors, one cluster, so the root is cluster 1.
+; 1528 sectors are 191 clusters, a table of 764 bytes, 2 sectors: with
+; the superblock 3 sectors, one cluster, so the root is cluster 1.
 (def test_layout_data () int
-  (check_true "data" (eq (data_layout) (VolLayout 1528 191 1 1))))
+  (check_true "data" (eq (data_layout) (VolLayout 3 1528 8 191 1 2 1))))
 
 (def test_layout_scratch () int
-  (check_true "scratch" (eq (scratch_layout) (VolLayout 512 64 1 1))))
+  (check_true "scratch" (eq (scratch_layout) (VolLayout 3 512 8 64 1 1 1))))
 
-; 2^20 sectors would be 131072 clusters, so 65534; a table of 131068
-; bytes is 256 sectors; 257 sectors of metadata round up to 33 clusters.
+; 2^20 sectors are 131072 clusters, a table of 1024 sectors; 1025 sectors
+; of metadata round up to 129 clusters. In version 2 they were 65534
+; clusters, a table of 256 sectors, and 33 clusters.
 (def test_layout_large () int
-  (check_true "512 MB" (eq (vol_layout 1048576) (VolLayout 1048576 65534 256 33))))
+  (add (check_true "512 MB" (eq (vol_layout 1048576) (VolLayout 3 1048576 8 131072 1 1024 129)))
+       (check_true "version 2" (eq (vol_layout_2 1048576) (VolLayout 2 1048576 8 65534 1 256 33)))))
+
+; The largest clusters start where the smaller reach 2M of them: 8 GB is
+; 2^24 sectors, in clusters of 8 KB; 256 GB, 2^29, is 8M of 32 KB, and
+; more is not used.
+(def test_layout_huge () int
+  (add (check_int "8 GB" (vol_csize (vol_layout 16777216)) 8192)
+       (add (check_int "256 GB" (.clusters (vol_layout 536870912)) 8388608)
+            (add (check_int "of 32 KB" (vol_csize (vol_layout 536870912)) 32768)
+                 (check_int "1 TB" (.clusters (vol_layout 2147483648)) 8388608)))))
 
 (def test_layout_small () int
   (add (check_true "two clusters fit" (vol_layout_ok (vol_layout 16)))
@@ -69,19 +94,26 @@
                       (check_bool "a dot" (label_ok "a.b") false))))))
 
 (def test_names () int
-  (add (check_true "notes.txt" (vol_name_ok "notes.txt"))
-       (add (check_bool "a slash" (vol_name_ok "a/b") false)
-            (add (check_bool "a space" (vol_name_ok "a b") false)
-                 (check_bool "empty" (vol_name_ok "") false)))))
+  (add (check_true "notes.txt" (name_ok "notes.txt"))
+       (add (check_bool "a slash" (name_ok "a/b") false)
+            (add (check_bool "a space" (name_ok "a b") false)
+                 (check_bool "empty" (name_ok "") false)))))
 
 (def test_names_dots () int
-  (add (check_bool "." (vol_name_ok ".") false)
-       (add (check_bool ".." (vol_name_ok "..") false)
-            (check_true ".profile" (vol_name_ok ".profile")))))
+  (add (check_bool "." (name_ok ".") false)
+       (add (check_bool ".." (name_ok "..") false)
+            (check_true ".profile" (name_ok ".profile")))))
+
+; Whether s is a name on scratch.
+(def name_ok ((s (list int))) bool (vol_name_ok (scratch_layout) s))
 
 (def test_name_length () int
-  (add (check_true "55" (vol_name_ok (rev (vol_name_of 55 (nil int)))))
-       (check_bool "56" (vol_name_ok (rev (vol_name_of 56 (nil int)))) false)))
+  (add (check_true "95" (name_ok (vol_name_of 95 (nil int))))
+       (check_bool "96" (name_ok (vol_name_of 96 (nil int))) false)))
+
+(def test_name_length_2 () int
+  (add (check_true "55" (vol_name_ok (vol_layout_2 512) (vol_name_of 55 (nil int))))
+       (check_bool "56" (vol_name_ok (vol_layout_2 512) (vol_name_of 56 (nil int))) false)))
 
 ; n letters a.
 (def vol_name_of ((n int) (acc (list int))) (list int)
@@ -97,12 +129,21 @@
 (def test_super_bytes () int
   (let b (bytes_from_list (vol_super "data" (data_layout)))
     (add (check_int "a sector" (bytes_len b) 512)
-         (add (check_str "magic and version" (bytes_range b 0 5) (append "L0FS" (cons 2 (nil int))))
+         (add (check_str "magic and version" (bytes_range b 0 5) (append "L0FS" (cons 3 (nil int))))
               (add (check_str "label" (bytes_range b 8 13) (append "data" (cons 0 (nil int))))
-                   (check_int "sectors at 24" (le_u32 b 24) 1528))))))
+                   (check_int "sectors at 24" (le_u64_at b 24) 1528))))))
 
 (def test_super_words () int
   (let b (bytes_from_list (vol_super "data" (data_layout)))
+    (add (check_int "sectors a cluster" (le_u32 b 32) 8)
+         (add (check_int "clusters" (le_u32 b 36) 191)
+              (add (check_int "table at" (le_u32 b 40) 1)
+                   (add (check_int "its sectors" (le_u32 b 44) 2)
+                        (check_int "root" (le_u32 b 48) 1)))))))
+
+; Version 2's, as it always was.
+(def test_super_words_2 () int
+  (let b (bytes_from_list (vol_super "data" (vol_layout_2 1528)))
     (add (check_int "clusters" (le_u32 b 28) 191)
          (add (check_int "table at" (le_u32 b 32) 1)
               (add (check_int "first data" (le_u32 b 40) 1)
@@ -117,7 +158,7 @@
 ; of it changes.
 (def test_relabel () int
   (let v (.label (vol_new "scratch" (scratch_layout)) "notes")
-    (match (vol_super_of (bytes_from_list (vol_meta_sector v 0)))
+    (match (vol_super_of (.body (vol_super_piece v)))
       ((VolSuper label l) (add (check_str "its label" label "notes") (check_true "its layout" (eq l (scratch_layout)))))
       ((VolNotSuper why) (fail_because "read" why)))))
 
@@ -126,15 +167,25 @@
        (check_str "a bad label" (super_why (vol_super "a b" (data_layout))) "a bad label")))
 
 (def test_super_bad_layout () int
-  (let s (vol_super "data" (data_layout))
-    (check_str "clusters changed" (super_why (append (first_bytes s 28) (append (u32_le 190) (drop_n s 32))))
-               "a bad layout")))
+  (add (check_str "version 2's clusters" (super_why (with_word (vol_super "data" (vol_layout_2 1528)) 28 190)) "a bad layout")
+       (add (check_str "more than fit" (super_why (with_word (vol_super "data" (data_layout)) 36 192)) "a bad layout")
+            (add (check_str "a cluster of 3 KB" (super_why (with_word (vol_super "data" (data_layout)) 32 6)) "a bad layout")
+                 (check_str "the root in the table" (super_why (with_word (vol_super "data" (data_layout)) 48 0)) "a bad layout")))))
+
+; s with the u32 at byte i now w.
+(def with_word ((s (list int)) (i int) (w int)) (list int)
+  (append (first_bytes s i) (append (u32_le w) (drop_n s (add i 4)))))
+
+; More clusters than fs would keep a table of are refused before any is
+; made.
+(def test_super_too_many () int
+  (check_str "2^31" (super_why (with_word (vol_super "data" (data_layout)) 36 2147483648)) "more clusters than are read here"))
 
 ; A volume of version 1, which had one flat directory, is not read.
 (def test_super_version_1 () int
   (let s (vol_super "data" (data_layout))
     (check_str "version 1" (super_why (append "L0FS" (cons 1 (drop_n s 5))))
-               "L0FS version 1, not 2; format makes it 2")))
+               "L0FS version 1, not 2 or 3; format makes it 3")))
 
 ; Why s is not a superblock, or empty if it is one.
 (def super_why ((s (list int))) (list int)
@@ -148,23 +199,47 @@
 
 ; Cluster 0 is the metadata's, 1 the root's, the end of its chain.
 (def test_table_new () int
-  (let b (bytes_from_list (vol_table_bytes (vol_table_new (data_layout)) (data_layout)))
+  (let b (bytes_from_list (vol_table_sector (vol_table_new (data_layout)) (data_layout) 0))
     (add (check_int "a sector" (bytes_len b) 512)
-         (add (check_int "cluster 0 reserved" (le_u16_at b 0) 65534)
-              (add (check_int "cluster 1 the root" (le_u16_at b 2) (vol_end))
-                   (add (check_int "cluster 2 free" (le_u16_at b 4) 0)
-                        (check_int "past the clusters" (le_u16_at b 382) 0)))))))
+         (add (check_int "cluster 0 reserved" (le_u32 b 0) 4294967294)
+              (add (check_int "cluster 1 the root" (le_u32 b 4) 4294967295)
+                   (check_int "cluster 2 free" (le_u32 b 8) 0))))))
 
+; Version 2's marks are u16s, and past its clusters are zeros.
+(def test_table_new_2 () int
+  (let (l (vol_layout_2 1528) b (bytes_from_list (vol_table_sector (vol_table_new l) l 0)))
+    (add (check_int "cluster 0 reserved" (le_u16_at b 0) 65534)
+         (add (check_int "cluster 1 the root" (le_u16_at b 2) 65535)
+              (check_int "past the clusters" (le_u16_at b 382) 0)))))
+
+; A chain across the table's chunks, on a volume of 131072 clusters, and
+; the same read back, of both versions.
 (def test_table_round_trip () int
-  (let t (vol_link (vol_table_new (scratch_layout)) (cons 3 (cons 7 (cons 5 (nil int)))))
-    (check_true "the same" (eq (vol_table_of (bytes_from_list (vol_table_bytes t (scratch_layout))) 0 (scratch_layout)) t))))
+  (add (check_true "version 3" (reads_back (chained (vol_layout 40960))))
+       (check_true "version 2" (reads_back (chained (vol_layout_2 40960))))))
 
+; A volume laid out as l with a file of the clusters 1030, 40 and 3000.
+(def chained ((l VolLayout)) Vol
+  (match (vol_new "scratch" l)
+    ((Vol label l2 t ds)
+      (vol_set_entry (Vol label l2 (vol_recounted (vol_link t (cons 1030 (cons 40 (cons 3000 (nil int)))))) ds)
+                     (VolRef (.root l) 0) (VolFile "f" 12000 1030 false)))))
+
+; A chain's mark past the clusters, one into the table, and a data
+; cluster reserved are refused.
 (def test_table_ok () int
-  (let t (vol_table_new (scratch_layout))
-    (add (check_true "new" (vol_table_ok t 1))
-         (add (check_bool "a mark past the end" (vol_table_ok (array_set t 4 64) 1) false)
-              (add (check_bool "into the metadata" (vol_table_ok (array_set t 4 0) 2) false)
-                   (check_bool "reserved data" (vol_table_ok (array_set t 4 (vol_reserved)) 1) false))))))
+  (let (l (vol_layout 1048576) t (vol_table_new l))
+    (add (check_true "new" (vol_table_ok t l))
+         (add (check_bool "a mark past the end" (vol_table_ok (vol_marked t 200 131072) l) false)
+              (add (check_bool "into the metadata" (vol_table_ok (vol_marked t 200 128) l) false)
+                   (check_bool "reserved data" (vol_table_ok (vol_marked t 200 (vol_reserved)) l) false))))))
+
+; The marks to write for a long chain: a cluster for each sector of the
+; table, 128 marks, so of 300 clusters from 2, 3.
+(def test_marks_onto () int
+  (match (vol_alloc (vol_table_new (vol_layout 40960)) 300)
+    ((VolFull) (fail_because "alloc" "full"))
+    ((VolAlloc t cs) (check_int "three" (length (vol_marks_onto (vol_layout 40960) cs (nil int))) 3))))
 
 (def test_chain () int
   (let t (vol_link (vol_table_new (scratch_layout)) (cons 3 (cons 7 (cons 5 (nil int)))))
@@ -173,93 +248,157 @@
 
 ; A chain that loops back on itself still ends.
 (def test_chain_loop () int
-  (let t (array_set (array_set (vol_table_new (scratch_layout)) 3 4) 4 3)
+  (let t (vol_marked (vol_marked (vol_table_new (scratch_layout)) 3 4) 4 3)
     (check_int "as many as there are clusters" (length (vol_chain t 3)) 64)))
 
 (def test_alloc () int
-  (match (vol_alloc (array_set (vol_table_new (scratch_layout)) 3 (vol_end)) 3)
+  (match (vol_alloc (vol_recounted (vol_marked (vol_table_new (scratch_layout)) 3 (vol_end))) 3)
     ((VolAlloc t cs)
       (add (check_true "lowest free first" (eq cs (cons 2 (cons 4 (cons 5 (nil int))))))
-           (add (check_int "2 to 4" (array_get t 2) 4)
-                (check_int "5 the last" (array_get t 5) (vol_end)))))
+           (add (check_int "2 to 4" (vol_mark t 2) 4)
+                (add (check_int "5 the last" (vol_mark t 5) (vol_end))
+                     (check_true "counted" (eq (vol_recounted t) t))))))
     ((VolFull) (fail_because "alloc" "full"))))
 
 (def test_alloc_full () int
   (add (match (vol_alloc (vol_table_new (scratch_layout)) 63) ((VolAlloc t cs) (fail_because "63" "made")) ((VolFull) 0))
-       (check_int "62 free" (vol_free_count (vol_table_new (scratch_layout))) 62)))
+       (check_int "62 free" (.free (vol_table_new (scratch_layout))) 62)))
 
 ; ------------------------------------------------------------ entries
 
+; e's bytes in a directory of version 3, and in one of version 2.
+(def entry_3 ((e VolEntry)) bytes (bytes_from_list (vol_entry_bytes (scratch_layout) e)))
+(def entry_2 ((e VolEntry)) bytes (bytes_from_list (vol_entry_bytes (vol_layout_2 512) e)))
+
+; Of more than 4 GB, a size a u32 does not hold.
 (def test_entry_bytes () int
-  (let b (bytes_from_list (vol_entry_bytes (VolFile "notes" 4100 3 false)))
-    (add (check_int "64 bytes" (bytes_len b) 64)
+  (let b (entry_3 (VolFile "notes" 5000000000 70000 false))
+    (add (check_int "128 bytes" (bytes_len b) 128)
          (add (check_str "name" (bytes_range b 0 6) (append "notes" (cons 0 (nil int))))
-              (add (check_int "size at 56" (le_u32 b 56) 4100)
-                   (add (check_int "first at 60" (le_u16_at b 60) 3)
-                        (check_int "in use at 62" (le_u16_at b 62) 1)))))))
+              (add (check_int "size at 96" (le_u64_at b 96) 5000000000)
+                   (add (check_int "first at 104" (le_u32 b 104) 70000)
+                        (check_int "in use at 108" (le_u32 b 108) 1)))))))
+
+(def test_entry_bytes_2 () int
+  (let b (entry_2 (VolFile "notes" 4100 3 false))
+    (add (check_int "64 bytes" (bytes_len b) 64)
+         (add (check_int "size at 56" (le_u32 b 56) 4100)
+              (add (check_int "first at 60" (le_u16_at b 60) 3)
+                   (check_int "in use at 62" (le_u16_at b 62) 1))))))
 
 ; A directory's flags are in use and a directory, 3; a program's in use
 ; and executable, 5.
 (def test_entry_flags () int
-  (add (check_int "a directory" (le_u16_at (bytes_from_list (vol_entry_bytes (VolDir "bin" 9))) 62) 3)
-       (check_int "a program" (le_u16_at (bytes_from_list (vol_entry_bytes (VolFile "sh" 10 4 true))) 62) 5)))
+  (add (check_int "a directory" (le_u32 (entry_3 (VolDir "bin" 9)) 108) 3)
+       (check_int "a program" (le_u16_at (entry_2 (VolFile "sh" 10 4 true)) 62) 5)))
 
 (def test_entry_round_trip () int
   (add (check_true "a file" (round_trips (VolFile "a.b" 7 9 false)))
        (add (check_true "a program" (round_trips (VolFile "sh" 70000 12 true)))
             (add (check_true "a directory" (round_trips (VolDir "bin" 3)))
-                 (check_true "none" (eq (vol_entry_of (bytes_from_list (zeros 64)) 0) (VolNone)))))))
+                 (check_true "none" (round_trips (VolNone)))))))
 
+; Whether e reads back from its bytes, of both versions.
 (def round_trips ((e VolEntry)) bool
-  (eq (vol_entry_of (bytes_from_list (vol_entry_bytes e)) 0) e))
+  (and (eq (vol_entry_of (scratch_layout) (entry_3 e) 0) e) (eq (vol_entry_of (vol_layout_2 512) (entry_2 e) 0) e)))
 
 (def test_dir_of () int
-  (let d (vol_dir_of (bytes_from_list (append (vol_entry_bytes (VolDir "bin" 3)) (zeros 4032))))
-    (add (check_int "64 entries" (array_len d) 64)
+  (let d (vol_dir_of (scratch_layout) (bytes_concat (cons (entry_3 (VolDir "bin" 3)) (cons (bytes_from_list (zeros 3968)) (nil bytes)))))
+    (add (check_int "32 entries" (array_len d) 32)
          (check_true "the first" (eq (array_get d 0) (VolDir "bin" 3))))))
 
 ; ------------------------------------------------------------- volume
 
-; One cluster of metadata, then the root's: 8192 bytes; the large
-; layout's 33 clusters and the root's.
-(def test_meta_size () int
-  (add (check_int "two clusters" (length (vol_meta (vol_new "data" (data_layout)))) 8192)
-       (check_int "34 clusters" (length (vol_meta (vol_new "big" (vol_layout 1048576)))) 139264)))
+; What a new volume writes: 2 sectors of table, the root's cluster, and
+; the superblock, last; the large layout's 1024 in pieces of 64.
+(def test_all_pieces () int
+  (add (check_str "data" (pieces_text (vol_all_pieces (vol_new "data" (data_layout)))) "1+2 8+8 0+1 ")
+       (check_int "large" (length (vol_all_pieces (vol_new "big" (vol_layout 1048576)))) 18)))
+
+; Pieces as text: FIRST+COUNT each, in sectors.
+(def pieces_text ((ps (list VolPiece))) (list int)
+  (if (is_empty ps)
+      ""
+      (append (digits (.sector (head ps)))
+              (append "+" (append (digits (div (bytes_len (.body (head ps))) 512)) (append " " (pieces_text (tail ps))))))))
 
 ; The superblock, the table with the root's and the file's marks, and the
 ; root's first entry at its cluster, sector 8.
 (def test_meta_parts () int
-  (let b (bytes_from_list (vol_meta (with_file "notes" 10)))
+  (let b (image (with_file "notes" 10))
     (add (check_str "superblock" (bytes_range b 0 4) "L0FS")
-         (add (check_int "cluster 2 the file's last" (le_u16_at b 516) (vol_end))
+         (add (check_int "cluster 2 the file's last" (le_u32 b 520) 4294967295)
               (check_str "its entry at sector 8" (bytes_range b 4096 4101) "notes")))))
 
-; scratch's table is sector 1, its root cluster 1, sectors 8 to 15; the
-; large layout's table 1 to 256, cluster 300's mark in the second, and
-; its root cluster 33, entry 9 in its second sector.
+; scratch's table is sector 1, its root cluster 1, sectors 8 to 15, 4
+; entries each; the large layout's table 1 to 1024, cluster 300's mark in
+; the third, and its root cluster 129, entry 9 in its third sector.
 (def test_dirty_sectors () int
-  (add (check_true "scratch" (eq (vol_dirty_sectors (scratch) (cons 1 (cons 2 (nil int))) (cons (at_root 0) (cons (at_root 9) (nil VolRef))))
-                                 (cons 1 (cons 1 (cons 8 (cons 9 (nil int)))))))
-       (check_true "large" (eq (vol_dirty_sectors (vol_new "big" (vol_layout 1048576)) (cons 300 (nil int)) (cons (VolRef 33 9) (nil VolRef)))
-                               (cons 2 (cons 265 (nil int)))))))
+  (add (check_str "scratch" (secs_text (vol_dirty_sectors (scratch) (cons 1 (cons 2 (nil int))) (cons (at_root 0) (cons (at_root 9) (nil VolRef)))))
+                  "1:0:0 1:0:0 8:1:0 10:1:8 ")
+       (check_str "large" (secs_text (vol_dirty_sectors (vol_new "big" (vol_layout 1048576)) (cons 300 (nil int)) (cons (VolRef 129 9) (nil VolRef))))
+                  "3:0:0 1034:129:8 ")))
+
+; Sectors to write as text: SECTOR:DIRECTORY:ENTRY each.
+(def secs_text ((ss (list VolSec))) (list int)
+  (if (is_empty ss)
+      ""
+      (match (head ss)
+        ((VolSec s dc i)
+          (append (digits s) (append ":" (append (digits dc) (append ":" (append (digits i) (append " " (secs_text (tail ss))))))))))))
+
+; The sectors xs of the table, to write.
+(def secs_at ((xs (list int))) (list VolSec)
+  (if (is_empty xs) (nil VolSec) (cons (VolSec (head xs) 0 0) (secs_at (tail xs)))))
 
 ; Runs as text: FIRST+COUNT each.
 (def runs_text ((rs (list VolRun))) (list int)
   (if (is_empty rs)
       ""
-      (match (head rs) ((VolRun s n) (append (digits s) (append "+" (append (digits n) (append " " (runs_text (tail rs))))))))))
+      (match (head rs) ((VolRun s n ss) (append (digits s) (append "+" (append (digits n) (append " " (runs_text (tail rs))))))))))
 
 ; Sectors within a cluster's go in one run, those between included; a
 ; repeat is no more.
 (def test_runs () int
-  (add (check_str "close" (runs_text (vol_runs (cons 1 (cons 2 (cons 2 (cons 8 (nil int))))))) "1+8 ")
-       (add (check_str "apart" (runs_text (vol_runs (cons 1 (cons 9 (cons 20 (cons 21 (nil int))))))) "1+1 9+1 20+2 ")
-            (check_str "none" (runs_text (vol_runs (nil int))) ""))))
+  (add (check_str "close" (runs_text (vol_runs (secs_at (cons 1 (cons 2 (cons 2 (cons 8 (nil int)))))))) "1+8 ")
+       (add (check_str "apart" (runs_text (vol_runs (secs_at (cons 1 (cons 9 (cons 20 (cons 21 (nil int)))))))) "1+1 9+1 20+2 ")
+            (check_str "none" (runs_text (vol_runs (nil VolSec))) ""))))
 
 ; A run's bytes are its sectors of the metadata and the root.
 (def test_run_bytes () int
-  (let v (with_file "notes" 10)
-    (check_true "sectors 1 to 8" (eq (vol_run_bytes v (VolRun 1 8)) (take (drop_n (vol_meta v) 512) 4096)))))
+  (let (v (with_file "notes" 10)
+        rs (vol_runs (vol_dirty_sectors v (cons 2 (nil int)) (cons (at_root 0) (nil VolRef)))))
+    (add (check_str "sectors 1 to 8" (runs_text rs) "1+8 ")
+         (check_true "as the image" (eq (vol_run_bytes v (head rs)) (bytes_range (image v) 512 4608))))))
+
+; A change written by its runs leaves the disk as writing all of it does,
+; of either version and of clusters of 32 KB.
+(def test_runs_whole () int
+  (add (check_true "version 3" (runs_whole (scratch)))
+       (add (check_true "version 2" (runs_whole (vol_new "scratch" (vol_layout_2 512))))
+            (check_true "32 KB" (runs_whole (vol_new "scratch" (vol_layout_of 3 64 4096)))))))
+
+; Whether v's image with only the runs of a directory made in it and
+; grown is that of v with them.
+(def runs_whole ((v Vol)) bool
+  (let root (vol_root v)
+    (match (vol_mkdir v (VolRef root 0) "bin")
+      ((VolNoRoom) false)
+      ((VolMade a c cs)
+        (let slots (vol_dir_slots (.layout_of a))
+          (match (vol_slot (fill_dir a c 0) c)
+            ((VolNoSlot) false)
+            ((VolSlot b r ms rs)
+              (let (w (vol_create b r "last")
+                    all (append (vol_cluster_refs (.layout_of a) c 0) (cons (VolRef root 0) (cons r rs))))
+                (and (eq r (VolRef c slots))
+                     (eq (written_onto (image v) (runs_pieces w (vol_runs (vol_dirty_sectors w (append cs ms) all)))) (image w)))))))))))
+
+; What the runs rs of v write, as pieces.
+(def runs_pieces ((v Vol) (rs (list VolRun))) (list VolPiece)
+  (if (is_empty rs)
+      (nil VolPiece)
+      (cons (VolPiece (.sector (head rs)) (bytes_from_list (vol_run_bytes v (head rs)))) (runs_pieces v (tail rs)))))
 
 (def test_volume_round_trip () int
   (check_true "the same" (reads_back (with_file "notes" 5000))))
@@ -339,19 +478,19 @@
          (add (check_bool "/ in bin" (vol_under v 2 1) false)
               (check_true "bin in bin" (vol_under v 2 2))))))
 
-; A directory full, its 64 entries in use, grows by a cluster: its 65th
+; A directory full, its 32 entries in use, grows by a cluster: its 33rd
 ; entry is the new cluster's first, linked after cluster 2.
 (def test_grow () int
   (match (vol_slot (fill_dir (with_bin) 2 1) 2)
     ((VolNoSlot) (fail_because "slot" "no room"))
     ((VolSlot v r cs rs)
-      (add (check_true "entry 64" (eq r (VolRef 2 64)))
+      (add (check_true "entry 32" (eq r (VolRef 2 32)))
            (add (check_true "linked" (eq (vol_chain (.table v) 2) (cons 2 (cons 4 (nil int)))))
                 (check_int "a sector each" (length rs) 8))))))
 
-; v with entries i to 63 of directory dc files named fI.
+; v with entries i on of directory dc's first cluster files named fI.
 (def fill_dir ((v Vol) (dc int) (i int)) Vol
-  (if (ge i 64) v (fill_dir (vol_create v (VolRef dc i) (append "f" (digits i))) dc (add i 1))))
+  (if (ge i (vol_dir_slots (.layout_of v))) v (fill_dir (vol_create v (VolRef dc i) (append "f" (digits i))) dc (add i 1))))
 
 ; A directory grown reads back, its second cluster's entries too.
 (def test_grown_round_trip () int
@@ -370,7 +509,7 @@
   (let v (vol_remove (vol_remove (with_bin) (VolRef 2 0)) (at_root 0))
     (add (check_true "gone" (eq (vol_entry v (at_root 0)) (VolNone)))
          (add (check_bool "no directory 2" (vol_is_dir v 2) false)
-              (check_int "all free" (vol_free_count (.table v)) 62)))))
+              (check_int "all free" (.free (.table v)) 62)))))
 
 ; sh moved from bin to the root as shell.
 (def test_move () int
@@ -386,8 +525,8 @@
   (match (vol_mkdir (scratch) (at_root 0) "bin")
     ((VolNoRoom) (fail_because "mkdir" "no room"))
     ((VolMade v c cs)
-      (check_true "16 to 23" (eq (vol_dirty_sectors v (nil int) (vol_cluster_refs c 0))
-                                 (cons 16 (cons 17 (cons 18 (cons 19 (cons 20 (cons 21 (cons 22 (cons 23 (nil int))))))))))))))
+      (check_str "16 to 23" (secs_text (vol_dirty_sectors v (nil int) (vol_cluster_refs (.layout_of v) c 0)))
+                 "16:2:0 17:2:4 18:2:8 19:2:12 20:2:16 21:2:20 22:2:24 23:2:28 "))))
 
 ; -------------------------------------------------------------- files
 
@@ -486,18 +625,18 @@
 ; second cluster; to past the end, from the second to the last; from the
 ; end of the last, the last, to link on.
 (def test_touch_count () int
-  (add (check_int "within" (vol_touch_count 5000 100 3 1) 1)
-       (add (check_int "on past the end" (vol_touch_count 5000 9000 3 1) 2)
-            (check_int "from the end" (vol_touch_count 12288 10 3 2) 1))))
+  (add (check_int "within" (vol_touch_count 4096 5000 100 3 1) 1)
+       (add (check_int "on past the end" (vol_touch_count 4096 5000 9000 3 1) 2)
+            (check_int "from the end" (vol_touch_count 4096 12288 10 3 2) 1))))
 
 ; A write's end: the place of the cluster its last byte went to.
 (def test_spans_end () int
-  (add (check_true "4090 from 10" (eq (vol_spans_end (cons (VolSpan 1 10 4086) (cons (VolSpan 2 0 4) (nil VolSpan))) 10 4090) (VolAt 1 2)))
-       (check_true "nothing" (eq (vol_spans_end (nil VolSpan) 0 0) (vol_at_none)))))
+  (add (check_true "4090 from 10" (eq (vol_spans_end (cons (VolSpan 1 10 4086) (cons (VolSpan 2 0 4) (nil VolSpan))) 4096 10 4090) (VolAt 1 2)))
+       (check_true "nothing" (eq (vol_spans_end (nil VolSpan) 4096 0 0) (vol_at_none)))))
 
 ; A loop ends: at most as many links as there are clusters.
 (def test_at_loop () int
-  (let t (array_set (array_set (vol_table_new (scratch_layout)) 3 4) 4 3)
+  (let t (vol_marked (vol_marked (vol_table_new (scratch_layout)) 3 4) 4 3)
     (check_true "none" (eq (vol_at t 3 (vol_at_none) 1000) (VolAt 1000 0)))))
 
 ; A file of 4100 bytes: a cluster's in the first, 4 in the second, none
@@ -511,18 +650,137 @@
 (def test_remove () int
   (let v (vol_remove (with_file "notes" 9000) (at_root 0))
     (add (check_true "gone" (eq (vol_entry v (at_root 0)) (VolNone)))
-         (check_int "its 3 clusters free" (vol_free_count (.table v)) 62))))
+         (check_int "its 3 clusters free" (.free (.table v)) 62))))
 
 (def test_truncate () int
   (let v (vol_truncate (with_file "notes" 9000) (at_root 0))
     (add (check_true "empty" (eq (vol_entry v (at_root 0)) (VolFile "notes" 0 0 false)))
-         (check_int "free" (vol_free_count (.table v)) 62))))
+         (check_int "free" (.free (.table v)) 62))))
 
 (def test_rename () int
   (check_true "renamed" (eq (vol_entry (vol_move (with_file "a" 10) (at_root 0) (at_root 0) "b") (at_root 0)) (VolFile "b" 10 2 false))))
 
 (def test_cluster_sector () int
-  (check_int "scratch's cluster 2" (vol_cluster_sector 1536 2) 1552))
+  (check_int "scratch's cluster 2" (vol_cluster_sector (scratch_layout) 1536 2) 1552))
+
+; ----------------------------------------------------------- upgrading
+
+; A volume of version 2 of 512 sectors: old in the root, 9000 bytes; bin,
+; a directory of more than one cluster, 65 files; etc in it, empty; and
+; gone, removed, before old.
+(def old_vol () Vol
+  (let (v (vol_new "scratch" (vol_layout_2 512))
+        a (written (vol_create v (at_root 0) "gone") (at_root 0) 5000)
+        b (written (vol_create a (at_root 1) "old") (at_root 1) 9000))
+    (match (vol_mkdir (vol_remove b (at_root 0)) (at_root 2) "bin")
+      ((VolNoRoom) v)
+      ((VolMade c bin cs)
+        (match (vol_mkdir c (VolRef bin 0) "etc")
+          ((VolNoRoom) v)
+          ((VolMade d etc cs2)
+            (match (vol_slot (fill_dir d bin 1) bin)
+              ((VolNoSlot) v)
+              ((VolSlot e r ms rs) (written (vol_create e r "last") r 4097)))))))))
+
+; v with n bytes written to its new file at r.
+(def written ((v Vol) (r VolRef) (n int)) Vol
+  (match (vol_write v r 0 n (vol_at_none)) ((VolWrote w spans fresh marked) w) ((VolNoSpace) v)))
+
+; old_vol's image on a partition of n sectors, every cluster filled with
+; its own number first, so a file's data can be told.
+(def old_image ((n int)) bytes
+  (written_onto (bytes_concat (numbered (sub (div n 8) 1) (nil bytes))) (vol_all_pieces (old_vol))))
+
+; Clusters 0 to c, each of its number's low byte, onto acc.
+(def numbered ((c int) (acc (list bytes))) (list bytes)
+  (if (lt c 0) acc (numbered (sub c 1) (cons (bytes_from_list (vol_same 4096 (mod c 256) (nil int))) acc))))
+
+; n of x, onto acc.
+(def vol_same ((n int) (x int) (acc (list int))) (list int)
+  (if (eq n 0) acc (vol_same (sub n 1) x (cons x acc))))
+
+; Everything of old_vol but where its directories are: each file's path,
+; size, first cluster and whether it is a program.
+(def tree_text ((v Vol) (dc int) (path (list int))) (list int)
+  (tree_entries v (vol_listing v dc) path))
+
+; tree_text's loop, over the entries es of a directory at path.
+(def tree_entries ((v Vol) (es (list VolEntry)) (path (list int))) (list int)
+  (if (is_empty es)
+      ""
+      (append (match (head es)
+                ((VolNone) "")
+                ((VolDir name first) (append path (append name (append "/\n" (tree_text v first (append path (append name "/")))))))
+                ((VolFile name size first exec)
+                  (append path (append name (append " " (append (digits size) (append " " (append (digits first) "\n"))))))))
+              (tree_entries v (tail es) path))))
+
+; Upgraded in its own 512 sectors: until the superblock is written, the
+; disk still holds the volume of version 2, whole; then the one of
+; version 3, with the same files.
+(def test_upgrade_in_place () int
+  (match (vol_upgraded (old_vol) 512)
+    ((VolUpNot why) (fail_because "upgraded" why))
+    ((VolUp w)
+      (let (before (written_onto (old_image 512) (vol_body_pieces w))
+            done (written_onto before (cons (vol_super_piece w) (nil VolPiece))))
+        (add (check_true "still version 2" (is_volume before (old_vol)))
+             (add (check_true "then version 3" (is_volume done w))
+                  (check_str "the same files" (tree_text w (vol_root w) "/") (tree_text (old_vol) 1 "/"))))))))
+
+; No cluster of a file is written: old's 3 and last's 2 hold what they
+; did, and their chains are as they were.
+(def test_upgrade_data () int
+  (match (vol_upgraded (old_vol) 512)
+    ((VolUpNot why) (fail_because "upgraded" why))
+    ((VolUp w)
+      (let (done (written_onto (old_image 512) (vol_all_pieces w))
+            c (vol_first (old_vol) (at_root 1))
+            cs (vol_chain (.table w) c))
+        (add (check_true "the chain" (eq cs (vol_chain (.table (old_vol)) c)))
+             (check_true "the bytes" (eq (vol_clusters_bytes done 4096 cs) (vol_clusters_bytes (old_image 512) 4096 cs))))))))
+
+; Nothing is lost: the table's own cluster, the superblock's and every
+; chain's, and the free ones, are all there are; and its counts are right.
+(def test_upgrade_accounted () int
+  (match (vol_upgraded (old_vol) 512)
+    ((VolUpNot why) (fail_because "upgraded" why))
+    ((VolUp w)
+      (add (check_true "counts" (eq (vol_recounted (.table w)) (.table w)))
+           (check_int "used: 2 + root 1, bin 3, etc 1, old 3, last 2" (sub (.clusters (.layout_of w)) (.free (.table w))) 12)))))
+
+; On a partition of 4096 sectors, which version 2 used 512 of, it fills
+; it: 512 clusters.
+(def test_upgrade_grows () int
+  (match (vol_upgraded (old_vol) 4096)
+    ((VolUpNot why) (fail_because "upgraded" why))
+    ((VolUp w)
+      (add (check_int "clusters" (.clusters (.layout_of w)) 512)
+           (check_true "read back" (is_volume (written_onto (old_image 4096) (vol_all_pieces w)) w))))))
+
+; 256 MB of version 2, 65534 clusters, on a disk of 64 GB: its clusters
+; stay 4 KB, so 8M of them, 32 GB, and the 64 MB table goes past the old
+; end.
+(def test_upgrade_huge () int
+  (match (vol_upgraded (vol_new "big" (vol_layout_2 524288)) 134217728)
+    ((VolUpNot why) (fail_because "upgraded" why))
+    ((VolUp w)
+      (add (check_int "clusters" (.clusters (.layout_of w)) 8388608)
+           (check_int "table sectors" (.table_sectors (.layout_of w)) 65536)))))
+
+; A volume of version 3 is none to upgrade, and a full one of version 2
+; has no room for the new table.
+(def test_upgrade_refused () int
+  (add (check_str "version 3" (up_why (scratch) 512) "the volume is L0FS version 3 already")
+       (let v (vol_create (vol_new "scratch" (vol_layout_2 512)) (at_root 0) "big")
+         (add (check_str "full" (up_why (written v (at_root 0) (mul 62 4096)) 512)
+                         "it needs 4 KB free in one piece; remove some files first")
+              (check_str "one free" (up_why (written v (at_root 0) (mul 61 4096)) 512)
+                         "it needs more free space for its directories; remove some files first")))))
+
+; Why v is not upgraded on count sectors, or empty if it is.
+(def up_why ((v Vol) (count int)) (list int)
+  (match (vol_upgraded v count) ((VolUp w) "") ((VolUpNot why) why)))
 
 ; ------------------------------------------------------------ property
 
@@ -591,7 +849,7 @@
             (match plain
               ((VolNoSpace) true)
               ((VolWrote w spans fresh marked)
-                (eq spans (vol_spans (vol_file_clusters w (at_root i)) 0 size n (nil VolSpan))))))))))
+                (eq spans (vol_spans (drop (vol_chain (.table w) (vol_first w (at_root i))) (div size 4096)) 4096 size n (nil VolSpan))))))))))
 
 ; A file written in pieces, each from the place the last one ended: the
 ; same volume, and the same spans, as written with no hints.
@@ -612,12 +870,12 @@
       (match (vol_write v (at_root 0) offset 3000 (if hinted hint (vol_at_none)))
         ((VolNoSpace) (Pieces v (rev acc)))
         ((VolWrote w spans fresh marked)
-          (pieces_onto w (vol_spans_end spans offset 3000) (add offset 3000) (sub count 1) hinted (rev_onto spans acc))))))
+          (pieces_onto w (vol_spans_end spans 4096 offset 3000) (add offset 3000) (sub count 1) hinted (rev_onto spans acc))))))
 
 ; The root's cluster, the files' and the free ones are all 63 clusters of
-; data.
+; data, and the table's counts are what its marks say.
 (def accounted ((v Vol)) bool
-  (eq (add (vol_free_count (.table v)) (used v 0 1)) 63))
+  (and (eq (add (.free (.table v)) (used v 0 1)) 63) (eq (vol_recounted (.table v)) (.table v))))
 
 (def used ((v Vol) (i int) (n int)) int
   (if (eq i 3)

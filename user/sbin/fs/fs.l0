@@ -5,9 +5,9 @@
 ; FAT32 (user/lib/format/fat.l0), through volume.l0, at /Volumes/LABEL, all from
 ; one port, and serves the fs protocol (user/lib/fs.l0) there: the
 ; kernel's requests for every process's calls on those files, in
-; directories at any depth, and list, mkdir, stat, chmod, df, format and
-; rescan from programs; partition, of a disk it names, and mkfs, on
-; whichever disk has the partition. It also registers the port as fs,
+; directories at any depth, and list, mkdir, stat, chmod, df, format,
+; upgrade and rescan from programs; partition, of a disk it names, and
+; mkfs, on whichever disk has the partition. It also registers the port as fs,
 ; once every volume is mounted, and serves though no disk has one. A
 ; rescan takes on any disk registered since, reads every disk's volumes
 ; again, and mounts any new label; so does a partition of a disk not
@@ -67,7 +67,8 @@
   (match s ((StoreDisk d b) (disk_name_of d)) ((StoreMem m n r fl) (disk_name 0)) ((StoreRam m n p) "tmp")))
 
 ; The most sectors one read or write of the store moves, and its
-; buffer with a disk's driver holds: 32 KB, FAT32's largest cluster.
+; buffer with a disk's driver holds: 32 KB, L0FS's and FAT32's largest
+; cluster.
 (def store_chunk () int 64)
 
 ; Sectors read, as bytes, and the store after; or why not.
@@ -237,9 +238,10 @@
 ; What a handle's writes changed of its volume's metadata, kept in
 ; memory until it is closed or its client exits, when it is written,
 ; after a flush, so that the disk holds the data before the metadata
-; that points at it: the clusters whose marks changed, and the entries.
-; On FAT the volume counts its dirty sectors itself, and any commit
-; writes them all, so these matter for L0FS's (volume.l0's fv_pieces).
+; that points at it: the clusters whose marks changed, one or so for each
+; sector of the table (vol_marks_onto), and the entries. On FAT the
+; volume counts its dirty sectors itself, and any commit writes them all,
+; so these matter for L0FS's (volume.l0's fv_pieces).
 (data Pending (Pending (list int) (list VolRef)))
 
 ; A client's file window, as the kernel's window_notice says: where fs
@@ -364,12 +366,12 @@
                   ((CommitFailed f2) (Settled f2 false))
                   ((Committed f2) (Settled f2 true)))))))))))
 
-; f with handle h's pending metadata grown by the clusters cs and the
-; entries es.
-(def pending_more ((f Fs) (h int) (cs (list int)) (es (list VolRef))) Fs
+; f with the pending metadata of handle h, on volume vi, grown by the
+; clusters cs and the entries es.
+(def pending_more ((f Fs) (h int) (vi int) (cs (list int)) (es (list VolRef))) Fs
   (let pd2 (match (map_get (.dirty f) h)
-             ((None) (Pending cs (refs_new es (nil VolRef))))
-             ((Some pd) (match pd ((Pending cs0 es0) (Pending (append cs cs0) (refs_new es es0))))))
+             ((None) (Pending (fv_marks_onto (fs_vol f vi) cs (nil int)) (refs_new es (nil VolRef))))
+             ((Some pd) (match pd ((Pending cs0 es0) (Pending (fv_marks_onto (fs_vol f vi) cs cs0) (refs_new es es0))))))
     (.dirty f (map_put (.dirty f) h pd2))))
 
 ; es onto have, those not there already.
@@ -656,6 +658,7 @@
       (eq op "stat") (do_stat f path)
       (eq op "df") (do_df f path)
       (eq op "format") (do_format f path)
+      (eq op "upgrade") (do_upgrade f path)
       (eq op "unmount") (do_unmount f path)
       (word f -5)))
 
@@ -708,7 +711,7 @@
 ; The file at ei of v, volume vi, emptied, and no longer held by its
 ; readers.
 (def emptied ((f Fs) (vi int) (v Fv) (ei VolRef)) Committed
-  (let cs (fv_file_clusters v ei)
+  (let cs (fv_file_marks v ei)
     (commit_some (unheld f vi ei true) vi (fv_truncate v ei) cs (one ei))))
 
 (def opened_write ((c Committed) (pid int) (vi int) (ei VolRef) (m int)) Answered
@@ -965,7 +968,7 @@
       (match (write_spans (vol_store f vi) v2 (fs_start f vi) spans b i fresh at size)
         ((PutNot s2 why) (word (unheld (with_vol_store f vi s2) vi ei false) -5))
         ((Put s2)
-          (let f2 (pending_more (with_vol (unheld (with_vol_store f vi s2) vi ei false) vi v2) h marked
+          (let f2 (pending_more (with_vol (unheld (with_vol_store f vi s2) vi ei false) vi v2) h vi marked
                                 (if same (nil VolRef) (one ei)))
             (word (.handles f2 (map_put (.handles f2) h (Handle p vi ei (add at n) mode (HeldPlace (fv_spans_end v2 spans at n)))))
                   n))))))))
@@ -1145,7 +1148,7 @@
     ((FoundAt vi r e)
       (if (if (is_dir_entry e) (not (fv_dir_empty (fs_vol f vi) (dir_first e))) (is_open f vi r))
           (word f -4)
-          (match (commit_some f vi (fv_remove (fs_vol f vi) r) (fv_file_clusters (fs_vol f vi) r) (one r))
+          (match (commit_some f vi (fv_remove (fs_vol f vi) r) (fv_file_marks (fs_vol f vi) r) (one r))
             ((CommitFailed f2) (word f2 -5))
             ((Committed f2) (word f2 0)))))))
 
@@ -1261,6 +1264,70 @@
         (match (commit f vi (fv_format (fs_vol f vi)))
           ((CommitFailed f2) (word f2 -5))
           ((Committed f2) (word f2 0))))))
+
+; upgrade VOLUME: a volume of L0FS's version 2 made one of version 3 in
+; place, its files kept, filling its partition (vol_upgraded): 0; -3 if
+; it is not fs's; -5 and why for FAT32, or one of version 3 already, or
+; if the disk cannot be written; -4 while a file on it is open, since a
+; handle names its entry by a directory's cluster, which changes; -6 and
+; why if there is no room for the new table. The system volume may be: it
+; stays mounted, and no name on it changes.
+(def do_upgrade ((f Fs) (path (list int))) Answered
+  (let vi (volume_at f path)
+    (if (lt vi 0) (word f -3)
+        (is_open_on f vi) (Answered f -4 "a file on it is open")
+        (match (part_sectors (vol_store f vi) (fs_uuid f vi))
+          ((PartSectors s count)
+            (let v (fs_vol f vi)
+              (match (fv_upgraded v count)
+                ((VolUpNot why) (Answered (with_vol_store f vi s) (if (fv_is_old v) -6 -5) why))
+                ((VolUp w) (upgrade_written (with_vol_store f vi s) vi w)))))))))
+
+; Volume vi upgraded to w, written so that a crash at any time leaves it
+; whole, of one version or the other: its new table and directories
+; first, all in clusters the old has free, then the disk flushed, then
+; the superblock, which makes it w, and the disk flushed again.
+(def upgrade_written ((f Fs) (vi int) (w Vol)) Answered
+  (let (start (fs_start f vi) label (fv_label (fs_vol f vi)))
+    (match (flushed_after (write_pieces_at (vol_store f vi) start (fv_as_pieces (vol_body_pieces w) (nil FatPiece))))
+      ((PutNot s2 why) (Answered (with_vol_store f vi s2) -5 why))
+      ((Put s2)
+        (match (flushed_after (write_pieces_at s2 start (fv_label_pieces (FvL0 w))))
+          ((PutNot s3 why) (upgrade_unsure (with_vol_store f vi s3) vi w why))
+          ((Put s3)
+            (let i (info_as "fs" (append "/Volumes/" (append label " is L0FS version 3 now")))
+              (word (with_vol (with_vol_store f vi s3) vi (FvL0 w)) 0))))))))
+
+; The upgrade of volume vi to w failed for why as its superblock was
+; written, so it is served as the disk now says it is, and -5 answered.
+(def upgrade_unsure ((f Fs) (vi int) (w Vol) (why (list int))) Answered
+  (match (store_read (vol_store f vi) (fs_start f vi) 1)
+    ((GotNot s2 why2) (Answered (with_vol_store f vi s2) -5 why))
+    ((Got s2 b)
+      (let f2 (with_vol_store f vi s2)
+        (match (vol_super_of b)
+          ((VolNotSuper why2) (Answered f2 -5 why))
+          ((VolSuper label l) (Answered (if (eq l (.layout_of w)) (with_vol f2 vi (FvL0 w)) f2) -5 why)))))))
+
+; The store s, and how many sectors a partition of its disk is; 0 if it
+; is not found, as on a store with no table.
+(data PartSectors (PartSectors Store int))
+
+; The sectors of the partition whose UUID is uid, as text, in the GPT or
+; the MBR of the disk whose store is s.
+(def part_sectors ((s Store) (uid (list int))) PartSectors
+  (match (uuid_of_text uid)
+    ((None) (PartSectors s 0))
+    ((Some u)
+      (match (read_table s)
+        ((BadTable s2 why) (PartSectors s2 0))
+        ((Table s2 d)
+          (PartSectors s2 (match (gpt_part_of (.parts d) u) ((None) 0) ((Some p) (.sectors p)))))
+        ((NoTable s2 why)
+          (match (read_mbr s2)
+            ((MbrHasNot s3) (PartSectors s3 0))
+            ((MbrHas s3 m)
+              (PartSectors s3 (match (mbr_part_of (.parts m) (.sig m) u) ((None) 0) ((Some p) (.sectors p)))))))))))
 
 ; unmount VOLUME: the volume no longer served, and /Volumes/LABEL no
 ; volume, until a rescan finds it again: -3 if it is not fs's, -4 while
@@ -1956,8 +2023,8 @@
   (and (not (is_empty argv)) (eq (head argv) "ram")))
 
 ; The megabytes the RAM file system is, the second argument, 32 unless
-; it gives a number from 1 to 255, a volume holding at most 65534
-; clusters of 4 KB.
+; it gives a number from 1 to 255, as all of it is in fs's own heap, of
+; 384 MB.
 (def ram_megabytes ((argv (list (list int)))) int
   (if (and (gt (length argv) 1) (is_number (nth argv 1)))
       (max 1 (min 255 (int_prefix (nth argv 1) 0)))
@@ -1981,7 +2048,7 @@
     (if (not (vol_layout_ok l))
         (complain "the RAM file system is too small")
         (let (v (vol_new (ram_label) l) tport (port_new))
-          (match (store_write_all (StoreRam ((MapEmpty int bytes)) sectors tport) 0 (vol_meta v))
+          (match (write_pieces_at (StoreRam ((MapEmpty int bytes)) sectors tport) 0 (fv_all_pieces (FvL0 v)))
             ((PutNot s why) (complain why))
             ((Put s) (ram_mounted s (FsVol 0 0 (ram_uuid) (FvL0 v)) tport)))))))
 
@@ -2082,17 +2149,28 @@
 ; load_vols's rest, for the partition at start, u, of count sectors,
 ; whose superblock says label and l: its metadata and directories read.
 (def load_meta ((s Store) (di int) (parts (list GptPart)) (acc (list FsVol)) (start int) (u (list int)) (count int) (label (list int)) (l VolLayout)) Loaded
-  (if (gt (match l ((VolLayout n c t d) n)) count)
+  (if (gt (.n l) count)
       (load_vols s di parts (cons_not acc start "a volume larger than its partition"))
-      (match (store_read_all s start (vol_meta_sectors l))
-        ((GotNot s2 why) (load_vols s2 di parts (cons_not acc start why)))
-        ((Got s2 bs)
-          (match (vol_base label l bs)
+      (match (load_table s (add start (.table_at l)) (vol_blank label l) 0)
+        ((DirsNot s2 why) (load_vols s2 di parts (cons_not acc start why)))
+        ((Dirs s2 b)
+          (match (vol_checked b)
             ((VolBad why) (load_vols s2 di parts (cons_not acc start why)))
             ((VolGot v)
               (match (load_dirs s2 start v (cons (vol_root v) (nil int)))
                 ((DirsNot s3 why) (load_vols s3 di parts (cons_not acc start why)))
                 ((Dirs s3 v2) (load_vols s3 di parts (cons (FsVol di start u (FvL0 v2)) acc))))))))))
+
+; v with its table read, at sector at of the store, from the table's
+; sector i on: store_chunk's sectors at a time, whole chunks of marks, so
+; that a large volume's table is never held as bytes too.
+(def load_table ((s Store) (at int) (v Vol) (i int)) Dirs
+  (let (l (.layout_of v) left (sub (.table_sectors l) i) k (div i (vol_chunk_sectors l)))
+    (if (le left 0)
+        (Dirs s v)
+        (match (store_read s (add at i) (min left (store_chunk)))
+          ((GotNot s2 why) (DirsNot s2 why))
+          ((Got s2 b) (load_table s2 at (vol_load_table v k b 0) (add i (store_chunk))))))))
 
 ; ----------------------------------------------------------------- FAT32
 
@@ -2199,7 +2277,8 @@
         ((GotNot s2 why) (GotNot s2 why))
         ((Got s2 bs) (read_fat_clusters s2 start g (tail cs) (cons bs acc))))))
 
-; A volume with every directory read, or why not, and the store after.
+; A volume with its table, or every directory, read, or why not, and the
+; store after.
 (data Dirs (Dirs Store Vol) (DirsNot Store (list int)))
 
 ; v, its partition from start, with the directories from dcs on read
@@ -2207,21 +2286,21 @@
 (def load_dirs ((s Store) (start int) (v Vol) (dcs (list int))) Dirs
   (if (is_empty dcs)
       (Dirs s v)
-      (match (read_clusters s start (vol_dir_clusters v (head dcs)) (nil bytes))
+      (match (read_clusters s start (.layout_of v) (vol_dir_clusters v (head dcs)) (nil bytes))
         ((GotNot s2 why) (DirsNot s2 why))
         ((Got s2 bs)
           (match (vol_add_dir v (head dcs) bs)
             ((VolBad why) (DirsNot s2 why))
             ((VolGot v2) (load_dirs s2 start v2 (append (vol_subdirs v2 (head dcs)) (tail dcs)))))))))
 
-; The clusters cs of the partition from start, in order, after acc,
-; reversed, joined once.
-(def read_clusters ((s Store) (start int) (cs (list int)) (acc (list bytes))) Got
+; The clusters cs of the partition from start, its volume laid out as l,
+; in order, after acc, reversed, joined once.
+(def read_clusters ((s Store) (start int) (l VolLayout) (cs (list int)) (acc (list bytes))) Got
   (if (is_empty cs)
       (Got s (bytes_concat (rev acc)))
-      (match (store_read s (vol_cluster_sector start (head cs)) (vol_cluster_sectors))
+      (match (store_read s (vol_cluster_sector l start (head cs)) (.spc l))
         ((GotNot s2 why) (GotNot s2 why))
-        ((Got s2 bs) (read_clusters s2 start (tail cs) (cons bs acc))))))
+        ((Got s2 bs) (read_clusters s2 start l (tail cs) (cons bs acc))))))
 
 ; acc, having said why the partition at start is not served.
 (def cons_not ((acc (list FsVol)) (start int) (why (list int))) (list FsVol)
