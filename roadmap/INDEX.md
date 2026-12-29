@@ -51,6 +51,8 @@ move independently, so several can be active at once.
 | [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | active | 3/4 | – | sound.md, display.md, pi5.md |
 | [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | idea | – | 0078 (met) | display.md, slideshow.md, programs.md, pi5.md |
 | [0080](0080-card-of-several-systems.md) A Pi 5 card of several systems, and the way back between them | Pi 5 | ready | 0/4 | – | pi5.md, slideshow.md, programs.md, testing.md |
+| [0087](0087-ssh-server.md) An SSH server: a shell on the board from another machine | Network | active | 6/7 | 0071's libraries (met) | network.md, programs.md, pi5.md, testing.md |
+| [0088](0088-shows-over-the-network.md) Shows sent to a Pi 5 over the network | Pi 5 | blocked | 0/5 | 0087 | slideshow.md, network.md, programs.md, pi5.md, testing.md |
 
 ## Ready
 
@@ -104,6 +106,12 @@ own mode, is active: `hvs` turns the clocks on itself, and a Pi 5 on a
 Pi OS, is ready: first a reader of the card's `autoboot.txt` and
 `tryboot.txt`, so that `showoff`'s menu offers the way back only where
 there is one.
+[0087](0087-ssh-server.md), an SSH server, is active: `/sbin/sshd`
+gives OpenSSH's `ssh` a shell or a command on QEMU (the e2e case
+`sshd`), and the Pi 5's desktop and slideshow start it; next, a
+slideshow card reached from a laptop.
+[0088](0088-shows-over-the-network.md), shows sent to a Pi 5 over the
+network, waits for it.
 Every other goal left is an `idea`, without steps. On the display,
 [0050](0050-hvs-crowded-lines.md) (crowded lines and the whole-screen
 flash at 4K) follows from 0038's runs.
@@ -156,6 +164,8 @@ graph LR
   0083 --> 0084[0084 slideshow clips]
   0082[0082 faster card reads] --> 0084
   0074 --> 0084
+  0071[0071 ssh client] --> 0087[0087 ssh server]
+  0087 --> 0088[0088 shows over the network]
 ```
 
 ## Done

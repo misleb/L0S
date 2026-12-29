@@ -602,6 +602,12 @@ Ctrl-C as a person would:
   300000 bytes, over four times a connection's 64 KB ring, and closes its
   end, and send them back, which that client checks; and `net tcp` show
   no connection is left.
+- `sshd`, with a forward from a port of the host's loopback to port 22
+  of the board, has [the host's OpenSSH `ssh`](../tests/e2e/sshd/peer.sh)
+  log in to `sshd` by the ssh case's user key, against the host key
+  staged in the case's `/etc/ssh`: a command's output, `exit 3`'s
+  status, a shell on a pty to which a line is typed, another key
+  refused, and `reboot`, from a session, ends the boot.
 
 `files` reads the initramfs through `cat`. `virtio-gpu_nodev`,
 `virtio-blk_nodev` and `virtio-net_nodev` start a driver with no `dev`

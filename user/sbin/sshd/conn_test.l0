@@ -1,0 +1,194 @@
+; conn_test.l0 -- tests of conn.l0: ssh.l0's client run against one
+; connection, every byte each sends handed to the other, the client's
+; host key accepted when it is told: the login, a shell with a pty, what
+; is typed echoed and made a line, the process's output with CR LF, a
+; command without a pty, the exit, and the end.
+
+; Bytes b repeated n times.
+(def cn_bytes ((b int) (n int)) bytes (bytes_from_list (rsa_repeat b n (nil int))))
+
+; The host key, seed 0x44; the user's, seed 0x77.
+(def cn_key ((b int)) SshKey
+  (let seed (cn_bytes b 32)
+    (SshKey seed (ed25519_public seed) "test")))
+
+; A client and a connection after talking: what the client was told, a
+; line an event, and what the connection asked sshd to do, as words.
+(data Pair (Pair (s Ssh) (k Conn) (cev (list int)) (acts (list int))))
+
+; A client's event as a word.
+(def cn_word ((e SshEvent)) (list int)
+  (match e
+    ((SshHostKey b) "hostkey")
+    ((SshReady) "ready")
+    ((SshBanner t) "banner")
+    ((SshAuthOk) "auth-ok")
+    ((SshAuthFailed ms partial) "auth-failed")
+    ((SshAuthPrompts n i ps) "prompts")
+    ((SshOpened) "opened")
+    ((SshOpenFailed why) "open-failed")
+    ((SshRequestOk) "request-ok")
+    ((SshRequestFailed) "request-failed")
+    ((SshData b) (append "data:" (bytes_to_list b)))
+    ((SshStderr b) "stderr")
+    ((SshEof) "eof")
+    ((SshExitStatus n) (append "exit:" (digits n)))
+    ((SshExitSignal g) "signal")
+    ((SshChanClosed) "closed")
+    ((SshGone why) (append "gone:" why))))
+
+; The events es as lines, after acc.
+(def cn_lines ((es (list SshEvent)) (acc (list int))) (list int)
+  (if (is_empty es) acc (cn_lines (tail es) (append acc (append (cn_word (head es)) "\n")))))
+
+; Whether es tells a host key.
+(def cn_hostkey ((es (list SshEvent))) bool
+  (if (is_empty es) false (or (eq (cn_word (head es)) "hostkey") (cn_hostkey (tail es)))))
+
+; What acts send, joined; and the rest as words, a space after each.
+(def cn_sent ((acts (list ConnAct)) (acc (list bytes))) bytes
+  (if (is_empty acts)
+      (bytes_concat (rev acc))
+      (match (head acts)
+        ((ActSend b) (cn_sent (tail acts) (cons b acc)))
+        ((ActStart a) (cn_sent (tail acts) acc))
+        ((ActKill) (cn_sent (tail acts) acc))
+        ((ActFinish) (cn_sent (tail acts) acc)))))
+(def cn_did ((acts (list ConnAct)) (acc (list int))) (list int)
+  (if (is_empty acts)
+      acc
+      (cn_did (tail acts)
+        (append acc
+          (match (head acts)
+            ((ActSend b) "")
+            ((ActStart a) (append "start:" (append (join_with "," a) " ")))
+            ((ActKill) "kill ")
+            ((ActFinish) "finish "))))))
+
+; The two talking from the client's bytes tc, until neither sends, at
+; most n rounds; the host key accepted when told.
+(def cn_talk ((v Pair) (tc bytes) (n int)) Pair
+  (if (or (eq n 0) (eq (bytes_len tc) 0))
+      v
+      (let (st (conn_bytes (.k v) tc 0 (bytes_len tc))
+            back (cn_sent (.acts st) (nil bytes))
+            c (ssh_more (.s v) back 0 (bytes_len back))
+            a (if (cn_hostkey (.events c)) (ssh_host_accept (.s c)) (ssh_out (.s c)))
+            v1 (Pair (.s a) (.k st)
+                     (cn_lines (.events a) (cn_lines (.events c) (.cev v)))
+                     (cn_did (.acts st) (.acts v))))
+        (cn_talk v1 (bytes_concat (append (.send c) (.send a))) (sub n 1)))))
+
+; v after the client's step o, its events and what it sends.
+(def cn_then ((v Pair) (o SshOut)) Pair
+  (cn_talk (Pair (.s o) (.k v) (cn_lines (.events o) (.cev v)) (.acts v)) (bytes_concat (.send o)) 20))
+
+; v with what it told and did so far forgotten.
+(def cn_fresh ((v Pair)) Pair (Pair (.s v) (.k v) "" ""))
+
+; Up and logged in by the user's key: the transport begun on both sides,
+; the server's first bytes given the client.
+(def cn_logged () Pair
+  (let (d (sshd_start (cn_key 68) (cn_bytes 85 32) (cn_bytes 102 16))
+        k (conn_new 1 ((None TcpRx)) (.d d) (cons (ssh_key_blob (cn_key 119)) (nil bytes)) 5 "ssh1")
+        c0 (ssh_start (cn_bytes 17 32) (cn_bytes 34 16))
+        sb (bytes_concat (.send d))
+        c1 (ssh_more (.s c0) sb 0 (bytes_len sb))
+        up (cn_talk (Pair (.s c1) k "" "") (bytes_concat (append (.send c0) (.send c1))) 20))
+    (cn_fresh (cn_then up (ssh_auth_key (.s up) "me" (cn_key 119))))))
+
+; Logged in, a session opened, a pty if pty, then a shell or cmd.
+(def cn_session ((pty bool) (cmd (list int))) Pair
+  (let (l (cn_logged)
+        op (cn_then l (ssh_open_session (.s l)))
+        t (if pty (ssh_chan_pty (.s op) "xterm" 80 24) (ssh_out (.s op)))
+        go (if (is_empty cmd) (ssh_chan_shell (.s t)) (ssh_chan_exec (.s t) cmd)))
+    (cn_then op (SshOut (.s go) (append (.send t) (.send go)) (nil SshEvent)))))
+
+; ------------------------------------------------------------- the login
+
+; The user is in, and nothing is started yet.
+(def test_conn_login () int
+  (let v (cn_logged)
+    (add (check_bool "in" (.in (.k v)) true)
+         (check_str "did" (.acts v) ""))))
+
+; ------------------------------------------------------------- a shell
+
+; A shell: sh started on the connection's terminal, by its name.
+(def test_conn_shell () int
+  (let v (cn_session true "")
+    (add (check_str "client" (.cev v) "opened\nrequest-ok\n")
+         (check_str "did" (.acts v) "start:ssh1 "))))
+
+; Typed with a pty: echoed back, the Enter key's CR echoed as CR LF, and
+; the line made for the process to read.
+(def test_conn_typed () int
+  (let (v (cn_fresh (cn_session true ""))
+        t (cn_then v (ssh_chan_send (.s v) (bytes_from_list "ls\r") 0 3)))
+    (add (check_str "echo" (.cev t) "data:ls\r\n\n")
+         (check_int "lines" (cn_lines_ready (.con (.k t))) 1))))
+
+; How many lines a console has finished.
+(def cn_lines_ready ((c Console)) int
+  (match (.lines c) ((Queue front back) (add (length front) (length back)))))
+
+; The process's output with a pty: each newline CR LF.
+(def test_conn_output_pty () int
+  (let (v (cn_fresh (cn_session true ""))
+        st (conn_output (.k v) (bytes_from_list "a\nb\n") 0 4)
+        back (cn_sent (.acts st) (nil bytes))
+        c (ssh_more (.s v) back 0 (bytes_len back)))
+    (check_str "client" (cn_lines (.events c) "") "data:a\r\nb\r\n\n")))
+
+; ------------------------------------------------------------- a command
+
+; A command: sh -c CMD started; typed input not echoed, output as it is.
+(def test_conn_exec () int
+  (let (v (cn_session false "ls /")
+        t (cn_then (cn_fresh v) (ssh_chan_send (.s v) (bytes_from_list "x\n") 0 2))
+        st (conn_output (.k t) (bytes_from_list "a\n") 0 2)
+        back (cn_sent (.acts st) (nil bytes))
+        c (ssh_more (.s t) back 0 (bytes_len back)))
+    (add (check_str "did" (.acts v) "start:-c,ls / ")
+         (add (check_str "no echo" (.cev t) "")
+              (check_str "output" (cn_lines (.events c) "") "data:a\n\n")))))
+
+; ------------------------------------------------------------- the end
+
+; The process exits 3: the client told its status, EOF and the close; it
+; closes back, and the connection ends, finished.
+(def test_conn_exit () int
+  (let (v (cn_fresh (cn_session false "false"))
+        k (conn_started (.k v) 42)
+        st (conn_exit k 3)
+        back (cn_sent (.acts st) (nil bytes))
+        c (ssh_more (.s v) back 0 (bytes_len back))
+        cb (bytes_concat (.send c))
+        end (conn_bytes (.k st) cb 0 (bytes_len cb)))
+    (add (check_str "client" (cn_lines (.events c) "") "eof\nexit:3\nclosed\n")
+         (add (check_str "did" (cn_did (.acts end) "") "finish ")
+              (check_bool "ended" (.ended (.k end)) true)))))
+
+; The client going while its process runs: the process ended, the
+; connection finished.
+(def test_conn_client_gone () int
+  (let (v (cn_fresh (cn_session true ""))
+        k (conn_started (.k v) 42)
+        st (conn_done (conn_end (conn_step k))))
+    (check_str "did" (cn_did (.acts st) "") "kill finish ")))
+
+; A shell that cannot start: said, and status 127.
+(def test_conn_unstarted () int
+  (let (v (cn_fresh (cn_session true ""))
+        st (conn_unstarted (.k v))
+        back (cn_sent (.acts st) (nil bytes))
+        c (ssh_more (.s v) back 0 (bytes_len back)))
+    (check_str "client" (cn_lines (.events c) "") "data:sshd: cannot start /bin/sh\r\n\neof\nexit:127\nclosed\n")))
+
+; ------------------------------------------------------------- CR LF
+
+(def test_conn_crlf () int
+  (let b (bytes_from_list "\nab\n\ncd")
+    (add (check_str "all" (bytes_to_list (conn_crlf b 0 (bytes_len b))) "\r\nab\r\n\r\ncd")
+         (check_str "part" (bytes_to_list (conn_crlf b 1 4)) "ab\r\n"))))

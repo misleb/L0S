@@ -95,9 +95,11 @@
 #                    API=https://HOST, PROXY names the proxy for install
 #                    --net and backups, with its token as proxy-token;
 #                    put the API's key in build/agent-etc/token
-#   make ssh-etc KEY=PATH [KNOWN=PATH]  build/ssh-etc: an Ed25519 key with
-#                    no passphrase, and known_hosts if given, which the
-#                    demo's and the Pi 5's initramfs then take as /etc/ssh
+#   make ssh-etc [KEY=PATH] [KNOWN=PATH] [AUTHORIZED=PATH]  build/ssh-etc:
+#                    an Ed25519 key with no passphrase, known_hosts, and
+#                    authorized_keys, the public keys sshd lets in, each
+#                    if given, which the demo's and the Pi 5's initramfs
+#                    then take as /etc/ssh
 #   make graph       graphify-out/ rebuilt from the code as it is: the L0
 #                    sources (tools/graphify-l0), scripts and Python, the
 #                    docs' nodes kept; once /graphify has built it
@@ -318,6 +320,10 @@ ED25519 := user/lib/crypto/ed25519.l0
 SSHKEY  := $(SSHWIRE) $(BASE64) $(SHA256) $(SHA512) $(SIGS) $(X25519) $(ED25519) user/lib/crypto/sshkey.l0
 SSHPROTO := $(SSHKEY) $(CHACHA) $(AESGCM) user/lib/proto/ssh.l0 user/lib/proto/sshconn.l0
 SSH     := $(INETLIB) $(SSHPROTO) user/lib/proto/sshc.l0
+# SSH 2's server: its transport, the server's side of ssh.l0's exchange,
+# its users' authentication by key, and the session channel
+# (roadmap 0087).
+SSHD_PROTO := $(SSHPROTO) user/lib/proto/sshd.l0 user/lib/proto/sshdauth.l0 user/lib/proto/sshdchan.l0
 # A model's API, Anthropic's Messages API through the host's proxy: its
 # configuration, a request's bytes and its streamed events.
 MODELLIB := $(HTTP) $(JSON) $(SSE) user/lib/proto/model.l0
@@ -450,6 +456,7 @@ LIBS_net        := $(INETLIB)
 LIBS_tftp       := $(INETLIB)
 LIBS_http       := $(HTTP) $(JSON) $(SSE)
 LIBS_ssh        := $(SSH)
+LIBS_sshd       := $(INETLIB) $(SSHD_PROTO) $(TTY) $(PATHS)
 LIBS_scp        := $(SSH)
 LIBS_ntp        := $(INETLIB) $(CLOCK) $(NTPLIB)
 LIBS_ask        := $(MODELLIB)
@@ -763,6 +770,9 @@ $(call l0_test,$(BASE) $(BIGNUM) $(SSHWIRE) user/lib/format/sshwire_test.l0)
 $(call l0_test,$(BASE) $(SSHKEY) user/lib/crypto/sshkey_test.l0)
 $(call l0_test,$(BASE) $(SSHPROTO) user/lib/proto/ssh_test.l0)
 $(call l0_test,$(BASE) $(SSHPROTO) user/lib/proto/sshconn_test.l0)
+$(call l0_test,$(BASE) $(SSHD_PROTO) user/lib/proto/sshd_test.l0)
+$(call l0_test,$(BASE) $(SSHD_PROTO) user/lib/proto/sshdauth_test.l0)
+$(call l0_test,$(BASE) $(SSHD_PROTO) user/lib/proto/sshdchan_test.l0)
 $(call l0_test,$(ULIB) $(RELEASE) user/lib/sys/release_test.l0)
 $(call l0_test,$(BASE) $(SHA256) $(PIEEPROMLIB) user/lib/format/pieeprom_test.l0)
 $(call l0_test,$(ULIB) $(CLOCK) $(SHA256) $(BOOTLOADER) user/lib/sys/bootloader_test.l0)
@@ -1104,22 +1114,28 @@ stage_agent = if [ -d $(AGENT_ETC) ]; then mkdir -p $(1)/agent && cp $(AGENT_ETC
 
 # SSH's etc for a board: build/ssh-etc/id_ed25519, the private key KEY
 # names, which must be an Ed25519 key with no passphrase, the one kind
-# ssh reads (ssh-keygen -y checks it); and known_hosts from KNOWN, if it
+# ssh reads (ssh-keygen -y checks it); known_hosts from KNOWN, if it
 # names a file, whose lines must not be hashed (ssh-keyscan HOST makes
-# such lines). While it is there, the demo's initramfs and the Pi 5's
-# take it as /etc/ssh (stage_ssh), and install carries it onto a system
-# volume with the rest of /etc; a release (mkrelease) leaves the key
-# out. rm -rf build/ssh-etc leaves it out again.
+# such lines); and authorized_keys from AUTHORIZED, public keys a line
+# each, as ~/.ssh/id_ed25519.pub, which the board's sshd lets in (its
+# Ed25519 lines, without options). KEY or AUTHORIZED, or both. While it
+# is there, the demo's initramfs and the Pi 5's take it as /etc/ssh
+# (stage_ssh), and install carries it onto a system volume with the rest
+# of /etc; a release (mkrelease) leaves the key and authorized_keys out.
+# rm -rf build/ssh-etc leaves it out again.
 SSH_ETC := $(BUILD)/ssh-etc
 ssh-etc:
-	@test -n "$(KEY)" || { echo 'make ssh-etc: KEY=PATH names an Ed25519 private key with no passphrase, such as KEY=~/.ssh/l0s_pi5'; exit 1; }
-	@ssh-keygen -y -P '' -f $(KEY) 2> /dev/null | grep -q '^ssh-ed25519 ' \
+	@test -n "$(KEY)$(AUTHORIZED)" || { echo 'make ssh-etc: KEY=PATH names an Ed25519 private key with no passphrase, such as KEY=~/.ssh/l0s_pi5, for ssh; AUTHORIZED=PATH the public keys sshd lets in, such as AUTHORIZED=~/.ssh/id_ed25519.pub'; exit 1; }
+	@test -z "$(KEY)" || ssh-keygen -y -P '' -f $(KEY) 2> /dev/null | grep -q '^ssh-ed25519 ' \
 	  || { echo 'make ssh-etc: $(KEY) is not an Ed25519 key without a passphrase, the one kind ssh reads (ssh-keygen -t ed25519 -N "" makes one)'; exit 1; }
 	@test -z "$(KNOWN)" || test -f $(KNOWN) || { echo 'make ssh-etc: KNOWN=$(KNOWN): no such file'; exit 1; }
+	@test -z "$(AUTHORIZED)" || grep -q '^ssh-ed25519 ' $(AUTHORIZED) 2> /dev/null \
+	  || { echo 'make ssh-etc: AUTHORIZED=$(AUTHORIZED) holds no ssh-ed25519 line, the one kind sshd lets in'; exit 1; }
 	@rm -rf $(SSH_ETC) && mkdir -p $(SSH_ETC) && chmod 700 $(SSH_ETC)
-	@install -m 600 $(KEY) $(SSH_ETC)/id_ed25519
+	@if [ -n "$(KEY)" ]; then install -m 600 $(KEY) $(SSH_ETC)/id_ed25519; fi
 	@if [ -n "$(KNOWN)" ]; then install -m 644 $(KNOWN) $(SSH_ETC)/known_hosts; fi
-	@echo "make ssh-etc: $(SSH_ETC), the key $$(ssh-keygen -l -f $(SSH_ETC)/id_ed25519 | cut -d' ' -f2)$(if $(KNOWN), and known_hosts); make initramfs or pi5-initramfs takes it as /etc/ssh"
+	@if [ -n "$(AUTHORIZED)" ]; then install -m 644 $(AUTHORIZED) $(SSH_ETC)/authorized_keys; fi
+	@echo "make ssh-etc: $(SSH_ETC)$(if $(KEY),$(comma) the key $$(ssh-keygen -l -f $(SSH_ETC)/id_ed25519 | cut -d' ' -f2))$(if $(KNOWN),$(comma) known_hosts)$(if $(AUTHORIZED),$(comma) authorized_keys, Ed25519 lines: $$(grep -c '^ssh-ed25519 ' $(SSH_ETC)/authorized_keys)); make initramfs or pi5-initramfs takes it as /etc/ssh"
 stage_ssh = if [ -d $(SSH_ETC) ]; then mkdir -p $(1)/ssh && cp $(SSH_ETC)/* $(1)/ssh/; fi
 
 PROXY_LISTEN ?= 127.0.0.1:8765

@@ -1,0 +1,162 @@
+; sshdauth.l0 -- SSH 2's user authentication, the server's side (RFC
+; 4252), pure: the keys an authorized_keys file lets in, and each
+; USERAUTH_REQUEST answered. Only publickey is taken: L0S has no users
+; or passwords, so the key is all that is asked, and any user name goes
+; with it. A key offered without a signature is answered PK_OK if it
+; would be taken; one offered with a signature is taken if the signature
+; is the key's, over the session id and the request (RFC 4252 7), and the
+; user is in. Every other method fails, naming publickey; after
+; sshd_max_auth_tries failures the caller is told to end the connection,
+; as OpenSSH's MaxAuthTries does. Needs sshkey.l0, and sshconn.l0's
+; message numbers.
+
+; Where a connection's authentication stands: the keys let in, as public
+; key blobs; how many requests have failed; and the user, once in.
+(data SshdAuth (SshdAuth (keys (list bytes)) (failures int) (user (list int))))
+
+; What a request decided: go on, the reply sent; in, the success sent;
+; or too many failures, the last failure sent, after which the caller
+; disconnects.
+(data SshdVerdict (SshdGoOn) (SshdIn) (SshdTooMany))
+
+; A request answered: the state after it, the payload to send back, and
+; the verdict.
+(data SshdAuthStep (SshdAuthStep (a SshdAuth) (reply bytes) (verdict SshdVerdict)))
+
+; A request's start: its user, its service, its method, and where the
+; method's own fields begin.
+(data SshdAuthReq (SshdAuthReq (user (list int)) (service (list int)) (method (list int)) (next int)))
+
+; How many failed requests a connection may make, as OpenSSH's default.
+(def sshd_max_auth_tries () int 6)
+
+; The key types an authorized_keys line may name.
+(def sshd_key_types () (list (list int)) (split_spaces "ssh-ed25519 ecdsa-sha2-nistp256 ssh-rsa"))
+
+; PK_OK, which shares its number with keyboard-interactive's request.
+(def ssh_msg_userauth_pk_ok () int 60)
+
+; ------------------------------------------------------------- authorized_keys
+
+; The public key blobs an authorized_keys text lets in, in its order. A
+; line is a key type, its base64 blob and a comment; a blank line, a #
+; comment, a line that does not read, and a line that begins with
+; options (from=, command= and the rest, which sshd does not keep) let
+; nothing in, so that a key meant to be narrowed is never let in whole.
+(def sshd_authorized_keys ((text (list int))) (list bytes)
+  (sshd_authorized_from (lines text) (nil bytes)))
+
+; The blobs of the lines ls on, after the reversed acc.
+(def sshd_authorized_from ((ls (list (list int))) (acc (list bytes))) (list bytes)
+  (if (is_empty ls)
+      (rev acc)
+      (match (sshd_authorized_line (ssh_chomp (head ls)))
+        ((None) (sshd_authorized_from (tail ls) acc))
+        ((Some b) (sshd_authorized_from (tail ls) (cons b acc))))))
+
+; The blob one line lets in, if it lets one in: its first word a key
+; type, its second a blob of that type that reads as a key.
+(def sshd_authorized_line ((l (list int))) (Option bytes)
+  (let ws (split_spaces l)
+    (if (or (lt (length ws) 2) (not (any_eq (head ws) (sshd_key_types))))
+        ((None bytes))
+        (let b64 (bytes_from_list (nth ws 1))
+          (match (base64_decode b64 0 (bytes_len b64))
+            ((None) ((None bytes)))
+            ((Some k)
+              (if (and (eq (ssh_blob_type k) (head ws)) (sshd_pub_reads k)) (Some k) ((None bytes)))))))))
+
+; Whether a blob reads as a public key.
+(def sshd_pub_reads ((b bytes)) bool
+  (match (ssh_pub_of b) ((None) false) ((Some k) true)))
+
+; ------------------------------------------------------------- requests
+
+; A connection's authentication begun, letting in keys.
+(def sshd_auth_new ((keys (list bytes))) SshdAuth (SshdAuth keys 0 ""))
+
+; The failure every refusal sends: publickey may go on, and nothing
+; partly succeeded.
+(def sshd_auth_failure () bytes
+  (ssh_join (cons (ssh_w_byte (ssh_msg_userauth_failure))
+                  (cons (ssh_w_names (split_spaces "publickey")) (cons (ssh_w_bool false) (nil bytes))))))
+
+; a after a request refused: counted if counts (none, which asks only
+; what may go on, is not), and too many once the count reaches the most.
+(def sshd_refused ((a SshdAuth) (counts bool)) SshdAuthStep
+  (let n (if counts (add (.failures a) 1) (.failures a))
+    (SshdAuthStep (.failures a n) (sshd_auth_failure)
+                  (if (ge n (sshd_max_auth_tries)) (SshdTooMany) (SshdGoOn)))))
+
+; The start of the USERAUTH_REQUEST p, if it reads.
+(def sshd_auth_req ((p bytes)) (Option SshdAuthReq)
+  (let n (bytes_len p)
+    (match (ssh_string_at p 1 n)
+      ((None) ((None SshdAuthReq)))
+      ((Some u)
+        (match (ssh_string_at p (.next u) n)
+          ((None) ((None SshdAuthReq)))
+          ((Some s)
+            (match (ssh_string_at p (.next s) n)
+              ((None) ((None SshdAuthReq)))
+              ((Some m)
+                (Some (SshdAuthReq (ssh_field_text p u) (ssh_field_text p s) (ssh_field_text p m) (.next m)))))))))))
+
+; a after the USERAUTH_REQUEST p, on the connection of session id sid.
+(def sshd_auth_step ((a SshdAuth) (sid bytes) (p bytes)) SshdAuthStep
+  (match (sshd_auth_req p)
+    ((None) (sshd_refused a true))
+    ((Some r)
+      (if (not (eq (bytes_get p 0) (ssh_msg_userauth_request))) (sshd_refused a true)
+          (not (eq (.service r) "ssh-connection")) (sshd_refused a true)
+          (eq (.method r) "none") (sshd_refused a false)
+          (eq (.method r) "publickey") (sshd_publickey a sid p r)
+          (sshd_refused a true)))))
+
+; publickey's fields: whether it is signed, the algorithm, the key's
+; blob.
+(def sshd_publickey ((a SshdAuth) (sid bytes) (p bytes) (r SshdAuthReq)) SshdAuthStep
+  (let (n (bytes_len p)
+        i (.next r))
+    (if (ge i n)
+        (sshd_refused a true)
+        (match (ssh_string_at p (add i 1) n)
+          ((None) (sshd_refused a true))
+          ((Some af)
+            (match (ssh_string_at p (.next af) n)
+              ((None) (sshd_refused a true))
+              ((Some bf) (sshd_key_offered a sid p r (eq (bytes_get p i) 1) (ssh_field_text p af) bf))))))))
+
+; A key offered, its blob at bf: refused unless authorized_keys lets it
+; in and alg is one it signs by; else PK_OK, or its signature checked.
+(def sshd_key_offered ((a SshdAuth) (sid bytes) (p bytes) (r SshdAuthReq) (signed bool) (alg (list int)) (bf SshField)) SshdAuthStep
+  (let blob (ssh_field_bytes p bf)
+    (match (ssh_pub_of blob)
+      ((None) (sshd_refused a true))
+      ((Some k)
+        (if (not (and (any_eq blob (.keys a)) (sshd_alg_fits k alg))) (sshd_refused a true)
+            (not signed) (SshdAuthStep a (sshd_pk_ok alg blob) (SshdGoOn))
+            (sshd_signed a sid p r k alg (.next bf)))))))
+
+; Whether a key of k's type signs by alg: RSA by SHA-2 only, as OpenSSH
+; now asks.
+(def sshd_alg_fits ((k SshPub) (alg (list int))) bool
+  (match k
+    ((SshEd25519 pk) (eq alg "ssh-ed25519"))
+    ((SshEcdsa256 q) (eq alg "ecdsa-sha2-nistp256"))
+    ((SshRsa e m) (any_eq alg (split_spaces "rsa-sha2-256 rsa-sha2-512")))))
+
+; PK_OK: the key, by alg, would be taken.
+(def sshd_pk_ok ((alg (list int)) (blob bytes)) bytes
+  (ssh_join (cons (ssh_w_byte (ssh_msg_userauth_pk_ok)) (cons (ssh_w_text alg) (cons (ssh_w_string blob) (nil bytes))))))
+
+; The signature after the blob, which ends at i: in, if it is k's over
+; the session id and the request up to i.
+(def sshd_signed ((a SshdAuth) (sid bytes) (p bytes) (r SshdAuthReq) (k SshPub) (alg (list int)) (i int)) SshdAuthStep
+  (match (ssh_string_at p i (bytes_len p))
+    ((None) (sshd_refused a true))
+    ((Some sf)
+      (let msg (ssh_join (cons (ssh_w_string sid) (cons (bytes_slice p 0 i) (nil bytes))))
+        (if (ssh_sig_ok k alg (ssh_field_bytes p sf) msg)
+            (SshdAuthStep (.user a (.user r)) (ssh_w_byte (ssh_msg_userauth_success)) (SshdIn))
+            (sshd_refused a true))))))

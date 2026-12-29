@@ -476,10 +476,79 @@ An SSH 2 client, in libraries `ssh` and `scp` link (the Makefile's
 |---|---|
 | [sshwire.l0](../user/lib/format/sshwire.l0) | SSH's data types (RFC 4251 5), read in place from bytes (`ssh_string_at`, `ssh_u32_at`, `SshField`) and built as bytes (`ssh_w_*`) |
 | [ed25519.l0](../user/lib/crypto/ed25519.l0) | Ed25519 (RFC 8032): a public key, a signature made and checked, on x25519.l0's field and sha512.l0 |
-| [sshkey.l0](../user/lib/crypto/sshkey.l0) | public key blobs of `ssh-ed25519`, `ecdsa-sha2-nistp256` and `ssh-rsa`, their signatures checked (`ssh_sig_ok`, RSA as `rsa-sha2-256` and `-512`); OpenSSH's private key file read (`ssh_key_of_text`), an Ed25519 key not encrypted; `SHA256:` fingerprints; `known_hosts` read and its lines made |
+| [sshkey.l0](../user/lib/crypto/sshkey.l0) | public key blobs of `ssh-ed25519`, `ecdsa-sha2-nistp256` and `ssh-rsa`, their signatures checked (`ssh_sig_ok`, RSA as `rsa-sha2-256` and `-512`); OpenSSH's private key file read (`ssh_key_of_text`) and written (`ssh_key_text`), an Ed25519 key not encrypted; `SHA256:` fingerprints; `known_hosts` read and its lines made |
 | [ssh.l0](../user/lib/proto/ssh.l0) | the transport (RFC 4253): version lines, the key exchange, keys, packets sealed and opened, as `SshOut`s: the connection after a step, the bytes to send and the `SshEvent`s that happened |
 | [sshconn.l0](../user/lib/proto/sshconn.l0) | the user's authentication (RFC 4252, 4256) and one session channel (RFC 4254) |
 | [sshc.l0](../user/lib/proto/sshc.l0) | the connection over `inet`'s TCP, its ring read, and the login run to its end: the host's key, the methods, the prompts |
+| [sshd.l0](../user/lib/proto/sshd.l0) | the server's side of the transport, as `SshdOut`s: the client's version line and KEXINIT read, the exchange answered and signed by an Ed25519 host key, `ssh-userauth` accepted, and every packet after that handed to the caller (`SshdPacket`); no program links it yet |
+| [sshdauth.l0](../user/lib/proto/sshdauth.l0) | the server's side of the user's authentication: `authorized_keys` read, and each request answered, by `publickey` only |
+| [sshdchan.l0](../user/lib/proto/sshdchan.l0) | the server's side of the session channel: the open, pty-req, shell and exec, data both ways within the windows, and the exit status, EOF and close |
+
+**The server's transport.** `sshd_start KEY SECRET COOKIE` makes the
+version line and a KEXINIT offering `curve25519-sha256`, OpenSSH's
+strict exchange (`kex-strict-s-v00@openssh.com`), an `ssh-ed25519` host
+key and the client's three ciphers (`sshd_start_with` offers fewer);
+`sshd_more d b i j` reads what the client sends, in any pieces. Of each
+list the server takes the first the client names that it offers too;
+the exchange hash has the client's values first, its signature is the
+host key's, and each direction is keyed by its own letters of RFC 4253
+7.2, the server writing with B and D and reading with A and C. A client
+offering `ext-info-c` is told `server-sig-algs`. The strict exchange,
+its KEXINIT first and nothing else until NEWKEYS, holds as for the
+client; a second key exchange ends the connection. Once `ssh-userauth`
+is accepted, the caller is told (`SshdReady`); each packet numbered 50
+and up is then handed on, and answered with `sshd_send_payload`.
+`sshd_test.l0` runs `ssh.l0`'s client against it on the host, with each
+cipher, and its refusals: another SSH, no version line, no cipher in
+common, a packet out of turn, a public key of small order.
+
+**The server's login.** `sshdauth.l0` answers each USERAUTH_REQUEST
+(`sshd_auth_step`), and takes only `publickey`: L0S has no users or
+passwords, so the key is all that is asked and any user name goes with
+it. The keys let in are an `authorized_keys` text's
+(`sshd_authorized_keys`): a line of a key type (`ssh-ed25519`,
+`ecdsa-sha2-nistp256` or `ssh-rsa`), its base64 blob and a comment. A
+line that begins with options (`from=`, `command=` and the rest) lets
+nothing in, since sshd keeps none of them and would let the key in
+whole. A key offered without a signature is answered PK_OK if it would
+be taken; with one, it is taken if the signature is the key's over the
+session id and the request, by its own algorithm (RSA by SHA-2 only).
+`none` is answered with the methods, `publickey`, uncounted; every other
+failure counts, and the sixth tells the caller to end the connection.
+`sshdauth_test.l0` tests these, and `sshd_test.l0` the client's own login
+over the transport, let in and refused.
+
+**The server's session.** `sshdchan.l0` keeps one session channel a
+connection (`sshd_chan_step`), our number for it 0. A second session,
+any other channel type, `env`, a subsystem and every global request
+wanting a reply are refused; `pty-req` is answered success and kept
+(`.pty`), `window-change` taken quietly. A `shell` or an `exec`, the
+first only, is told the caller (`SshdShell`, `SshdExec CMD`), and so is
+the client's data (`SshdInput`), its EOF and its close. The caller's
+output goes with `sshd_chan_write`, as much as the client's window and
+packet size let, the rest held until a WINDOW_ADJUST; our own window of
+2 MB is opened again once half is taken. `sshd_chan_exit STATUS` sends,
+after what is held, EOF, `exit-status` and the close. `sshdchan_test.l0`
+tests each from messages built by hand, and `sshd_test.l0` a shell and a
+command run by L0S's client over the transport.
+
+**The server.** `/sbin/sshd [PORT]` listens on port 22, or PORT, once
+`inet` is up, and says so with its host key's fingerprint and how many
+keys may log in. Its host key is `/etc/ssh/ssh_host_ed25519_key`, an
+OpenSSH private key file; with none it makes one from `random`'s bytes
+and writes it there as `ssh-keygen` would (`ssh_key_text`), or, where it
+cannot, keeps it for this run only, which it warns of. Each connection
+is accepted with 48 bytes of `random`'s for its exchange, reads
+`/etc/ssh/authorized_keys` again, and is a terminal as `tty.l0` says,
+its port registered as `ssh1`, `ssh2` and so on: a shell is `sh NAME` on
+it, a command `sh -c CMD` with it as its terminal, started from `/bin/sh`
+and watched. What is typed is edited into lines by the same editor
+`uart` uses (`tty.l0`'s `Console`); with a pty, as `ssh` asks for a
+login, it is echoed and each newline written goes as CR LF. The
+process's exit ends the session with its status; the connection's end
+ends the process. Its connections' pure part is
+[conn.l0](../user/sbin/sshd/conn.l0), tested by running `ssh.l0`'s client
+against it; the e2e case `sshd` logs in with the host's OpenSSH `ssh`.
 
 **The transport.** `ssh_start secret cookie` makes the version line,
 `SSH-2.0-L0S_1.0`, and the KEXINIT; `ssh_more s b i j` reads what the
@@ -538,15 +607,18 @@ between two packets dropped whole. The password is read with the
 terminal's hidden line, `"s"` (tty.l0). `scp` speaks the scp protocol
 (OpenSSH's `scp -O`) to `scp -t` or `scp -f` on the host.
 
-**A board's key.** `make ssh-etc KEY=PATH [KNOWN=PATH]` stages
-`build/ssh-etc`: the key, refused unless `ssh-keygen -y` reads it as
-Ed25519 with no passphrase, mode 0600, as `id_ed25519`, and
-`known_hosts` from KNOWN if given, whose lines must not be hashed
-(`ssh-keyscan HOST` makes such lines). While it is there, `make
+**A board's key.** `make ssh-etc [KEY=PATH] [KNOWN=PATH]
+[AUTHORIZED=PATH]` stages `build/ssh-etc`: the key, refused unless
+`ssh-keygen -y` reads it as Ed25519 with no passphrase, mode 0600, as
+`id_ed25519`; `known_hosts` from KNOWN, whose lines must not be hashed
+(`ssh-keyscan HOST` makes such lines); and `authorized_keys` from
+AUTHORIZED, refused unless it has an `ssh-ed25519` line, the keys
+`sshd` lets in, as a laptop's `~/.ssh/id_ed25519.pub`. Each only if
+given, and KEY or AUTHORIZED at least. While it is there, `make
 initramfs` and `make pi5-initramfs` put it in the archive as
 `/etc/ssh`, and `install` carries it onto a system volume with the rest
-of `/etc`; `tools/mkrelease` leaves the key out of a release, which the
-proxy serves to any installer. `rm -rf build/ssh-etc` leaves it out
+of `/etc`; `tools/mkrelease` leaves the key and `authorized_keys` out
+of a release, which the proxy serves to any installer. `rm -rf build/ssh-etc` leaves it out
 again. A key can also be copied onto the card's FAT32 boot partition
 from another machine, and named with `-i`, or copied from there to
 `/etc/ssh/id_ed25519` on a `/` that can be written.
@@ -977,6 +1049,22 @@ address and the PHY's ID (0x600d84a2 for this PHY's revision 2):
   go to `ssh` while it runs, even after the remote shell has ended. A
   command gets no input. `scp` copies one file, whole in memory, with
   no `-r` and no times or modes kept. Not constant-time, as TLS.
+- **`sshd` gives a shell or a command, by key, to anyone whose key is
+  listed.** L0S has no users, so every login is the same and its user
+  name is passed over; there are no passwords, no `authorized_keys`
+  options (a line with them lets nothing in), no certificates, and no
+  limit by address. The host key is Ed25519 alone; one it makes on the
+  initramfs, which cannot be written, is new at each start, so a
+  client warns of a changed key. One key exchange, as the client's: a
+  client's second, which OpenSSH asks for after a gigabyte, ends the
+  connection. One session a connection, a shell or a command: no
+  forwarding of ports, X11 or the agent, no `env`, no subsystems, so no
+  SFTP and no `scp` (roadmap 0088). The terminal is of lines, as uart's:
+  a pty's size and modes are passed over, so full-screen programs cannot
+  be used, and a command's input is edited into lines as a shell's is,
+  CR a newline and Ctrl-D on an empty line its end. At most 16
+  connections at once; one more is reset. The authorized keys are read
+  again for each connection, the host key only at the start.
 - **A model's API is the host's, unless reached over TLS.** Through the
   proxy, the key and the TLS are the host's: the board speaks plain HTTP to it over the local network,
   so a board is tied to a host that runs it, and anything on that

@@ -1,0 +1,179 @@
+; conn.l0 -- one of sshd's connections, pure: the transport (sshd.l0),
+; the login (sshdauth.l0), the session (sshdchan.l0), and the terminal
+; sshd serves the session's process, its lines edited by tty.l0's
+; Console as uart's are. What the client sends goes in by conn_bytes;
+; what the process writes, by conn_output; its end, by conn_exit. Each
+; gives the connection after it and what sshd must do (ConnAct): bytes
+; to send the client, a shell or command to start, the process to end,
+; the connection to finish. sshd sends the console's deliveries itself
+; after each step, as uart does, since sending is no pure function's.
+;
+; With a pty, as ssh asks for a login, the client's own terminal is raw:
+; what is typed is echoed here, and each newline the process writes
+; goes as CR LF. Without one (ssh HOST CMD, ssh -T), nothing is echoed
+; and the bytes go as they are.
+
+; A connection: inet's number for it, its ring, the transport, the
+; login, the session, the console, the terminal's port and registered
+; name, the process on it (-1, none), whether the user is in, and
+; whether it has ended, to be forgotten.
+(data Conn
+  (Conn (id int) (rx (Option TcpRx)) (d Sshd) (a SshdAuth) (c SshdChan)
+        (con Console) (term int) (name (list int)) (pid int) (in bool) (ended bool)))
+
+; What sshd must do for a connection: send the client bytes; start
+; /bin/sh with these arguments, on the connection's terminal; end its
+; process; finish the TCP connection, after what was sent.
+(data ConnAct (ActSend bytes) (ActStart (list (list int))) (ActKill) (ActFinish))
+
+; A step: the connection after it, and what to do, in order.
+(data ConnStep (ConnStep (k Conn) (acts (list ConnAct))))
+
+; A connection accepted as id, with its ring rx, its transport begun as
+; d, the keys authorized_keys lets in, and its terminal's port and name.
+(def conn_new ((id int) (rx (Option TcpRx)) (d Sshd) (keys (list bytes)) (term int) (name (list int))) Conn
+  (Conn id rx d (sshd_auth_new keys) (sshd_chan_new) (console_new) term name -1 false false))
+
+; ------------------------------------------------------------- steps
+
+; k with nothing done yet; acts are kept reversed until conn_done.
+(def conn_step ((k Conn)) ConnStep (ConnStep k (nil ConnAct)))
+
+; st with a to do.
+(def conn_do ((st ConnStep) (a ConnAct)) ConnStep
+  (ConnStep (.k st) (cons a (.acts st))))
+
+; st with its acts in order.
+(def conn_done ((st ConnStep)) ConnStep
+  (ConnStep (.k st) (rev (.acts st))))
+
+; st after the transport's step o: its transport o's, and o's bytes to
+; send, if any.
+(def conn_sent ((st ConnStep) (o SshdOut)) ConnStep
+  (let (b (bytes_concat (.send o))
+        st1 (ConnStep (.d (.k st) (.d o)) (.acts st)))
+    (if (eq (bytes_len b) 0) st1 (conn_do st1 (ActSend b)))))
+
+; st with the connection ended: its process ended, if it has one, and
+; the TCP connection finished.
+(def conn_end ((st ConnStep)) ConnStep
+  (let (k (.k st)
+        st1 (if (gt (.pid k) 0) (conn_do st (ActKill)) st))
+    (conn_do (ConnStep (.ended k true) (.acts st1)) (ActFinish))))
+
+; ------------------------------------------------------------- the client
+
+; k after the client's bytes b from i up to j.
+(def conn_bytes ((k Conn) (b bytes) (i int) (j int)) ConnStep
+  (if (.ended k)
+      (conn_step k)
+      (let o (sshd_more (.d k) b i j)
+        (conn_done (conn_events (conn_sent (conn_step k) o) (.events o))))))
+
+; st after the transport's events es.
+(def conn_events ((st ConnStep) (es (list SshdEvent))) ConnStep
+  (if (or (is_empty es) (.ended (.k st)))
+      st
+      (conn_events
+        (match (head es)
+          ((SshdReady) st)
+          ((SshdGone why) (conn_end st))
+          ((SshdPacket p) (if (.in (.k st)) (conn_session st p) (conn_login st p))))
+        (tail es))))
+
+; st after the login's request p: its reply sent; in, the user is; too
+; many failures, the connection ended.
+(def conn_login ((st ConnStep) (p bytes)) ConnStep
+  (let (k (.k st)
+        r (sshd_auth_step (.a k) (.sid (.conn (.d k))) p)
+        st1 (conn_sent (ConnStep (.a k (.a r)) (.acts st)) (sshd_send_payload (.d k) (.reply r))))
+    (match (.verdict r)
+      ((SshdGoOn) st1)
+      ((SshdIn) (ConnStep (.in (.k st1) true) (.acts st1)))
+      ((SshdTooMany) (conn_end (conn_sent st1 (sshd_disconnect (.d (.k st1)) "too many authentication failures")))))))
+
+; st after the session's message p: its replies sent, and what it told
+; done.
+(def conn_session ((st ConnStep) (p bytes)) ConnStep
+  (let (k (.k st)
+        o (sshd_chan_step (.c k) p)
+        st1 (conn_sent (ConnStep (.c k (.c o)) (.acts st)) (sshd_send_all (.d k) (.send o))))
+    (conn_told st1 (.events o))))
+
+; st after the session's events es.
+(def conn_told ((st ConnStep) (es (list SshdChanEvent))) ConnStep
+  (if (or (is_empty es) (.ended (.k st)))
+      st
+      (conn_told
+        (match (head es)
+          ((SshdShell) (conn_do st (ActStart (cons (.name (.k st)) (nil (list int))))))
+          ((SshdExec cmd) (conn_do st (ActStart (cons "-c" (cons cmd (nil (list int)))))))
+          ((SshdInput b) (conn_typed st b 0))
+          ((SshdInputEnd) (ConnStep (.con (.k st) (.ended (.con (.k st)) true)) (.acts st)))
+          ((SshdChanGone) (conn_end (conn_sent st (sshd_disconnect (.d (.k st)) "the session ended")))))
+        (tail es))))
+
+; st after the bytes of b from i typed on the console, and what they
+; echo written back, with a pty.
+(def conn_typed ((st ConnStep) (b bytes) (i int)) ConnStep
+  (let (k (.k st)
+        f (conn_feed (.con k) b i (nil int))
+        st1 (ConnStep (.con k (.console f)) (.acts st)))
+    (if (and (.pty (.c k)) (not (is_empty (.echo f))))
+        (conn_write st1 (bytes_from_list (.echo f)))
+        st1)))
+
+; c after the bytes of b from i, each fed, and their echo, after the
+; reversed acc.
+(def conn_feed ((c Console) (b bytes) (i int) (acc (list int))) Fed
+  (if (ge i (bytes_len b))
+      (Fed c (rev acc))
+      (match (feed c (bytes_get b i))
+        ((Fed c2 e) (conn_feed c2 b (add i 1) (rev_onto e acc))))))
+
+; ------------------------------------------------------------- the process
+
+; st with the bytes b written to the client on the session, each
+; newline as CR LF with a pty.
+(def conn_write ((st ConnStep) (b bytes)) ConnStep
+  (let (k (.k st)
+        out (if (.pty (.c k)) (conn_crlf b 0 (bytes_len b)) b)
+        o (sshd_chan_write (.c k) out 0 (bytes_len out)))
+    (conn_sent (ConnStep (.c k (.c o)) (.acts st)) (sshd_send_all (.d k) (.send o)))))
+
+; k after its process wrote the bytes of b from i up to j.
+(def conn_output ((k Conn) (b bytes) (i int) (j int)) ConnStep
+  (if (.ended k)
+      (conn_step k)
+      (conn_done (conn_write (conn_step k) (bytes_slice b i j)))))
+
+; k with its process pid started on it.
+(def conn_started ((k Conn) (pid int)) Conn (.pid k pid))
+
+; k after its process exited with status: the exit status, EOF and close
+; sent once what is held has gone.
+(def conn_exit ((k Conn) (status int)) ConnStep
+  (if (.ended k)
+      (conn_step k)
+      (let o (sshd_chan_exit (.c k) status)
+        (conn_done (conn_sent (ConnStep (.pid (.c k (.c o)) -1) (nil ConnAct)) (sshd_send_all (.d k) (.send o)))))))
+
+; k's session ended at once, as its shell could not be started: said,
+; and its exit status 127, as a shell gives for a command not found.
+(def conn_unstarted ((k Conn)) ConnStep
+  (let (msg (bytes_from_list "sshd: cannot start /bin/sh\n")
+        said (conn_output k msg 0 (bytes_len msg))
+        st (conn_exit (.k said) 127))
+    (ConnStep (.k st) (append (.acts said) (.acts st)))))
+
+; The bytes of b from i up to j, each newline as CR LF.
+(def conn_crlf ((b bytes) (i int) (j int)) bytes
+  (bytes_concat (conn_crlf_from b i i j (nil bytes))))
+
+; The pieces of b from start, looked through from k, after the reversed
+; acc: a newline ends a piece and is CR LF.
+(def conn_crlf_from ((b bytes) (start int) (k int) (j int) (acc (list bytes))) (list bytes)
+  (if (ge k j) (rev (cons (bytes_slice b start j) acc))
+      (eq (bytes_get b k) 10)
+      (conn_crlf_from b (add k 1) (add k 1) j (cons (bytes_from_list "\r\n") (cons (bytes_slice b start k) acc)))
+      (conn_crlf_from b start (add k 1) j acc)))

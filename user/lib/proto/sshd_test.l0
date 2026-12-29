@@ -1,0 +1,397 @@
+; sshd_test.l0 -- tests of sshd.l0 against ssh.l0's client, and of the
+; login (sshdauth.l0) and session (sshdchan.l0) over it: the two run
+; against each other on the host, every byte each sends handed to the
+; other, the client's host key accepted when it is told. They must agree
+; on the exchange hash, and then carry packets both ways under each
+; cipher. And what the server refuses.
+
+; A client's X25519 secret, 0x11 each byte; its cookie, 0x22; the
+; server's secret, 0x55, its cookie, 0x66; and the host key, the Ed25519
+; key of seed 0x44 each byte.
+(def dv_bytes ((b int) (n int)) bytes (bytes_from_list (rsa_repeat b n (nil int))))
+(def dv_key () SshKey
+  (let seed (dv_bytes 68 32)
+    (SshKey seed (ed25519_public seed) "test")))
+(def dv_server () SshdOut (sshd_start (dv_key) (dv_bytes 85 32) (dv_bytes 102 16)))
+
+; The server, offering only the ciphers given.
+(def dv_server_with ((ciphers (list (list int)))) SshdOut
+  (sshd_start_with (dv_key) (dv_bytes 85 32) (dv_bytes 102 16) ciphers))
+
+; A client begun as ssh_start begins one, but offering only the ciphers
+; named: so that the server can be made to choose each.
+(def dv_client_with ((ciphers (list (list int)))) SshOut
+  (let (ic (dv_kexinit (dv_bytes 34 16) ciphers)
+        secret (dv_bytes 17 32)
+        s (Ssh (ssh_stage_version) (nil int) (nil int) (ssh_empty)
+               ic (ssh_empty) secret (x25519_base secret) false
+               (nil int) (nil int) (nil int)
+               (ssh_empty) (ssh_empty) (ssh_empty) (ssh_empty) (ssh_plain_dir) (ssh_plain_dir)
+               (nil int) -1 0 0 0 0 (ssh_empty) false)
+        line (bytes_from_list (append (ssh_version) "\r\n")))
+    (ssh_done (ssh_put (SshOut s (cons line (nil bytes)) (nil SshEvent)) ic))))
+
+; ssh.l0's KEXINIT with the ciphers given in place of its own.
+(def dv_kexinit ((cookie bytes) (ciphers (list (list int)))) bytes
+  (ssh_join (cons (ssh_w_byte (ssh_msg_kexinit))
+    (cons cookie
+      (cons (ssh_w_names (ssh_kex_offer))
+        (cons (ssh_w_names (ssh_hostkey_algs))
+          (cons (ssh_w_names ciphers)
+            (cons (ssh_w_names ciphers)
+              (cons (ssh_w_names (ssh_mac_algs))
+                (cons (ssh_w_names (ssh_mac_algs))
+                  (cons (ssh_w_names (ssh_comp_algs))
+                    (cons (ssh_w_names (ssh_comp_algs))
+                      (cons (ssh_w_names (nil (list int)))
+                        (cons (ssh_w_names (nil (list int)))
+                          (cons (ssh_w_bool false) (cons (ssh_w_u32 0) (nil bytes)))))))))))))))))
+
+; Both ends after talking: the client, the server, and what each told,
+; as text, a line an event.
+(data Dv (Dv (c Ssh) (d Sshd) (cev (list int)) (dev (list int))))
+
+; A client's event as a word.
+(def dv_cword ((e SshEvent)) (list int)
+  (match e
+    ((SshHostKey b) "hostkey")
+    ((SshReady) "ready")
+    ((SshBanner t) (append "banner:" t))
+    ((SshAuthOk) "auth-ok")
+    ((SshAuthFailed ms partial) (append "auth-failed:" (join_with "," ms)))
+    ((SshAuthPrompts n i ps) "prompts")
+    ((SshOpened) "opened")
+    ((SshOpenFailed why) (append "open-failed:" why))
+    ((SshRequestOk) "request-ok")
+    ((SshRequestFailed) "request-failed")
+    ((SshData b) (append "data:" (bytes_to_list b)))
+    ((SshStderr b) (append "stderr:" (bytes_to_list b)))
+    ((SshEof) "eof")
+    ((SshExitStatus n) (append "exit:" (digits n)))
+    ((SshExitSignal g) (append "signal:" g))
+    ((SshChanClosed) "closed")
+    ((SshGone why) (append "gone:" why))))
+
+; A server's event as a word: a packet as its number and the string
+; after it.
+(def dv_dword ((e SshdEvent)) (list int)
+  (match e
+    ((SshdReady) "ready")
+    ((SshdPacket p) (append "packet:" (append (digits (bytes_get p 0)) (append ":" (dv_string_after p)))))
+    ((SshdGone why) (append "gone:" why))))
+
+; The string after a packet's number, as text, or "?".
+(def dv_string_after ((p bytes)) (list int)
+  (match (ssh_string_at p 1 (bytes_len p))
+    ((None) "?")
+    ((Some f) (ssh_field_text p f))))
+
+; The client's events es as lines, after acc.
+(def dv_clines ((es (list SshEvent)) (acc (list int))) (list int)
+  (if (is_empty es) acc (dv_clines (tail es) (append acc (append (dv_cword (head es)) "\n")))))
+
+; The server's events es as lines, after acc.
+(def dv_dlines ((es (list SshdEvent)) (acc (list int))) (list int)
+  (if (is_empty es) acc (dv_dlines (tail es) (append acc (append (dv_dword (head es)) "\n")))))
+
+; Whether a client's events tell its host key.
+(def dv_hostkey_told ((es (list SshEvent))) bool
+  (if (is_empty es) false
+      (match (head es)
+        ((SshHostKey b) true)
+        ((SshReady) (dv_hostkey_told (tail es)))
+        ((SshBanner t) (dv_hostkey_told (tail es)))
+        ((SshAuthOk) (dv_hostkey_told (tail es)))
+        ((SshAuthFailed ms partial) (dv_hostkey_told (tail es)))
+        ((SshAuthPrompts n i ps) (dv_hostkey_told (tail es)))
+        ((SshOpened) (dv_hostkey_told (tail es)))
+        ((SshOpenFailed why) (dv_hostkey_told (tail es)))
+        ((SshRequestOk) (dv_hostkey_told (tail es)))
+        ((SshRequestFailed) (dv_hostkey_told (tail es)))
+        ((SshData b) (dv_hostkey_told (tail es)))
+        ((SshStderr b) (dv_hostkey_told (tail es)))
+        ((SshEof) (dv_hostkey_told (tail es)))
+        ((SshExitStatus n) (dv_hostkey_told (tail es)))
+        ((SshExitSignal g) (dv_hostkey_told (tail es)))
+        ((SshChanClosed) (dv_hostkey_told (tail es)))
+        ((SshGone why) (dv_hostkey_told (tail es))))))
+
+; The two talking until neither has anything to send: tc the client's
+; bytes not yet given to the server, td the server's not yet given to
+; the client, a whole run at a time, k bytes a call; the client's host
+; key accepted as soon as it is told. At most n rounds.
+(def dv_talk ((v Dv) (tc (list bytes)) (td (list bytes)) (k int) (n int)) Dv
+  (if (or (eq n 0) (and (is_empty tc) (is_empty td)))
+      v
+      (let (cb (bytes_concat tc)
+            db (bytes_concat td)
+            o (dv_feed_server (sshd_out (.d v)) cb 0 k)
+            c (dv_feed_client (ssh_out (.c v)) db 0 k)
+            accepted (if (dv_hostkey_told (.events c)) (ssh_host_accept (.s c)) (ssh_out (.s c)))
+            v1 (Dv (.s accepted) (.d o)
+                   (dv_clines (.events accepted) (dv_clines (.events c) (.cev v)))
+                   (dv_dlines (.events o) (.dev v))))
+        (dv_talk v1 (append (.send c) (.send accepted)) (.send o) k (sub n 1)))))
+
+; The server given b from i, k bytes at a time, its outcome gathered.
+(def dv_feed_server ((o SshdOut) (b bytes) (i int) (k int)) SshdOut
+  (if (ge i (bytes_len b))
+      o
+      (let (j (min (bytes_len b) (add i k))
+            r (sshd_more (.d o) b i j))
+        (dv_feed_server (SshdOut (.d r) (append (.send o) (.send r)) (append (.events o) (.events r))) b j k))))
+
+; The client given b from i, k bytes at a time, its outcome gathered.
+(def dv_feed_client ((o SshOut) (b bytes) (i int) (k int)) SshOut
+  (if (ge i (bytes_len b))
+      o
+      (let (j (min (bytes_len b) (add i k))
+            r (ssh_more (.s o) b i j))
+        (dv_feed_client (SshOut (.s r) (append (.send o) (.send r)) (append (.events o) (.events r))) b j k))))
+
+; A client offering every cipher and a server offering those given,
+; talked until quiet, k bytes at a time.
+(def dv_up ((ciphers (list (list int))) (k int)) Dv
+  (let (c (dv_client_with (ssh_cipher_algs))
+        d (dv_server_with ciphers))
+    (dv_talk (Dv (.s c) (.d d) "" "") (.send c) (.send d) k 40)))
+
+; A userauth request as the client sends one, to see a packet carried.
+(def dv_request () bytes
+  (ssh_join (cons (ssh_w_byte 50) (cons (ssh_w_text "me") (nil bytes)))))
+
+; A banner as the server sends one, to see a packet carried back.
+(def dv_banner () bytes
+  (ssh_join (cons (ssh_w_byte 53) (cons (ssh_w_text "hello from sshd") (cons (ssh_w_text "") (nil bytes))))))
+
+; Up, then the request sent by the client and the banner by the server.
+(def dv_carried ((ciphers (list (list int)))) Dv
+  (let (v (dv_up ciphers 100000)
+        c (ssh_send_payload (.c v) (dv_request))
+        d (sshd_send_payload (.d v) (dv_banner)))
+    (dv_talk (Dv (.s c) (.d d) (.cev v) (.dev v)) (.send c) (.send d) 100000 10)))
+
+; ------------------------------------------------------------- up
+
+; Both up, agreeing on H.
+(def test_sshd_up_chacha () int
+  (let v (dv_up (ssh_cipher_algs) 100000)
+    (add (check_str "client" (.cev v) "hostkey\nready\n")
+         (add (check_str "server" (.dev v) "ready\n")
+              (check_bool "the same H" (eq (.h (.c v)) (.h (.conn (.d v)))) true)))))
+
+; The bytes coming 5 at a time.
+(def test_sshd_up_pieces () int
+  (let v (dv_up (ssh_cipher_algs) 5)
+    (add (check_str "client" (.cev v) "hostkey\nready\n")
+         (check_str "server" (.dev v) "ready\n"))))
+
+; The strict exchange taken, and the server's choices the client's.
+(def test_sshd_strict () int
+  (let s (.conn (.d (dv_up (ssh_cipher_algs) 100000)))
+    (add (check_bool "strict" (.strict s) true)
+         (add (check_str "cipher" (.rcipher s) "chacha20-poly1305@openssh.com")
+              (check_str "host key" (.hostalg s) "ssh-ed25519")))))
+
+; The host key the client was told is the server's.
+(def test_sshd_hostkey () int
+  (let v (dv_up (ssh_cipher_algs) 100000)
+    (check_bool "blob" (eq (.hostkey (.c v)) (ssh_key_blob (dv_key))) true)))
+
+; ------------------------------------------------------------- packets
+
+(def test_sshd_carried_chacha () int
+  (let v (dv_carried (ssh_cipher_algs))
+    (add (check_str "server" (.dev v) "ready\npacket:50:me\n")
+         (check_str "client" (.cev v) "hostkey\nready\nbanner:hello from sshd\n"))))
+
+(def test_sshd_carried_aes256 () int
+  (let v (dv_carried (split_spaces "aes256-gcm@openssh.com"))
+    (add (check_str "cipher" (.wcipher (.conn (.d v))) "aes256-gcm@openssh.com")
+         (add (check_str "server" (.dev v) "ready\npacket:50:me\n")
+              (check_str "client" (.cev v) "hostkey\nready\nbanner:hello from sshd\n")))))
+
+(def test_sshd_carried_aes128 () int
+  (let v (dv_carried (split_spaces "aes128-gcm@openssh.com"))
+    (add (check_str "server" (.dev v) "ready\npacket:50:me\n")
+         (check_str "client" (.cev v) "hostkey\nready\nbanner:hello from sshd\n"))))
+
+; ------------------------------------------------------------- logging in
+
+; The client's key, seed 0x77, and another, seed 0x99.
+(def dv_user_key ((b int)) SshKey
+  (let seed (dv_bytes b 32)
+    (SshKey seed (ed25519_public seed) "me")))
+
+; Up, then the client's login by key k, the server letting in the keys
+; given: the server's packets each answered by sshdauth.l0, and what the
+; client was told after it was ready.
+(def dv_login ((k SshKey) (keys (list bytes))) (list int)
+  (let (v (dv_up (ssh_cipher_algs) 100000)
+        c (ssh_auth_key (.c v) "me" k)
+        o (dv_feed_server (sshd_out (.d v)) (bytes_concat (.send c)) 0 100000)
+        r (dv_answer (.d o) (.events o) (sshd_auth_new keys) (.h (.conn (.d o))))
+        back (dv_feed_client (ssh_out (.s c)) (bytes_concat (.send r)) 0 100000))
+    (dv_clines (.events back) "")))
+
+; The server's answers to the packets es, by authentication a.
+(def dv_answer ((d Sshd) (es (list SshdEvent)) (a SshdAuth) (sid bytes)) SshdOut
+  (if (is_empty es)
+      (sshd_out d)
+      (match (head es)
+        ((SshdPacket p) (sshd_send_payload d (.reply (sshd_auth_step a sid p))))
+        ((SshdReady) (dv_answer d (tail es) a sid))
+        ((SshdGone why) (sshd_out d)))))
+
+; The client's key let in: in.
+(def test_sshd_login () int
+  (check_str "client" (dv_login (dv_user_key 119) (cons (ssh_key_blob (dv_user_key 119)) (nil bytes))) "auth-ok\n"))
+
+; Another key let in: refused, naming publickey.
+(def test_sshd_login_refused () int
+  (check_str "client" (dv_login (dv_user_key 119) (cons (ssh_key_blob (dv_user_key 153)) (nil bytes))) "auth-failed:publickey\n"))
+
+; ------------------------------------------------------------- a session
+
+; A server as sshd will run one: its transport, its login, its channel,
+; and what its channel told, as text.
+(data Srv (Srv (d Sshd) (a SshdAuth) (c SshdChan) (told (list int))))
+
+; A client and a server after a round: what the client was told.
+(data Round (Round (s Ssh) (v Srv) (cev (list int))))
+
+; The client's step o sent to the server, the server's answers to its
+; packets sent back, and the client's events after.
+(def dv_round ((o SshOut) (v Srv)) Round
+  (let (in (dv_feed_server (sshd_out (.d v)) (bytes_concat (.send o)) 0 100000)
+        r (dv_serve (Srv (.d in) (.a v) (.c v) (.told v)) (.events in) (nil bytes))
+        back (dv_feed_client (ssh_out (.s o)) (bytes_concat (.send r)) 0 100000))
+    (Round (.s back) (.v r) (dv_clines (.events back) ""))))
+
+; The server after answering, and the bytes it sends.
+(data DvServed (DvServed (v Srv) (send (list bytes))))
+
+; The server's packets es answered: by the login until the user is in,
+; then by the channel; sent is what it sends, kept reversed.
+(def dv_serve ((v Srv) (es (list SshdEvent)) (sent (list bytes))) DvServed
+  (if (is_empty es)
+      (DvServed v (rev sent))
+      (match (head es)
+        ((SshdPacket p) (dv_serve_packet v p (tail es) sent))
+        ((SshdReady) (dv_serve v (tail es) sent))
+        ((SshdGone why) (DvServed v (rev sent))))))
+
+; One packet p answered.
+(def dv_serve_packet ((v Srv) (p bytes) (es (list SshdEvent)) (sent (list bytes))) DvServed
+  (if (eq (bytes_get p 0) 50)
+      (let (st (sshd_auth_step (.a v) (.h (.conn (.d v))) p)
+            o (sshd_send_payload (.d v) (.reply st)))
+        (dv_serve (Srv (.d o) (.a st) (.c v) (.told v)) es (rev_onto (.send o) sent)))
+      (let (st (sshd_chan_step (.c v) p)
+            o (sshd_send_all (.d v) (.send st)))
+        (dv_serve (Srv (.d o) (.a v) (.c st) (append (.told v) (dv_chan_told (.events st) ""))) es (rev_onto (.send o) sent)))))
+
+; The channel's events as words, after acc.
+(def dv_chan_told ((es (list SshdChanEvent)) (acc (list int))) (list int)
+  (if (is_empty es)
+      acc
+      (dv_chan_told (tail es)
+        (append acc (append (match (head es)
+                              ((SshdShell) "shell")
+                              ((SshdExec cmd) (append "exec:" cmd))
+                              ((SshdInput b) (append "in:" (bytes_to_list b)))
+                              ((SshdInputEnd) "end")
+                              ((SshdChanGone) "gone"))
+                            ";")))))
+
+; Up and logged in by key 0x77: the client, and the server.
+(data Logged (Logged (s Ssh) (v Srv)))
+(def dv_logged () Logged
+  (let (k (dv_user_key 119)
+        up (dv_up (ssh_cipher_algs) 100000)
+        v (Srv (.d up) (sshd_auth_new (cons (ssh_key_blob k) (nil bytes))) (sshd_chan_new) "")
+        r (dv_round (ssh_auth_key (.c up) "me" k) v))
+    (Logged (.s r) (.v r))))
+
+; The server's own output, written then the exit, sent to the client:
+; the client's events.
+(def dv_ends ((s Ssh) (v Srv) (out (list int)) (status int)) (list int)
+  (let (w (sshd_chan_write (.c v) (bytes_from_list out) 0 (length out))
+        x (sshd_chan_exit (.c w) status)
+        o (sshd_send_all (.d v) (append (.send w) (.send x)))
+        back (dv_feed_client (ssh_out s) (bytes_concat (.send o)) 0 100000))
+    (dv_clines (.events back) "")))
+
+; A shell: opened, a pty and the shell asked, a line typed, the line
+; given to the server; the server's answer, its exit status, the EOF and
+; the close come back.
+(def test_sshd_shell () int
+  (let (l (dv_logged)
+        op (dv_round (ssh_open_session (.s l)) (.v l))
+        pty (ssh_chan_pty (.s op) "xterm" 80 24)
+        shell (ssh_chan_shell (.s pty))
+        sh (dv_round (SshOut (.s shell) (append (.send pty) (.send shell)) (nil SshEvent)) (.v op))
+        typed (dv_round (ssh_chan_send (.s sh) (bytes_from_list "echo hi\n") 0 8) (.v sh)))
+    (add (check_str "opened" (append (.cev op) (.cev sh)) "opened\nrequest-ok\n")
+         (add (check_str "server" (.told (.v typed)) "shell;in:echo hi\n;")
+              (check_str "end" (dv_ends (.s typed) (.v typed) "hi\n" 0) "data:hi\n\neof\nexit:0\nclosed\n")))))
+
+; A command: exec told, its status 3 back.
+(def test_sshd_exec () int
+  (let (l (dv_logged)
+        op (dv_round (ssh_open_session (.s l)) (.v l))
+        ex (dv_round (ssh_chan_exec (.s op) "ls /") (.v op)))
+    (add (check_str "server" (.told (.v ex)) "exec:ls /;")
+         (check_str "end" (dv_ends (.s ex) (.v ex) "" 3) "eof\nexit:3\nclosed\n"))))
+
+; ------------------------------------------------------------- refused
+
+; The server's events after the bytes of text alone.
+(def dv_told ((text (list int))) (list int)
+  (let b (bytes_from_list text)
+    (dv_dlines (.events (sshd_more (.d (dv_server)) b 0 (bytes_len b))) "")))
+
+(def test_sshd_version_refused () int
+  (check_str "ssh 1" (dv_told "SSH-1.5-Old\r\n") "gone:the client speaks another SSH: SSH-1.5-Old\n"))
+
+; No version line in 8 KB.
+(def test_sshd_no_version () int
+  (check_str "none" (dv_told (rsa_repeat 120 9000 (nil int))) "gone:the client sent no version line\n"))
+
+; A client offering no cipher the server speaks.
+(def test_sshd_no_cipher () int
+  (let (c (dv_client_with (split_spaces "aes128-ctr"))
+        v (dv_talk (Dv (.s c) (.d (dv_server)) "" "") (.send c) (nil bytes) 100000 1))
+    (check_str "server" (.dev v) "gone:the client offers no cipher sshd speaks\n")))
+
+; A server offering only AES-256-GCM: the client takes it, though it
+; offers ChaCha20 first.
+(def test_sshd_narrowed () int
+  (let s (.c (dv_up (split_spaces "aes256-gcm@openssh.com") 100000))
+    (add (check_str "client writes" (.wcipher s) "aes256-gcm@openssh.com")
+         (check_str "client reads" (.rcipher s) "aes256-gcm@openssh.com"))))
+
+; A packet out of turn: SERVICE_REQUEST before any exchange.
+(def test_sshd_out_of_turn () int
+  (let (d (.d (sshd_more (.d (dv_server)) (bytes_from_list "SSH-2.0-X\r\n") 0 11))
+        p (match (ssh_seal (ssh_plain_dir) (ssh_join (cons (ssh_w_byte 5) (cons (ssh_w_text "ssh-userauth") (nil bytes)))))
+            ((SshSealed w b) b)))
+    (check_str "refused" (dv_dlines (.events (sshd_more d p 0 (bytes_len p))) "")
+               "gone:the client sent message 5 out of turn\n")))
+
+; A public key of all zeros, of small order.
+(def test_sshd_small_order () int
+  (let (o (dv_client_with (ssh_cipher_algs))
+        v (dv_talk (Dv (.s o) (.d (dv_server)) "" "") (.send o) (nil bytes) 100000 1)
+        init (ssh_join (cons (ssh_w_byte 30) (cons (ssh_w_string (dv_bytes 0 32)) (nil bytes))))
+        p (ssh_seal (.wr (.c v)) init))
+    (match p
+      ((SshSealed w b)
+        (check_str "refused" (dv_dlines (.events (sshd_more (.d v) b 0 (bytes_len b))) "")
+                   "gone:the client's public key is of small order\n")))))
+
+; Ended by the caller: a DISCONNECT sent, and the connection over.
+(def test_sshd_disconnect () int
+  (let (v (dv_up (ssh_cipher_algs) 100000)
+        s (.d v))
+    (check_bool "ended" (sshd_ended (.d (sshd_disconnect s "bye"))) true)))

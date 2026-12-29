@@ -177,7 +177,7 @@ accept boot accepts. A line that is neither a comment nor `start` stops
 boot, saying `/etc/system line N: not start PATH [ARG ...]`.
 
 `sys/startup_services.l0` knows every program a system starts: the
-shell, the services (`rtc`, `font`, `wm`, `audio`, `inet`, `ntp`,
+shell, the services (`rtc`, `font`, `wm`, `audio`, `inet`, `ntp`, `sshd`,
 `agentd`, `speech`...), the Pi 5's and QEMU's drivers, `showoff` and
 Terminal's `vt`. It knows the arguments each takes, which one holds the
 display or the screen alone, and which must start before which. From
@@ -242,7 +242,7 @@ over, and nothing in it outlives `fs`. A program can
 use it as any volume, as the shell does (`cp /bin/hello /Volumes/tmp/bin`,
 `run /Volumes/tmp/bin/hello`). Booted with `root=tmpfs`, `boot` has
 `install tmp` copy the initramfs onto it, which takes the moments of its
-121 files, and then makes it `/` as for a system volume, so that `/` can be
+122 files, and then makes it `/` as for a system volume, so that `/` can be
 written, directories made, and apps installed (see [the
 launcher](desktop.md#the-desktop)), with no disk on the board. The inittab starts
 `fs ram` beside `boot`, as `tests/e2e/rootboot_tmpfs` does; without it,

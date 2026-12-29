@@ -1,0 +1,219 @@
+; sshdchan.l0 -- SSH 2's connection protocol (RFC 4254), the server's
+; side, pure: one session channel a connection. The client opens it,
+; may ask for a pty, then a shell or a command; its data comes to the
+; caller as input, and the caller's output goes back as the client's
+; window lets it, held until a WINDOW_ADJUST makes room. Once the caller
+; says the process ended, its exit status, EOF and close follow what was
+; held. Any other channel type, a second session, a subsystem (SFTP, for
+; roadmap 0088), env and every global request are refused. Our number
+; for the channel is always 0. Needs sshconn.l0's message numbers and
+; window sizes.
+
+; The channel: its state (sshd_chan_none, _open, _closed), the client's
+; number for it, the client's window and packet size, our window and
+; what was taken of it since it was last opened again, the output held,
+; whether a shell or command started, whether a pty was asked for, the
+; exit status to send once the held output is gone (-1, none yet), and
+; whether we have closed it.
+(data SshdChan
+  (SshdChan (state int) (peer int) (rwin int) (rmax int) (lwin int) (taken int)
+            (pend bytes) (started bool) (pty bool) (exit int) (closing bool)))
+
+; What a client's message meant for the caller: a shell to start, a
+; command to run, input, the input's end, or the channel gone.
+(data SshdChanEvent (SshdShell) (SshdExec (list int)) (SshdInput bytes) (SshdInputEnd) (SshdChanGone))
+
+; A step: the channel after it, the payloads to send to the client, and
+; what happened, both kept reversed while it runs and put in order as
+; it ends (sshd_chan_done).
+(data SshdChanOut (SshdChanOut (c SshdChan) (send (list bytes)) (events (list SshdChanEvent))))
+
+; The states.
+(def sshd_chan_none () int 0)
+(def sshd_chan_open () int 1)
+(def sshd_chan_closed () int 2)
+
+; No channel yet.
+(def sshd_chan_new () SshdChan
+  (SshdChan (sshd_chan_none) 0 0 0 0 0 (bytes_from_list "") false false -1 false))
+
+; Whether output is held that the client's window has not let go.
+(def sshd_chan_held ((c SshdChan)) bool (gt (bytes_len (.pend c)) 0))
+
+; ------------------------------------------------------------- the outcome
+
+; c with nothing yet sent or told.
+(def sshd_chan_out ((c SshdChan)) SshdChanOut (SshdChanOut c (nil bytes) (nil SshdChanEvent)))
+
+; o with the payload p to send.
+(def sshd_chan_put ((o SshdChanOut) (p bytes)) SshdChanOut
+  (match o ((SshdChanOut c send evs) (SshdChanOut c (cons p send) evs))))
+
+; o with ev happened.
+(def sshd_chan_emit ((o SshdChanOut) (ev SshdChanEvent)) SshdChanOut
+  (match o ((SshdChanOut c send evs) (SshdChanOut c send (cons ev evs)))))
+
+; o with its channel replaced by c.
+(def sshd_chan_set ((o SshdChanOut) (c SshdChan)) SshdChanOut
+  (match o ((SshdChanOut c0 send evs) (SshdChanOut c send evs))))
+
+; o's lists in order, as a step gives them.
+(def sshd_chan_done ((o SshdChanOut)) SshdChanOut
+  (match o ((SshdChanOut c send evs) (SshdChanOut c (rev send) (rev evs)))))
+
+; A message on the client's channel: its number, then the words given.
+(def sshd_chan_msg ((t int) (c SshdChan) (rest (list bytes))) bytes
+  (ssh_join (cons (ssh_w_byte t) (cons (ssh_w_u32 (.peer c)) rest))))
+
+; ------------------------------------------------------------- reading
+
+; c after the client's message p, numbered 80 and up, came.
+(def sshd_chan_step ((c SshdChan) (p bytes)) SshdChanOut
+  (sshd_chan_done (sshd_chan_read (sshd_chan_out c) p)))
+
+; o after p: global requests and opens by their numbers; the rest only
+; if they name our open channel, 0.
+(def sshd_chan_read ((o SshdChanOut) (p bytes)) SshdChanOut
+  (let (t (bytes_get p 0)
+        ours (and (ge (bytes_len p) 5) (and (eq (ssh_u32 p 1) 0) (eq (.state (.c o)) (sshd_chan_open)))))
+    (if (eq t (ssh_msg_global_request)) (sshd_global o p)
+        (eq t (ssh_msg_channel_open)) (sshd_open o p)
+        (not ours) o
+        (eq t (ssh_msg_channel_window_adjust)) (sshd_adjust o p)
+        (eq t (ssh_msg_channel_data)) (sshd_input o p 5 true)
+        (eq t (ssh_msg_channel_extended_data)) (sshd_input o p 9 false)
+        (eq t (ssh_msg_channel_eof)) (sshd_chan_emit o (SshdInputEnd))
+        (eq t (ssh_msg_channel_close)) (sshd_closed o)
+        (eq t (ssh_msg_channel_request)) (sshd_asked o p)
+        o)))
+
+; Whether the byte at i of p is a true boolean.
+(def sshd_true_at ((p bytes) (i int)) bool
+  (and (lt i (bytes_len p)) (eq (bytes_get p i) 1)))
+
+; A global request (keepalive@openssh.com and the like): refused if it
+; wants a reply.
+(def sshd_global ((o SshdChanOut) (p bytes)) SshdChanOut
+  (match (ssh_string_at p 1 (bytes_len p))
+    ((None) o)
+    ((Some f) (if (sshd_true_at p (.next f)) (sshd_chan_put o (ssh_w_byte (ssh_msg_request_failure))) o))))
+
+; CHANNEL_OPEN: its type, the client's number, window and packet size.
+; A session is taken if none is open yet; anything else refused.
+(def sshd_open ((o SshdChanOut) (p bytes)) SshdChanOut
+  (match (ssh_string_at p 1 (bytes_len p))
+    ((None) o)
+    ((Some f)
+      (let i (.next f)
+        (if (gt (add i 12) (bytes_len p))
+            o
+            (let (peer (ssh_u32 p i)
+                  c (.c o))
+              (if (not (ssh_field_is p f "session")) (sshd_open_refused o peer 1 "sshd opens only sessions")
+                  (not (eq (.state c) (sshd_chan_none))) (sshd_open_refused o peer 4 "sshd has one session a connection")
+                  (let c1 (.lwin (.rmax (.rwin (.peer (.state c (sshd_chan_open)) peer) (ssh_u32 p (add i 4))) (ssh_u32 p (add i 8))) (ssh_window))
+                    (sshd_chan_put (sshd_chan_set o c1)
+                      (sshd_chan_msg (ssh_msg_channel_open_confirmation) c1
+                        (cons (ssh_w_u32 0) (cons (ssh_w_u32 (ssh_window)) (cons (ssh_w_u32 (ssh_max_packet)) (nil bytes))))))))))))))
+
+; OPEN_FAILURE for the client's channel peer, with reason code and why.
+(def sshd_open_refused ((o SshdChanOut) (peer int) (code int) (why (list int))) SshdChanOut
+  (sshd_chan_put o (ssh_join (cons (ssh_w_byte (ssh_msg_channel_open_failure))
+                                   (cons (ssh_w_u32 peer) (cons (ssh_w_u32 code) (cons (ssh_w_text why) (cons (ssh_w_text "") (nil bytes)))))))))
+
+; More room in the client's window, and what was held sent into it.
+(def sshd_adjust ((o SshdChanOut) (p bytes)) SshdChanOut
+  (if (lt (bytes_len p) 9)
+      o
+      (let c (.c o)
+        (sshd_flush (sshd_chan_set o (.rwin c (add (.rwin c) (ssh_u32 p 5))))))))
+
+; Data on the channel at i: told as input if told (standard input's,
+; not extended), counted against our window, which is opened again once
+; half of it is taken.
+(def sshd_input ((o SshdChanOut) (p bytes) (i int) (told bool)) SshdChanOut
+  (match (ssh_string_at p i (bytes_len p))
+    ((None) o)
+    ((Some f)
+      (let (d (ssh_field_bytes p f)
+            o1 (if told (sshd_chan_emit o (SshdInput d)) o)
+            c (.c o1)
+            taken (add (.taken c) (bytes_len d))
+            lwin (sub (.lwin c) (bytes_len d)))
+        (if (lt taken (div (ssh_window) 2))
+            (sshd_chan_set o1 (.lwin (.taken c taken) lwin))
+            (sshd_chan_put (sshd_chan_set o1 (.lwin (.taken c 0) (add lwin taken)))
+              (sshd_chan_msg (ssh_msg_channel_window_adjust) c (cons (ssh_w_u32 taken) (nil bytes)))))))))
+
+; The client closed the channel: told, and closed back if we have not.
+(def sshd_closed ((o SshdChanOut)) SshdChanOut
+  (let (c (.c o)
+        o1 (sshd_chan_emit (sshd_chan_set o (.closing (.state c (sshd_chan_closed)) true)) (SshdChanGone)))
+    (if (.closing c) o1 (sshd_chan_put o1 (sshd_chan_msg (ssh_msg_channel_close) c (nil bytes))))))
+
+; A channel request: its type, whether it wants a reply, its fields.
+(def sshd_asked ((o SshdChanOut) (p bytes)) SshdChanOut
+  (match (ssh_string_at p 5 (bytes_len p))
+    ((None) o)
+    ((Some f)
+      (let (want (sshd_true_at p (.next f))
+            at (add (.next f) 1)
+            c (.c o))
+        (if (ssh_field_is p f "pty-req") (sshd_reply (sshd_chan_set o (.pty c true)) want true)
+            (ssh_field_is p f "window-change") o
+            (ssh_field_is p f "shell") (sshd_chan_started o want (SshdShell))
+            (ssh_field_is p f "exec")
+            (match (ssh_string_at p at (bytes_len p))
+              ((None) (sshd_reply o want false))
+              ((Some cf) (sshd_chan_started o want (SshdExec (ssh_field_text p cf)))))
+            (sshd_reply o want false))))))
+
+; A shell or command started, unless one has: told, and answered.
+(def sshd_chan_started ((o SshdChanOut) (want bool) (ev SshdChanEvent)) SshdChanOut
+  (let c (.c o)
+    (if (.started c)
+        (sshd_reply o want false)
+        (sshd_reply (sshd_chan_emit (sshd_chan_set o (.started c true)) ev) want true))))
+
+; A request's reply, if wanted: success if ok, else failure.
+(def sshd_reply ((o SshdChanOut) (want bool) (ok bool)) SshdChanOut
+  (if want
+      (sshd_chan_put o (sshd_chan_msg (if ok (ssh_msg_channel_success) (ssh_msg_channel_failure)) (.c o) (nil bytes)))
+      o))
+
+; ------------------------------------------------------------- writing
+
+; c with the bytes of b from i up to j sent, as the client's window lets
+; them go; what it does not yet is held for its next WINDOW_ADJUST.
+; Nothing goes on a channel not open, or once the exit is told.
+(def sshd_chan_write ((c SshdChan) (b bytes) (i int) (j int)) SshdChanOut
+  (if (or (not (eq (.state c) (sshd_chan_open))) (ge (.exit c) 0))
+      (sshd_chan_out c)
+      (let pend (bytes_concat (cons (.pend c) (cons (bytes_slice b i j) (nil bytes))))
+        (sshd_chan_done (sshd_flush (sshd_chan_out (.pend c pend)))))))
+
+; c with the process's exit status told, once what is held has gone:
+; EOF, exit-status, then the close.
+(def sshd_chan_exit ((c SshdChan) (status int)) SshdChanOut
+  (if (or (not (eq (.state c) (sshd_chan_open))) (ge (.exit c) 0))
+      (sshd_chan_out c)
+      (sshd_chan_done (sshd_flush (sshd_chan_out (.exit c (bit_and status 255)))))))
+
+; o with as much held output sent as the window and packet size let, a
+; packet at a time; then, with none held and the exit known, the end.
+(def sshd_flush ((o SshdChanOut)) SshdChanOut
+  (let (c (.c o)
+        pend (.pend c)
+        n (min (bytes_len pend) (min (.rwin c) (min (.rmax c) (ssh_max_packet)))))
+    (if (gt n 0)
+        (let (o1 (sshd_chan_put o (sshd_chan_msg (ssh_msg_channel_data) c (cons (ssh_w_string (bytes_slice pend 0 n)) (nil bytes))))
+              rest (bytes_slice pend n (bytes_len pend)))
+          (sshd_flush (sshd_chan_set o1 (.pend (.rwin c (sub (.rwin c) n)) rest))))
+        (and (eq (bytes_len pend) 0) (and (ge (.exit c) 0) (not (.closing c))))
+        (sshd_chan_put
+          (sshd_chan_put
+            (sshd_chan_put (sshd_chan_set o (.closing c true)) (sshd_chan_msg (ssh_msg_channel_eof) c (nil bytes)))
+            (sshd_chan_msg (ssh_msg_channel_request) c
+              (cons (ssh_w_text "exit-status") (cons (ssh_w_bool false) (cons (ssh_w_u32 (.exit c)) (nil bytes))))))
+          (sshd_chan_msg (ssh_msg_channel_close) c (nil bytes)))
+        o)))

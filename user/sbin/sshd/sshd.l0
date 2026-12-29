@@ -1,0 +1,296 @@
+; sshd.l0 -- the SSH server: listens on TCP port 22, or the port given
+; (sshd PORT), and gives each connection a shell, or runs its command,
+; once the user is in by a key /etc/ssh/authorized_keys lets in (read
+; again for each connection). Its host key is
+; /etc/ssh/ssh_host_ed25519_key; with none, one is made at random and
+; written there, or, where / cannot be written, kept for this run only,
+; which is said.
+;
+; Each connection is a terminal as tty.l0 says, a port of sshd's
+; registered as ssh1, ssh2 and so on: sh NAME runs on it for a shell, and
+; sh -c CMD, its terminal set to it as it starts, for a command. sshd
+; waits on inet's notices, the processes' exits, and every connection's
+; terminal at once (a port set), so at most sshd_most connections are
+; served together; one more is reset. A connection that ends ends its
+; process; a process that ends ends its session, with its exit status.
+
+; What sshd says when it fails: 1.
+(def complain ((why (list int))) int (fail_as "sshd" why))
+
+; The files: the host key, and the keys let in.
+(def sshd_key_path () (list int) "/etc/ssh/ssh_host_ed25519_key")
+(def sshd_authorized_path () (list int) "/etc/ssh/authorized_keys")
+
+; The most connections served at once: a set's ports, less inet's
+; notices' and the exits', with room to spare.
+(def sshd_most () int 16)
+
+; The server: the stack, the ports its notices, the exits and the
+; randomness come to, the host key, the connections, how many have been
+; accepted (for the next terminal's name), terminals' ports free for
+; another, and notices kept while a write waited for room, to read next.
+(data Server
+  (Server (n Inet) (np int) (wp int) (ap int) (key SshKey) (conns (list Conn))
+          (count int) (free (list int)) (kept (list bytes))))
+
+; The port to listen on: the argument, else 22; -1 if it is not a port.
+(def sshd_port ((as (list (list int)))) int
+  (if (is_empty as)
+      22
+      (match (word_number (head as))
+        ((None) -1)
+        ((Some p) (if (and (gt p 0) (lt p 65536)) p -1)))))
+
+; What sshd says once it listens: the port, the host key's fingerprint,
+; and how many keys may log in.
+(def sshd_line ((port int) (key SshKey) (keys int)) (list int)
+  (append "listening on port " (append (digits port)
+    (append ", host key " (append (ssh_fingerprint (ssh_key_blob key))
+      (append ", " (append (digits keys) (if (eq keys 1) " key may log in" " keys may log in"))))))))
+
+; The keys authorized_keys lets in, none if there is no file.
+(def sshd_keys () (list bytes)
+  (match (read_whole (sshd_authorized_path))
+    ((Ok b) (sshd_authorized_keys (bytes_to_list b)))
+    ((Err why) (nil bytes))))
+
+; ------------------------------------------------------------- the host key
+
+; The host key: the file's; or, with none, one made from 36 bytes of
+; randomness (its seed, then the file's check word) and written; or why
+; there is none.
+(def sshd_host_key ((ap int)) (Result SshKey (list int))
+  (match (read_whole (sshd_key_path))
+    ((Ok b)
+      (match (ssh_key_of_text (bytes_to_list b))
+        ((Ok k) ((Ok SshKey (list int)) k))
+        ((Err why) ((Err SshKey (list int)) (append (sshd_key_path) (append ": " why))))))
+    ((Err missing)
+      (match (random_bytes ap 36)
+        ((Err why) ((Err SshKey (list int)) (append "no host key, and no randomness to make one: " why)))
+        ((Ok rs) (sshd_key_made (bytes_from_list rs)))))))
+
+; A host key made from r, written to its file, or said to be for this
+; run only.
+(def sshd_key_made ((r bytes)) (Result SshKey (list int))
+  (let (seed (bytes_slice r 0 32)
+        k (SshKey seed (ed25519_public seed) "root@l0s")
+        why (write_whole (sshd_key_path) (bytes_from_list (ssh_key_text k (ssh_u32 r 32))))
+        w (if (is_empty why)
+              (info_as "sshd" (append "made a host key, " (sshd_key_path)))
+              (warn_as "sshd" (append "made a host key for this run only: " (append (sshd_key_path) (append ": " why))))))
+    ((Ok SshKey (list int)) k)))
+
+; ------------------------------------------------------------- starting
+
+; The server, on the port its arguments give.
+(def sshd () int
+  (let port (sshd_port (args))
+    (if (lt port 0)
+        (complain "usage: sshd [PORT]")
+        (match (inet_open)
+          ((NoInet why) (complain why))
+          ((Inet ip rp) (sd_keyed (Inet ip rp) port))))))
+
+; The rest of sshd, with the stack: the host key, then listening.
+(def sd_keyed ((n Inet) (port int)) int
+  (let (np (port_new) wp (port_new) ap (port_new))
+    (match (sshd_host_key ap)
+      ((Err why) (complain why))
+      ((Ok key)
+        (match (tcp_listen n np port)
+          ((Err why) (complain (append "cannot listen on port " (append (digits port) (append ": " why)))))
+          ((Ok p)
+            (let (i (info_as "sshd" (sshd_line p key (length (sshd_keys)))))
+              (sshd_serve (sshd_ports (Server n np wp ap key (nil Conn) 0 (nil int) (nil bytes)))))))))))
+
+; s with its port set made: inet's notices, the exits, and each
+; connection's terminal.
+(def sshd_ports ((s Server)) Server
+  (let r (port_set (cons (.np s) (cons (.wp s) (sshd_terms (.conns s) (nil int)))))
+    s))
+
+; The terminals' ports of ks, after the reversed acc.
+(def sshd_terms ((ks (list Conn)) (acc (list int))) (list int)
+  (if (is_empty ks) (rev acc) (sshd_terms (tail ks) (cons (.term (head ks)) acc))))
+
+; ------------------------------------------------------------- serving
+
+; Each message, a kept notice first, until the stack is gone.
+(def sshd_serve ((s Server)) int
+  (if (not (is_empty (.kept s)))
+      (sshd_serve (sshd_notice (.kept s (tail (.kept s))) (head (.kept s))))
+      (match (port_receive_set)
+        ((SetRecvFailed) (complain "lost its ports"))
+        ((SetMessage port m)
+          (match m
+            ((RecvFailed) (sshd_serve s))
+            ((Message from b)
+              (sshd_serve
+                (if (eq port (.np s)) (sshd_notice s b)
+                    (eq port (.wp s)) (sshd_exited s m)
+                    (sshd_tty s port b)))))))))
+
+; s after inet's notice b.
+(def sshd_notice ((s Server) (b bytes)) Server
+  (match (tcp_event_in b)
+    ((None) s)
+    ((Some e)
+      (match e
+        ((TcpAccepted i src sp lp va) (sshd_accept s i va))
+        ((TcpGot i total) (sshd_ring s i total))
+        ((TcpDataAt i at) (sshd_with s i b at (bytes_len b)))
+        ((TcpData i d) (let db (bytes_from_list d) (sshd_with s i db 0 (bytes_len db))))
+        ((TcpFin i) (sshd_gone s i))
+        ((TcpClosed i why) (sshd_gone s i))
+        ((TcpUp i va) s)
+        ((TcpRoom i k) s)))))
+
+; ------------------------------------------------------------- connections
+
+; The connection numbered id, if s has it.
+(def sd_conn ((s Server) (id int)) (Option Conn)
+  (sshd_find (.conns s) id))
+
+; The connection of ks numbered id.
+(def sshd_find ((ks (list Conn)) (id int)) (Option Conn)
+  (if (is_empty ks) ((None Conn))
+      (eq (.id (head ks)) id) (Some (head ks))
+      (sshd_find (tail ks) id)))
+
+; The connection of ks whose terminal is term, or whose process is pid.
+(def sshd_by_term ((ks (list Conn)) (term int)) (Option Conn)
+  (if (is_empty ks) ((None Conn))
+      (eq (.term (head ks)) term) (Some (head ks))
+      (sshd_by_term (tail ks) term)))
+(def sshd_by_pid ((ks (list Conn)) (pid int)) (Option Conn)
+  (if (is_empty ks) ((None Conn))
+      (eq (.pid (head ks)) pid) (Some (head ks))
+      (sshd_by_pid (tail ks) pid)))
+
+; ks with k in place of the connection of its number.
+(def sd_put ((ks (list Conn)) (k Conn) (acc (list Conn))) (list Conn)
+  (if (is_empty ks) (rev acc)
+      (eq (.id (head ks)) (.id k)) (sd_put (tail ks) k (cons k acc))
+      (sd_put (tail ks) k (cons (head ks) acc))))
+
+; A connection accepted as id, its ring at va: reset if sshd has its
+; most, or there is no randomness; else its terminal registered and the
+; transport begun.
+(def sshd_accept ((s Server) (id int) (va int)) Server
+  (if (ge (length (.conns s)) (sshd_most))
+      (let (r (tcp_reset (.n s) id) w (warn_as "sshd" "a connection refused: too many at once")) s)
+      (match (random_bytes (.ap s) 48)
+        ((Err why) (let (r (tcp_reset (.n s) id) w (warn_as "sshd" (append "a connection refused: no randomness: " why))) s))
+        ((Ok rs)
+          (let (rb (bytes_from_list rs)
+                term (if (is_empty (.free s)) (port_new) (head (.free s)))
+                s1 (.count (.free s (if (is_empty (.free s)) (.free s) (tail (.free s)))) (add (.count s) 1))
+                name (append "ssh" (digits (.count s1)))
+                why (name_register_or_why term name)
+                o (sshd_start (.key s) (bytes_slice rb 0 32) (bytes_slice rb 32 48))
+                k (conn_new id (tcp_rx_open va) (.d o) (sshd_keys) term name)
+                s2 (sshd_ports (.conns s1 (append (.conns s1) (cons k (nil Conn))))))
+            (if (not (is_empty why))
+                (let w (warn_as "sshd" why) (sshd_acts s2 k (cons (ActFinish) (nil ConnAct))))
+                (sshd_acts s2 k (cons (ActSend (bytes_concat (.send o))) (nil ConnAct)))))))))
+
+; Connection id's data up to total bytes from its first, read from its
+; ring, inet told it was taken.
+(def sshd_ring ((s Server) (id int) (total int)) Server
+  (match (sd_conn s id)
+    ((None) s)
+    ((Some k)
+      (match (.rx k)
+        ((None) s)
+        ((Some rx)
+          (match (tcp_rx_take rx total)
+            ((TcpRxTook d rx2)
+              (let (why (tcp_took (.n s) id (.got rx2))
+                    k2 (.rx k (Some rx2)))
+                (sshd_stepped s (conn_bytes k2 d 0 (bytes_len d)))))))))))
+
+; Connection id's bytes b from i up to j, as they came in a notice.
+(def sshd_with ((s Server) (id int) (b bytes) (i int) (j int)) Server
+  (match (sd_conn s id)
+    ((None) s)
+    ((Some k) (sshd_stepped s (conn_bytes k b i j)))))
+
+; Connection id gone, or the client sending no more: ended.
+(def sshd_gone ((s Server) (id int)) Server
+  (match (sd_conn s id)
+    ((None) s)
+    ((Some k) (sshd_stepped s (conn_done (conn_end (conn_step k)))))))
+
+; A message to a connection's terminal, on port: a process's output; or
+; a request for a line, Ctrl-C's notices, its pid, or a title.
+(def sshd_tty ((s Server) (port int) (b bytes)) Server
+  (match (sshd_by_term (.conns s) port)
+    ((None) s)
+    ((Some k)
+      (if (tty_is_write b)
+          (sshd_stepped s (conn_output k b (tty_written_at) (bytes_len b)))
+          (match (tty_request (.con k) (msg_text b))
+            ((TtyAsk c2) (sshd_stepped s (conn_step (.con k c2))))
+            ((TtyWrite bs) (let bb (bytes_from_list bs) (sshd_stepped s (conn_output k bb 0 (bytes_len bb)))))
+            ((TtyAnswer to body) (let z (port_send to body) s))
+            ((TtyTitle t) s))))))
+
+; A process's exit: its connection's session told its status.
+(def sshd_exited ((s Server) (m Message)) Server
+  (match (exit_of m)
+    ((NotExit) s)
+    ((Exited pid status)
+      (match (sshd_by_pid (.conns s) pid)
+        ((None) s)
+        ((Some k) (sshd_stepped s (conn_exit k status)))))))
+
+; ------------------------------------------------------------- doing
+
+; s after a connection's step st: its acts done, its console's lines
+; sent, and the connection forgotten once it has ended.
+(def sshd_stepped ((s Server) (st ConnStep)) Server
+  (sshd_acts s (.k st) (.acts st)))
+
+; s with k's acts as done; then k kept, its console's deliveries sent,
+; or, ended, forgotten: its name let go, its ring given up, its
+; terminal's port kept for another.
+(def sshd_acts ((s Server) (k Conn) (acts (list ConnAct))) Server
+  (if (is_empty acts)
+      (if (.ended k)
+          (let (u (name_unregister (.name k))
+                f (match (.rx k) ((None) 0) ((Some rx) (tcp_rx_free rx)))
+                rest (sshd_without (.conns s) (.id k) (nil Conn)))
+            (sshd_ports (.free (.conns s rest) (cons (.term k) (.free s)))))
+          (.conns s (sd_put (.conns s) (.con k (deliver (.con k))) (nil Conn))))
+      (match (head acts)
+        ((ActSend b)
+          (match (tcp_write_bytes (.n s) (.np s) (.id k) b 0 (bytes_len b))
+            ((TcpWrote kept why)
+              (let s1 (.kept s (append (.kept s) kept))
+                (if (is_empty why)
+                    (sshd_acts s1 k (tail acts))
+                    (sshd_acts s1 (.ended k true) (tail acts)))))))
+        ((ActStart argv) (let st (sshd_spawned s k argv) (sshd_acts s (.k st) (append (.acts st) (tail acts)))))
+        ((ActKill) (let z (if (gt (.pid k) 0) (proc_kill (.pid k)) (Killed)) (sshd_acts s (.pid k -1) (tail acts))))
+        ((ActFinish) (let z (tcp_finish (.n s) (.id k)) (sshd_acts s (.ended k true) (tail acts)))))))
+
+; ks without the connection numbered id, after the reversed acc.
+(def sshd_without ((ks (list Conn)) (id int) (acc (list Conn))) (list Conn)
+  (if (is_empty ks) (rev acc)
+      (eq (.id (head ks)) id) (sshd_without (tail ks) id acc)
+      (sshd_without (tail ks) id (cons (head ks) acc))))
+
+; k with /bin/sh started on its terminal with argv, and watched; or, if
+; it cannot be, its session ended with status 127, saying why: k after
+; it, and what that sends.
+(def sshd_spawned ((s Server) (k Conn) (argv (list (list int)))) ConnStep
+  (let (t (tty_set (.term k))
+        sp (spawn_path "/bin/sh" (Some argv))
+        u (tty_set 0))
+    (match sp
+      ((Spawned pid) (let w (proc_watch pid (.wp s)) (conn_step (conn_started k pid))))
+      ((SpawnNoEntry) (conn_unstarted k))
+      ((SpawnNotProgram) (conn_unstarted k))
+      ((SpawnTooBig) (conn_unstarted k))
+      ((SpawnNoRoom) (conn_unstarted k)))))

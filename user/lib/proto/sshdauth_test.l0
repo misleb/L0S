@@ -1,0 +1,110 @@
+; sshdauth_test.l0 -- tests of sshdauth.l0: authorized_keys read, and
+; requests built as a client builds them answered: queries, signatures
+; good and bad, other methods, and the count of failures.
+
+; Ed25519 keys of seeds 0x44 and 0x77 each byte, and the session id.
+(def au_key ((b int)) SshKey
+  (let seed (bytes_from_list (rsa_repeat b 32 (nil int)))
+    (SshKey seed (ed25519_public seed) "test")))
+(def au_sid () bytes (bytes_from_list (rsa_repeat 9 32 (nil int))))
+
+; The authorized_keys line of k.
+(def au_line ((k SshKey)) (list int)
+  (let b (ssh_key_blob k)
+    (append "ssh-ed25519 " (append (base64_encode b 0 (bytes_len b)) " me@laptop\n"))))
+
+; The keys let in by key 0x44's line alone.
+(def au_auth () SshdAuth (sshd_auth_new (sshd_authorized_keys (au_line (au_key 68)))))
+
+; A request's start, for user, service and method.
+(def au_head ((user (list int)) (service (list int)) (method (list int))) bytes
+  (ssh_join (cons (ssh_w_byte 50) (cons (ssh_w_text user) (cons (ssh_w_text service) (cons (ssh_w_text method) (nil bytes)))))))
+
+; publickey's request for k, unsigned: its start and fields.
+(def au_query ((k SshKey)) bytes
+  (ssh_join (cons (au_head "me" "ssh-connection" "publickey")
+                  (cons (ssh_w_bool false) (cons (ssh_w_text "ssh-ed25519") (cons (ssh_w_string (ssh_key_blob k)) (nil bytes)))))))
+
+; publickey's request for k, signed by signer over sid and the request.
+(def au_signed ((k SshKey) (signer SshKey) (sid bytes)) bytes
+  (let (head (ssh_join (cons (au_head "me" "ssh-connection" "publickey")
+                         (cons (ssh_w_bool true) (cons (ssh_w_text "ssh-ed25519") (cons (ssh_w_string (ssh_key_blob k)) (nil bytes))))))
+        sig (ssh_key_sign signer (ssh_join (cons (ssh_w_string sid) (cons head (nil bytes))))))
+    (ssh_join (cons head (cons (ssh_w_string sig) (nil bytes))))))
+
+; A step as text: the reply's number, the verdict, the failures, the user.
+(def au_text ((s SshdAuthStep)) (list int)
+  (append (digits (bytes_get (.reply s) 0))
+    (append " "
+      (append (match (.verdict s) ((SshdGoOn) "go-on") ((SshdIn) "in") ((SshdTooMany) "too-many"))
+        (append " " (append (digits (.failures (.a s))) (append " " (.user (.a s)))))))))
+
+; ------------------------------------------------------------- authorized_keys
+
+; Comments, blank lines, options, a type the blob does not have and bad
+; base64 let nothing in; the two good lines do, the second with a CR.
+(def test_authorized_keys () int
+  (let (good (au_line (au_key 68))
+        other (au_line (au_key 119))
+        text (append "# keys\n\n"
+               (append good
+                 (append (append "from=\"10.0.0.1\" " good)
+                   (append "ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAI me\n"
+                     (append "ssh-ed25519 !!!! x\n" (append (take other (sub (length other) 1)) "\r\n"))))))
+        ks (sshd_authorized_keys text))
+    (add (check_int "count" (length ks) 2)
+         (check_bool "second" (eq (nth ks 1) (ssh_key_blob (au_key 119))) true))))
+
+; ------------------------------------------------------------- requests
+
+; A query for a key let in: PK_OK, naming the algorithm and the key.
+(def test_query_ok () int
+  (let s (sshd_auth_step (au_auth) (au_sid) (au_query (au_key 68)))
+    (add (check_str "step" (au_text s) "60 go-on 0 ")
+         (check_bool "reply" (eq (.reply s) (sshd_pk_ok "ssh-ed25519" (ssh_key_blob (au_key 68)))) true))))
+
+; A query for a key not let in: a failure, counted.
+(def test_query_unknown () int
+  (check_str "step" (au_text (sshd_auth_step (au_auth) (au_sid) (au_query (au_key 119)))) "51 go-on 1 "))
+
+; Signed by the key: in, as the user it named.
+(def test_signed_in () int
+  (check_str "step" (au_text (sshd_auth_step (au_auth) (au_sid) (au_signed (au_key 68) (au_key 68) (au_sid)))) "52 in 0 me"))
+
+; The key let in, signed by another: refused.
+(def test_signed_by_other () int
+  (check_str "step" (au_text (sshd_auth_step (au_auth) (au_sid) (au_signed (au_key 68) (au_key 119) (au_sid)))) "51 go-on 1 "))
+
+; Signed over another session's id: refused, so a signature cannot be
+; replayed on another connection.
+(def test_signed_other_session () int
+  (let other (bytes_from_list (rsa_repeat 10 32 (nil int)))
+    (check_str "step" (au_text (sshd_auth_step (au_auth) (au_sid) (au_signed (au_key 68) (au_key 68) other))) "51 go-on 1 ")))
+
+; none is told publickey and not counted; password is refused and
+; counted.
+(def test_other_methods () int
+  (let (none (sshd_auth_step (au_auth) (au_sid) (au_head "me" "ssh-connection" "none"))
+        pw (sshd_auth_step (au_auth) (au_sid) (ssh_join (cons (au_head "me" "ssh-connection" "password") (cons (ssh_w_bool false) (cons (ssh_w_text "x") (nil bytes)))))))
+    (add (check_str "none" (au_text none) "51 go-on 0 ")
+         (add (check_str "password" (au_text pw) "51 go-on 1 ")
+              (check_bool "failure names publickey" (eq (.reply none) (sshd_auth_failure)) true)))))
+
+; A request for another service than ssh-connection.
+(def test_other_service () int
+  (check_str "step" (au_text (sshd_auth_step (au_auth) (au_sid) (au_head "me" "ssh-sftp" "none"))) "51 go-on 1 "))
+
+; A request cut short.
+(def test_short_request () int
+  (let p (au_query (au_key 68))
+    (check_str "step" (au_text (sshd_auth_step (au_auth) (au_sid) (bytes_slice p 0 30))) "51 go-on 1 ")))
+
+; The sixth failure says too many.
+(def test_too_many () int
+  (let s (au_tries (au_auth) 6)
+    (check_str "step" (au_text s) "51 too-many 6 ")))
+
+; a after n queries for a key not let in, the last step.
+(def au_tries ((a SshdAuth) (n int)) SshdAuthStep
+  (let s (sshd_auth_step a (au_sid) (au_query (au_key 119)))
+    (if (le n 1) s (au_tries (.a s) (sub n 1)))))

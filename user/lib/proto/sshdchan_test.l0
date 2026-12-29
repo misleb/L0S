@@ -1,0 +1,169 @@
+; sshdchan_test.l0 -- tests of sshdchan.l0: a client's messages built
+; by hand, as the client builds them, and what the server sends back and
+; tells: the open, the requests, data both ways and its windows, the
+; exit, and what is refused.
+
+; A step as text: each payload sent as its number (and a request's or
+; failure's text), then each event, all on one line.
+(def ch_text ((o SshdChanOut)) (list int)
+  (append (ch_sent (.send o) "") (append "|" (ch_events (.events o) ""))))
+
+; The payloads ps as words, after acc.
+(def ch_sent ((ps (list bytes)) (acc (list int))) (list int)
+  (if (is_empty ps) acc (ch_sent (tail ps) (append acc (append (ch_word (head ps)) " ")))))
+
+; A payload as a word: its number, and for data its text, for a request
+; its type and value, for an open failure its code.
+(def ch_word ((p bytes)) (list int)
+  (let t (bytes_get p 0)
+    (if (eq t 94) (append "data:" (ch_string p 5))
+        (eq t 98) (append "req:" (append (ch_string p 5) (append ":" (digits (ssh_u32 p (sub (bytes_len p) 4))))))
+        (eq t 92) (append "92:" (digits (ssh_u32 p 5)))
+        (eq t 93) (append "93:" (digits (ssh_u32 p 5)))
+        (digits t))))
+
+; The string at i of p, as text.
+(def ch_string ((p bytes) (i int)) (list int)
+  (match (ssh_string_at p i (bytes_len p)) ((None) "?") ((Some f) (ssh_field_text p f))))
+
+; The events es as words, after acc.
+(def ch_events ((es (list SshdChanEvent)) (acc (list int))) (list int)
+  (if (is_empty es)
+      acc
+      (ch_events (tail es)
+        (append acc (append (match (head es)
+                              ((SshdShell) "shell")
+                              ((SshdExec cmd) (append "exec:" cmd))
+                              ((SshdInput b) (append "in:" (bytes_to_list b)))
+                              ((SshdInputEnd) "end")
+                              ((SshdChanGone) "gone"))
+                            " ")))))
+
+; The client's messages: an open of type ty, its number 7, window w and
+; packet size 32768.
+(def ch_open_typed ((ty (list int)) (w int)) bytes
+  (ssh_join (cons (ssh_w_byte 90) (cons (ssh_w_text ty) (cons (ssh_w_u32 7) (cons (ssh_w_u32 w) (cons (ssh_w_u32 32768) (nil bytes))))))))
+(def ch_open ((w int)) bytes (ch_open_typed "session" w))
+
+; A request of type ty on channel 0, its reply wanted if want, fields fs.
+(def ch_req ((ty (list int)) (want bool) (fs (list bytes))) bytes
+  (ssh_join (cons (ssh_w_byte 98) (cons (ssh_w_u32 0) (cons (ssh_w_text ty) (cons (ssh_w_bool want) fs))))))
+
+; Data on channel 0.
+(def ch_data ((s (list int))) bytes
+  (ssh_join (cons (ssh_w_byte 94) (cons (ssh_w_u32 0) (cons (ssh_w_string (bytes_from_list s)) (nil bytes))))))
+
+; A message of number t on channel 0, with nothing after.
+(def ch_bare ((t int)) bytes (ssh_join (cons (ssh_w_byte t) (cons (ssh_w_u32 0) (nil bytes)))))
+
+; A WINDOW_ADJUST of n.
+(def ch_adjust ((n int)) bytes
+  (ssh_join (cons (ssh_w_byte 93) (cons (ssh_w_u32 0) (cons (ssh_w_u32 n) (nil bytes))))))
+
+; The channel after an open with window w and a shell.
+(def ch_shell ((w int)) SshdChan
+  (.c (sshd_chan_step (.c (sshd_chan_step (sshd_chan_new) (ch_open w))) (ch_req "shell" true (nil bytes)))))
+
+; ------------------------------------------------------------- opening
+
+; A session opened: confirmed, naming the client's number.
+(def test_open () int
+  (let o (sshd_chan_step (sshd_chan_new) (ch_open 1000))
+    (add (check_str "step" (ch_text o) "91 |")
+         (check_int "peer" (ssh_u32 (head (.send o)) 1) 7))))
+
+; Another channel type, and a second session, refused.
+(def test_open_refused () int
+  (let (other (sshd_chan_step (sshd_chan_new) (ch_open_typed "direct-tcpip" 1000))
+        open (.c (sshd_chan_step (sshd_chan_new) (ch_open 1000)))
+        second (sshd_chan_step open (ch_open 1000)))
+    (add (check_str "other" (ch_text other) "92:1 |")
+         (check_str "second" (ch_text second) "92:4 |"))))
+
+; ------------------------------------------------------------- requests
+
+; pty-req, then shell: both answered success, the shell told, the pty
+; kept.
+(def test_pty_shell () int
+  (let (c (.c (sshd_chan_step (sshd_chan_new) (ch_open 1000)))
+        pty (sshd_chan_step c (ch_req "pty-req" true (cons (ssh_w_text "xterm") (nil bytes))))
+        shell (sshd_chan_step (.c pty) (ch_req "shell" true (nil bytes))))
+    (add (check_str "pty" (ch_text pty) "99 |")
+         (add (check_str "shell" (ch_text shell) "99 |shell ")
+              (check_bool "pty kept" (.pty (.c shell)) true)))))
+
+; exec: the command told.
+(def test_exec () int
+  (let (c (.c (sshd_chan_step (sshd_chan_new) (ch_open 1000)))
+        o (sshd_chan_step c (ch_req "exec" true (cons (ssh_w_text "ls /") (nil bytes)))))
+    (check_str "exec" (ch_text o) "99 |exec:ls / ")))
+
+; A second shell, env, a subsystem refused; window-change taken quietly.
+(def test_refused_requests () int
+  (let (c (ch_shell 1000)
+        again (sshd_chan_step c (ch_req "shell" true (nil bytes)))
+        env (sshd_chan_step c (ch_req "env" true (cons (ssh_w_text "LANG") (cons (ssh_w_text "C") (nil bytes)))))
+        sub (sshd_chan_step c (ch_req "subsystem" true (cons (ssh_w_text "sftp") (nil bytes))))
+        wc (sshd_chan_step c (ch_req "window-change" false (nil bytes))))
+    (add (check_str "again" (ch_text again) "100 |")
+         (add (check_str "env" (ch_str2 (ch_text env) (ch_text sub)) "100 |,100 |")
+              (check_str "window-change" (ch_text wc) "|")))))
+
+; Two texts, a comma between.
+(def ch_str2 ((a (list int)) (b (list int))) (list int) (append a (append "," b)))
+
+; A global request wanting a reply refused; one not wanting none.
+(def test_global () int
+  (let (want (sshd_chan_step (sshd_chan_new) (ssh_join (cons (ssh_w_byte 80) (cons (ssh_w_text "keepalive@openssh.com") (cons (ssh_w_bool true) (nil bytes))))))
+        quiet (sshd_chan_step (sshd_chan_new) (ssh_join (cons (ssh_w_byte 80) (cons (ssh_w_text "no-more-sessions@openssh.com") (cons (ssh_w_bool false) (nil bytes)))))))
+    (check_str "global" (ch_str2 (ch_text want) (ch_text quiet)) "82 |,|")))
+
+; ------------------------------------------------------------- data
+
+; Input told, EOF told, and nothing on a channel not open.
+(def test_input () int
+  (let (c (ch_shell 1000)
+        d (sshd_chan_step c (ch_data "ls\n"))
+        e (sshd_chan_step (.c d) (ch_bare 96))
+        none (sshd_chan_step (sshd_chan_new) (ch_data "x")))
+    (add (check_str "data" (ch_str2 (ch_text d) (ch_text e)) "|in:ls\n ,|end ")
+         (check_str "not open" (ch_text none) "|"))))
+
+; Half our window taken: opened again by what was taken.
+(def test_our_window () int
+  (let (big (rsa_repeat 120 (div (ssh_window) 2) (nil int))
+        o (sshd_chan_step (ch_shell 1000) (ch_data big)))
+    (add (check_str "adjust" (ch_sent (.send o) "") (append "93:" (append (digits (div (ssh_window) 2)) " ")))
+         (check_int "window" (.lwin (.c o)) (ssh_window)))))
+
+; Output past the client's window of 4 is held, and goes once it adjusts.
+(def test_their_window () int
+  (let (w (sshd_chan_write (ch_shell 4) (bytes_from_list "hello") 0 5)
+        a (sshd_chan_step (.c w) (ch_adjust 10)))
+    (add (check_str "first" (ch_text w) "data:hell |")
+         (add (check_bool "held" (sshd_chan_held (.c w)) true)
+              (check_str "rest" (ch_text a) "data:o |")))))
+
+; ------------------------------------------------------------- ending
+
+; The exit: EOF, exit-status and close, after what was held.
+(def test_exit_after_held () int
+  (let (w (sshd_chan_write (ch_shell 4) (bytes_from_list "hello") 0 5)
+        x (sshd_chan_exit (.c w) 3)
+        a (sshd_chan_step (.c x) (ch_adjust 10)))
+    (add (check_str "waits" (ch_text x) "|")
+         (check_str "then" (ch_text a) "data:o 96 req:exit-status:3 97 |"))))
+
+; The client's close after ours: told, not closed twice.
+(def test_close_after_exit () int
+  (let (x (sshd_chan_exit (ch_shell 1000) 0)
+        cl (sshd_chan_step (.c x) (ch_bare 97)))
+    (add (check_str "exit" (ch_text x) "96 req:exit-status:0 97 |")
+         (check_str "close" (ch_text cl) "|gone "))))
+
+; The client closing first: closed back, and nothing written after.
+(def test_client_closes () int
+  (let (cl (sshd_chan_step (ch_shell 1000) (ch_bare 97))
+        w (sshd_chan_write (.c cl) (bytes_from_list "late") 0 4))
+    (add (check_str "close" (ch_text cl) "97 |gone ")
+         (check_str "late" (ch_text w) "|"))))

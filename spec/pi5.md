@@ -106,15 +106,19 @@ make pi5-card PI5_ETC=pi5/show
 
 makes the same card with [pi5/show](../pi5/show/inittab) as its `/etc` in
 place of `pi5/etc`: the first stage is the same, and the second is `sh` on
-the console, `rtc clock`, [`hvs-show`](display.md#photographs-hvs-show) in
+the console, `rtc clock`, the network as the desktop starts it (`gem`,
+`rng200`, `inet dhcp` and `sshd`, the first two of whose `dev` lines
+the first stage has too),
+[`hvs-show`](display.md#photographs-hvs-show) in
 place of `hvs`, and `showoff` ([slideshow.md](slideshow.md)), which plays
 the show bundle in the folder `showoff` on a volume named `SHOW`, waited
 for up to 20 s. That can be the card's own FAT32 partition, named `SHOW`,
 with the folder beside the boot files; `tools/mkshow DIR` makes a sample
 one, which opens on its slideshows screen and whose first slide waits for
 a key. `dev /bin/showoff` in the first stage lets the player reach the
-firmware's mailbox, for its menu's Back to Raspberry Pi OS. There is no desktop, sound or
-network. The serial line is the shell's, so the player takes keys from a
+firmware's mailbox, for its menu's Back to Raspberry Pi OS. There is no desktop
+or sound, and the network serves nothing yet: the board answers `ping`
+and can fetch, but no one can log in over it. The serial line is the shell's, so the player takes keys from a
 USB keyboard or a remote alone, and once it ends `run showoff DIR` plays
 another. `PI5_ETC` goes with the other `pi5-` targets too, but
 `make release`, whose system volume is the desktop's. Its first stage,
@@ -221,7 +225,7 @@ volume, the board came up with the USB keyboard dead though `usb-hid`
 ran, and the cause is not yet known. `boot` then
 starts `pi5/etc/system`, the second: `sh` on the console, waited for,
 then `rtc clock`, `audio`, `usb-audio`, `hvs`, `hdmi-audio`, `gem`,
-`rng200`, `inet dhcp`, `ntp`, `font`, `wm`, `agentd` and `speech`. The inittab's
+`rng200`, `inet dhcp`, `ntp`, `sshd`, `font`, `wm`, `agentd` and `speech`. The inittab's
 `dev` lines name the second stage's drivers too, so that `boot` starts
 them with their devices from a system volume, booted with `root=` as a
 card the Installer wrote is ([Drivers from the system
@@ -254,6 +258,7 @@ card's volumes mounted, and nothing more.
 | `gem`, `inet dhcp` | the Ethernet port, RP1's GEM, serving `nic`, and the IPv4 stack over it at the address DHCP gives (see [The network on the Raspberry Pi 5](network.md#the-network-on-the-raspberry-pi-5)) |
 | `rng200` | the BCM2712's random number generator, at 0x107D208000, serving `random` (see [Randomness](devices.md#randomness)), started before `inet`, which keys TCP's first sequence numbers from it, and which TLS needs |
 | `ntp` | the time from the network, once `inet` registers: asked of the NTP server DHCP named, or `pool.ntp.org`, and given `rtc clock`, which writes it to the RTC; again every hour (see [The network](network.md#the-network)) |
+| `sshd` | the SSH server, on port 22 once `inet` is up: a shell or a command from another machine, for a key in `/etc/ssh/authorized_keys` (`make ssh-etc AUTHORIZED=PATH` stages one). Its host key is made at the first start and kept in `/etc/ssh` on the system volume, or made at every start where `/` is the initramfs (see [SSH](network.md#ssh)) |
 
 Nothing else of the demo's has a device here: no virtio-rng (`rng200`
 stands for it), no PCIe for `pcie virt`, and no `sdhci pci`. The first

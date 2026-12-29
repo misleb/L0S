@@ -1,0 +1,335 @@
+; sshd.l0 -- SSH 2's server transport (RFC 4253), pure: the server's side
+; of ssh.l0's exchange. The client's version line and KEXINIT read; the
+; algorithms chosen from the client's lists; its ECDH_INIT answered with
+; our X25519 key and the exchange hash signed by our Ed25519 host key;
+; NEWKEYS both ways; and the ssh-userauth service accepted. After that
+; every packet of the protocols above, numbered 50 and up, is handed to
+; the caller (SshdPacket), which answers through sshd_send_payload.
+; Nothing here does I/O: the caller moves the bytes and gives the
+; randomness, as for the client.
+;
+; It speaks what ssh.l0 speaks, and reuses its packets, its keys'
+; derivation and its record (Ssh), whose fields keep the names of the
+; exchange: vs is the client's version line, ic the client's KEXINIT and
+; is ours, qc the client's X25519 public key, secret ours, hostkey our
+; host key's blob, wcipher ours (server to client) and rcipher the
+; client's. With the strict exchange (kex-strict-s-v00@openssh.com) the
+; client's KEXINIT must be its first packet, nothing else may come until
+; NEWKEYS, and each direction's numbers start again at its NEWKEYS. A
+; client that offers ext-info-c is told server-sig-algs, the signatures
+; a user's key may make. A second key exchange ends the connection, as
+; in the client.
+
+; What a step found: the userauth service asked for and accepted, so
+; that the caller's authentication may begin; a packet of the protocols
+; above, its payload; or the connection gone, and why.
+(data SshdEvent (SshdReady) (SshdPacket bytes) (SshdGone (list int)))
+
+; A server's connection: the transport's record, and the host key it
+; signs with.
+(data Sshd (Sshd (conn Ssh) (key SshKey)))
+
+; What a step gave: the connection after it, the bytes to send to the
+; client, and what happened, kept reversed while a step runs and put in
+; order as it ends (sshd_done).
+(data SshdOut (SshdOut (d Sshd) (send (list bytes)) (events (list SshdEvent))))
+
+; The stages: waiting for the client's version line, its KEXINIT, its
+; ECDH_INIT, its NEWKEYS, its SERVICE_REQUEST; up; closed; failed.
+(def sshd_stage_version () int 0)
+(def sshd_stage_kexinit () int 1)
+(def sshd_stage_init () int 2)
+(def sshd_stage_newkeys () int 3)
+(def sshd_stage_service () int 4)
+(def sshd_stage_up () int 5)
+(def sshd_stage_closed () int 6)
+(def sshd_stage_failed () int 7)
+
+; Whether d is up, for the caller's authentication and channels; and
+; whether it has ended.
+(def sshd_up ((d Sshd)) bool (eq (.stage (.conn d)) (sshd_stage_up)))
+(def sshd_ended ((d Sshd)) bool (ge (.stage (.conn d)) (sshd_stage_closed)))
+
+; ------------------------------------------------------------- the outcome
+
+; d with nothing yet to send or told.
+(def sshd_out ((d Sshd)) SshdOut (SshdOut d (nil bytes) (nil SshdEvent)))
+
+; o with the packet whose payload is p sealed and to be sent.
+(def sshd_put ((o SshdOut) (p bytes)) SshdOut
+  (match o
+    ((SshdOut d send evs)
+      (match d
+        ((Sshd s key)
+          (match (ssh_seal (.wr s) p)
+            ((SshSealed w b) (SshdOut (Sshd (.wr s w) key) (cons b send) evs))))))))
+
+; o with ev happened.
+(def sshd_emit ((o SshdOut) (ev SshdEvent)) SshdOut
+  (match o ((SshdOut d send evs) (SshdOut d send (cons ev evs)))))
+
+; o with its connection's record replaced by s.
+(def sshd_conn ((o SshdOut) (s Ssh)) SshdOut
+  (match o ((SshdOut d send evs) (SshdOut (.conn d s) send evs))))
+
+; o ended at stage st, saying why.
+(def sshd_end ((o SshdOut) (st int) (why (list int))) SshdOut
+  (let s (.conn (.d o))
+    (sshd_emit (sshd_conn o (.why (.stage s st) why)) (SshdGone why))))
+
+; o failed, saying why; nothing after it is read.
+(def sshd_fail ((o SshdOut) (why (list int))) SshdOut
+  (sshd_end o (sshd_stage_failed) why))
+
+; o's lists in order, as a step gives them.
+(def sshd_done ((o SshdOut)) SshdOut
+  (match o ((SshdOut d send evs) (SshdOut d (rev send) (rev evs)))))
+
+; ------------------------------------------------------------- starting
+
+; The algorithms we offer: the key exchange, and the strict exchange's
+; signal; the host key, ours being Ed25519; the ciphers, MACs (needed by
+; the lists, never used) and compression, as the client's.
+(def sshd_kex_offer () (list (list int))
+  (split_spaces "curve25519-sha256 curve25519-sha256@libssh.org kex-strict-s-v00@openssh.com"))
+(def sshd_hostkey_algs () (list (list int)) (split_spaces "ssh-ed25519"))
+
+; The signatures a user's key may make, as server-sig-algs tells them:
+; those sshkey.l0 checks.
+(def sshd_sig_algs () (list int) "ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256")
+
+; Our KEXINIT, with the 16-byte cookie given, offering the ciphers given.
+(def sshd_kexinit ((cookie bytes) (ciphers (list (list int)))) bytes
+  (ssh_join (cons (ssh_w_byte (ssh_msg_kexinit))
+    (cons cookie
+      (cons (ssh_w_names (sshd_kex_offer))
+        (cons (ssh_w_names (sshd_hostkey_algs))
+          (cons (ssh_w_names ciphers)
+            (cons (ssh_w_names ciphers)
+              (cons (ssh_w_names (ssh_mac_algs))
+                (cons (ssh_w_names (ssh_mac_algs))
+                  (cons (ssh_w_names (ssh_comp_algs))
+                    (cons (ssh_w_names (ssh_comp_algs))
+                      (cons (ssh_w_names (nil (list int)))
+                        (cons (ssh_w_names (nil (list int)))
+                          (cons (ssh_w_bool false) (cons (ssh_w_u32 0) (nil bytes)))))))))))))))))
+
+; A connection accepted, with host key key and the 32-byte X25519 secret
+; and 16-byte cookie the caller made at random: our version line and
+; KEXINIT to send, offering every cipher ssh.l0 speaks.
+(def sshd_start ((key SshKey) (secret bytes) (cookie bytes)) SshdOut
+  (sshd_start_with key secret cookie (ssh_cipher_algs)))
+
+; sshd_start, offering only the ciphers given, of ssh.l0's, as OpenSSH's
+; Ciphers setting narrows them.
+(def sshd_start_with ((key SshKey) (secret bytes) (cookie bytes) (ciphers (list (list int)))) SshdOut
+  (let (is (sshd_kexinit cookie ciphers)
+        s (Ssh (sshd_stage_version) (nil int) (nil int) (ssh_empty)
+               (ssh_empty) is secret (ssh_empty) false
+               (nil int) (nil int) (nil int)
+               (ssh_key_blob key) (ssh_empty) (ssh_empty) (ssh_empty) (ssh_plain_dir) (ssh_plain_dir)
+               (nil int) -1 0 0 0 0 (ssh_empty) false)
+        line (bytes_from_list (append (ssh_version) "\r\n")))
+    (sshd_done (sshd_put (SshdOut (Sshd s key) (cons line (nil bytes)) (nil SshdEvent)) is))))
+
+; ------------------------------------------------------------- reading
+
+; d after the bytes of b from i up to j came from the client.
+(def sshd_more ((d Sshd) (b bytes) (i int) (j int)) SshdOut
+  (let (s (.conn d)
+        held (bytes_concat (cons (.held s) (cons (bytes_slice b i j) (nil bytes)))))
+    (sshd_done (sshd_drain (sshd_out (.conn d (.held s held)))))))
+
+; o with what its held bytes hold read: the version line, then each
+; whole packet, until there is no more or it has ended.
+(def sshd_drain ((o SshdOut)) SshdOut
+  (let st (.stage (.conn (.d o)))
+    (if (eq st (sshd_stage_version)) (sshd_drain_version o)
+        (ge st (sshd_stage_closed)) o
+        (sshd_drain_packet o))))
+
+; The client's version line, if a whole line is held. Lines before one
+; that begins SSH- are passed over, as the client's own reader does.
+(def sshd_drain_version ((o SshdOut)) SshdOut
+  (let (s (.conn (.d o))
+        held (.held s)
+        nl (ssh_newline held 0))
+    (if (lt nl 0)
+        (if (gt (bytes_len held) 8192) (sshd_fail o "the client sent no version line") o)
+        (let (line (ssh_chomp (bytes_to_list (bytes_slice held 0 nl)))
+              rest (bytes_slice held (add nl 1) (bytes_len held)))
+          (if (not (starts_with line "SSH-")) (sshd_drain (sshd_conn o (.held s rest)))
+              (starts_with line "SSH-2.0-") (sshd_drain (sshd_conn o (.stage (.vs (.held s rest) line) (sshd_stage_kexinit))))
+              (sshd_fail o (append "the client speaks another SSH: " line)))))))
+
+; The packet at the start of the held bytes, if it is whole, and those
+; after it.
+(def sshd_drain_packet ((o SshdOut)) SshdOut
+  (let (s (.conn (.d o))
+        held (.held s))
+    (match (ssh_unseal (.rd s) held)
+      ((SshNeed) o)
+      ((SshBad why) (sshd_fail o why))
+      ((SshGot p next r)
+        (let (seq (.seq (.rd s))
+              rest (bytes_slice held next (bytes_len held)))
+          (sshd_drain (sshd_message (sshd_conn o (.rd (.held s rest) r)) p seq)))))))
+
+; Whether the strict exchange's first round is still running.
+(def sshd_in_strict_kex ((s Ssh)) bool
+  (and (.strict s) (and (ge (.stage s) (sshd_stage_kexinit)) (le (.stage s) (sshd_stage_newkeys)))))
+
+; o after the payload p of packet seq came: by its number and the stage.
+(def sshd_message ((o SshdOut) (p bytes) (seq int)) SshdOut
+  (if (eq (bytes_len p) 0)
+      (sshd_fail o "an empty packet")
+      (let (s (.conn (.d o))
+            t (bytes_get p 0)
+            st (.stage s))
+        (if (eq t (ssh_msg_disconnect)) (sshd_end o (sshd_stage_closed) "the client disconnected")
+            (and (sshd_in_strict_kex s) (not (any_eq t (cons 20 (cons 21 (cons 30 (nil int)))))))
+            (sshd_fail o (append "the client sent message " (append (digits t) " during the strict key exchange")))
+            (any_eq t (cons 2 (cons 3 (cons 4 (nil int))))) o
+            (and (eq t (ssh_msg_kexinit)) (eq st (sshd_stage_kexinit))) (sshd_client_kexinit o p seq)
+            (eq t (ssh_msg_kexinit)) (sshd_fail o "the client asked for new keys, which sshd does not do")
+            (and (eq t (ssh_msg_ecdh_init)) (eq st (sshd_stage_init))) (sshd_ecdh_init o p)
+            (and (eq t (ssh_msg_newkeys)) (eq st (sshd_stage_newkeys))) (sshd_newkeys o)
+            (and (eq t (ssh_msg_service_request)) (eq st (sshd_stage_service))) (sshd_service o p)
+            (eq t (ssh_msg_ext_info)) o
+            (and (ge t 50) (eq st (sshd_stage_up))) (sshd_emit o (SshdPacket p))
+            (eq st (sshd_stage_up)) (sshd_put o (ssh_join (cons (ssh_w_byte (ssh_msg_unimplemented)) (cons (ssh_w_u32 seq) (nil bytes)))))
+            (sshd_fail o (append "the client sent message " (append (digits t) " out of turn")))))))
+
+; ------------------------------------------------------------- the exchange
+
+; The client's KEXINIT, packet seq: of each list, the first the client
+; names that we offer too, as RFC 4253 7.1 says the server chooses; the
+; strict exchange taken if the client offers it, and then its KEXINIT
+; must have been its first packet.
+(def sshd_client_kexinit ((o SshdOut) (p bytes) (seq int)) SshdOut
+  (match (ssh_name_lists p 17 10 (nil (list (list int))))
+    ((None) (sshd_fail o "the client's KEXINIT does not read"))
+    ((Some ls) (sshd_chosen o p ls seq (sshd_offered (.conn (.d o)))))))
+
+; The ciphers our KEXINIT offers.
+(def sshd_offered ((s Ssh)) (list (list int))
+  (match (ssh_name_lists (.is s) 17 3 (nil (list (list int))))
+    ((None) (ssh_cipher_algs))
+    ((Some ls) (nth ls 2))))
+
+; The rest of sshd_client_kexinit, with the client's KEXINIT p, its
+; lists ls, and the ciphers we offer.
+(def sshd_chosen ((o SshdOut) (p bytes) (ls (list (list (list int)))) (seq int) (ours (list (list int)))) SshdOut
+  (let (kex (ssh_choose (nth ls 0) (ssh_kex_algs))
+        hk (ssh_choose (nth ls 1) (sshd_hostkey_algs))
+        rc (ssh_choose (nth ls 2) ours)
+        wc (ssh_choose (nth ls 3) ours)
+        comp (and (any_eq "none" (nth ls 6)) (any_eq "none" (nth ls 7)))
+        strict (any_eq "kex-strict-c-v00@openssh.com" (nth ls 0))
+        s (.conn (.d o)))
+    (if (is_empty kex) (sshd_fail o "the client offers no key exchange sshd speaks (curve25519-sha256)")
+        (is_empty hk) (sshd_fail o "the client takes no host key of sshd's (ssh-ed25519)")
+        (or (is_empty wc) (is_empty rc)) (sshd_fail o "the client offers no cipher sshd speaks")
+        (not comp) (sshd_fail o "the client insists on compression")
+        (and strict (not (eq seq 0))) (sshd_fail o "the client's KEXINIT was not its first packet")
+        (sshd_conn o (.rcipher (.wcipher (.hostalg (.strict (.ic (.stage s (sshd_stage_init)) p) strict) hk) wc) rc)))))
+
+; The exchange hash H (RFC 8731 3.1), as the client makes it: SHA-256 of
+; both version lines, both KEXINITs, our host key, both public keys and
+; the shared secret, the client's of each first.
+(def sshd_exchange_hash ((s Ssh) (qs bytes) (k bytes)) bytes
+  (let all (ssh_join (cons (ssh_w_text (.vs s))
+                       (cons (ssh_w_text (ssh_version))
+                         (cons (ssh_w_string (.ic s))
+                           (cons (ssh_w_string (.is s))
+                             (cons (ssh_w_string (.hostkey s))
+                               (cons (ssh_w_string (.qc s))
+                                 (cons (ssh_w_string qs) (cons k (nil bytes))))))))))
+    (sha256 all 0 (bytes_len all))))
+
+; The client's ECDH_INIT: its public key, which must be 32 bytes and not
+; of small order. The secret, H and its signature made, the reply sent,
+; then our NEWKEYS and our direction keyed (the server's letters, B and
+; D); then, if the client offered ext-info-c, EXT_INFO under the new
+; keys.
+(def sshd_ecdh_init ((o SshdOut) (p bytes)) SshdOut
+  (match (ssh_string_at p 1 (bytes_len p))
+    ((None) (sshd_fail o "the client's ECDH_INIT does not read"))
+    ((Some qcf)
+      (let (qc (ssh_field_bytes p qcf)
+            s (.conn (.d o)))
+        (if (not (eq (bytes_len qc) 32))
+            (sshd_fail o "the client's public key is not 32 bytes")
+            (let shared (x25519 (.secret s) qc)
+              (if (x25519_is_zero shared)
+                  (sshd_fail o "the client's public key is of small order")
+                  (sshd_keyed o qc (ssh_w_mpint shared)))))))))
+
+; The rest of sshd_ecdh_init, with the client's key and the secret.
+(def sshd_keyed ((o SshdOut) (qc bytes) (k bytes)) SshdOut
+  (let (s0 (.conn (.d o))
+        qs (x25519_base (.secret s0))
+        s1 (.qc s0 qc)
+        h (sshd_exchange_hash s1 qs k)
+        s2 (.sid (.h (.k s1 k) h) h)
+        sig (ssh_key_sign (.key (.d o)) h)
+        reply (ssh_join (cons (ssh_w_byte (ssh_msg_ecdh_reply))
+                          (cons (ssh_w_string (.hostkey s2)) (cons (ssh_w_string qs) (cons (ssh_w_string sig) (nil bytes))))))
+        o1 (sshd_put (sshd_put (sshd_conn o s2) reply) (ssh_w_byte (ssh_msg_newkeys)))
+        s3 (.conn (.d o1))
+        wr (ssh_keyed_dir s3 (.wr s3) (ssh_aead s3 (.wcipher s3) 66 68))
+        o2 (sshd_conn o1 (.stage (.wr s3 wr) (sshd_stage_newkeys))))
+    (if (sshd_ext_info_asked s3) (sshd_put o2 (sshd_ext_info)) o2)))
+
+; Whether the client's KEXINIT offers ext-info-c.
+(def sshd_ext_info_asked ((s Ssh)) bool
+  (match (ssh_name_lists (.ic s) 17 1 (nil (list (list int))))
+    ((None) false)
+    ((Some ls) (any_eq "ext-info-c" (head ls)))))
+
+; EXT_INFO (RFC 8308): one extension, server-sig-algs.
+(def sshd_ext_info () bytes
+  (ssh_join (cons (ssh_w_byte (ssh_msg_ext_info))
+                  (cons (ssh_w_u32 1) (cons (ssh_w_text "server-sig-algs") (cons (ssh_w_text (sshd_sig_algs)) (nil bytes)))))))
+
+; The client's NEWKEYS: its direction keyed, by the client's letters, A
+; and C.
+(def sshd_newkeys ((o SshdOut)) SshdOut
+  (let (s (.conn (.d o))
+        rd (ssh_keyed_dir s (.rd s) (ssh_aead s (.rcipher s) 65 67)))
+    (sshd_conn o (.stage (.rd s rd) (sshd_stage_service)))))
+
+; The client's SERVICE_REQUEST: ssh-userauth accepted, and the caller
+; told the connection is up; any other refused.
+(def sshd_service ((o SshdOut) (p bytes)) SshdOut
+  (match (ssh_string_at p 1 (bytes_len p))
+    ((None) (sshd_fail o "the client's SERVICE_REQUEST does not read"))
+    ((Some f)
+      (if (not (ssh_field_is p f "ssh-userauth"))
+          (sshd_quit o 7 (append "no such service: " (ssh_field_text p f)))
+          (let o1 (sshd_put o (ssh_join (cons (ssh_w_byte (ssh_msg_service_accept)) (cons (ssh_w_text "ssh-userauth") (nil bytes)))))
+            (sshd_emit (sshd_conn o1 (.stage (.conn (.d o1)) (sshd_stage_up))) (SshdReady)))))))
+
+; ------------------------------------------------------------- sending
+
+; d with the payload p sent, as one packet.
+(def sshd_send_payload ((d Sshd) (p bytes)) SshdOut
+  (sshd_done (sshd_put (sshd_out d) p)))
+
+; d with the payloads ps sent, a packet each, in order.
+(def sshd_send_all ((d Sshd) (ps (list bytes))) SshdOut
+  (sshd_done (sshd_put_all (sshd_out d) ps)))
+
+; o with each of ps sealed and to be sent.
+(def sshd_put_all ((o SshdOut) (ps (list bytes))) SshdOut
+  (if (is_empty ps) o (sshd_put_all (sshd_put o (head ps)) (tail ps))))
+
+; o ended by us: a DISCONNECT with reason code, saying why.
+(def sshd_quit ((o SshdOut) (code int) (why (list int))) SshdOut
+  (sshd_end (sshd_put o (ssh_join (cons (ssh_w_byte (ssh_msg_disconnect))
+                                     (cons (ssh_w_u32 code) (cons (ssh_w_text why) (cons (ssh_w_text "") (nil bytes)))))))
+            (sshd_stage_closed) why))
+
+; d ended by us, by application (11), saying why.
+(def sshd_disconnect ((d Sshd) (why (list int))) SshdOut
+  (sshd_done (sshd_quit (sshd_out d) 11 why)))
