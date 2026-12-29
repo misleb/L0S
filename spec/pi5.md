@@ -104,8 +104,9 @@ widens again (below).
 make pi5-card PI5_ETC=pi5/show
 ```
 
-makes the same card with [pi5/show](../pi5/show/inittab) as its `/etc` in
-place of `pi5/etc`: the first stage is the same, and the second is `sh` on
+([slideshow.md](slideshow.md#on-a-raspberry-pi-5) has the steps, with the
+sample show and what [a 4K monitor](slideshow.md#on-a-4k-monitor) needs) makes the same card with
+[pi5/show](../pi5/show/inittab) as its `/etc` in place of `pi5/etc`: the first stage is the same, and the second is `sh` on
 the console, `rtc clock`, the network as the desktop starts it (`gem`,
 `rng200`, `inet dhcp` and `sshd`, the first two of whose `dev` lines
 the first stage has too),
@@ -117,8 +118,9 @@ with the folder beside the boot files; `tools/mkshow DIR` makes a sample
 one, which opens on its slideshows screen and whose first slide waits for
 a key. `dev /bin/showoff` in the first stage lets the player reach the
 firmware's mailbox, for its menu's Back to Raspberry Pi OS. There is no desktop
-or sound, and the network serves nothing yet: the board answers `ping`
-and can fetch, but no one can log in over it. The serial line is the shell's, so the player takes keys from a
+or sound; over the network the board answers `ping`, can fetch, and
+serves SSH, so a shell can be had from another machine by a key in
+`/etc/ssh/authorized_keys` ([SSH](network.md#ssh)). The serial line is the shell's, so the player takes keys from a
 USB keyboard or a remote alone, and once it ends `run showoff DIR` plays
 another. `PI5_ETC` goes with the other `pi5-` targets too, but
 `make release`, whose system volume is the desktop's. Its first stage,

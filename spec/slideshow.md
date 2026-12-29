@@ -9,11 +9,11 @@ screen, and stored as raw pixels, so nothing is decoded or scaled here.
 
 It is a command, not an app of the desktop. It has no window, and is the
 display driver's one client, so it runs in place of `wm`, never beside
-it. `make showoff` boots it on QEMU with a sample show
-([below](#the-sample-show)), and a card made with `PI5_ETC=pi5/show` plays
-one on a Raspberry Pi 5, over `hvs-show`
-([pi5.md](pi5.md#a-card-that-plays-a-slideshow)). The desktop's inittabs
-do not start it.
+it. A Raspberry Pi 5 is where to see it, over `hvs-show`:
+[On a Raspberry Pi 5](#on-a-raspberry-pi-5) makes a card that plays the
+sample show. `make showoff` boots the same show on QEMU, which shows its
+photographs alone, by cuts ([On QEMU](#on-qemu)). The desktop's inittabs do
+not start it.
 
 ## The bundle
 
@@ -144,6 +144,103 @@ Cr for each 2 by 2 pixels:
 | 68 to 88 | the chroma: its offset; width / 2; height / 2; bytes a row, width; its bytes; its CRC-32 |
 | 92 | the header's CRC-32 |
 
+## Making a bundle
+
+For whoever writes a bundle without ShowOff, a program or an AI. The
+fields are above; this is the order to work in, what must be worked out,
+and what goes wrong unsaid. [tools/mkshow](../tools/mkshow) is a whole
+writer in Python, with both raw images, captions, a pan, a zoom, clips and
+a grid; start from its `sealed`, `planar`, `packed` and `asset`. Its show
+`bars` has damaged files on purpose, which are not to be copied.
+
+1. **Take the screen's size** from the display the show is for. Nothing is
+   scaled to it later.
+2. **Fit each photograph** within it, upright, keeping its shape, and
+   write it at that size, with no bars of its own: the player centers it
+   on `background`.
+3. **Write each raw image**, name it by its own bytes, and note its path.
+4. **Write each `show.json`**, then `catalog.json`.
+
+A small bundle's two JSON files, without the images. `catalog.json`:
+
+```json
+{"format": "showoff-catalog", "version": 1,
+ "screen": {"width": 1920, "height": 1080}, "selected": "trip",
+ "shows": [{"id": "trip", "show": "shows/trip/show.json"}]}
+```
+
+`shows/trip/show.json`, of one slide, which fades in and has a caption and
+a zoom:
+
+```json
+{"format": "showoff-show", "version": 1, "id": "trip",
+ "background": "#000000", "loop": true, "defaultDurationMs": 6000,
+ "transition": {"kind": "fade", "durationMs": 800},
+ "items": [
+  {"kind": "still",
+   "image": "assets/0a/0a112233445566778899aabbccddeeff.raw",
+   "caption": {"image": "assets/1b/1b112233445566778899aabbccddeeff.raw",
+               "x": 760, "y": 1000},
+   "panSource": {"image": "assets/2c/2c112233445566778899aabbccddeeff.raw",
+                 "from": {"x": 0, "y": 0, "width": 2880, "height": 1620},
+                 "to": {"x": 480, "y": 270, "width": 1920, "height": 1080},
+                 "durationMs": 6000, "easing": "linear"}}]}
+```
+
+- **Digests.** `mkshow` takes the first 32 hex digits of the SHA-256 of
+  the whole file, header and all. The same file used twice is then one
+  asset.
+- **NV12 from RGB**, for photographs. With R, G and B from 0 to 255 as
+  sRGB has them, not made linear first: Y = 0.2126 R + 0.7152 G + 0.0722 B,
+  Cb = 128 + (B - Y) / 1.8556, Cr = 128 + (R - Y) / 1.5748, each rounded
+  and kept to 0 to 255, and Cb and Cr averaged over each 2 by 2 pixels.
+  This is the full range: the usual 16 to 235 looks washed out, and nothing
+  refuses it. A photograph fitted to an odd side loses a row or column.
+- **Captions** are pictures: the player draws no text, and passes over a
+  `text` field. Draw the words, and any shade behind them, on a clear
+  ground, as packed pixels of format 3, blue, green and red each
+  multiplied by alpha / 255. A row's bytes, `width * 4` rounded up to a
+  multiple of 32, times the height are at most 1,966,080: 256 rows at 1,920
+  wide.
+- **Pans and zooms** need a photograph in NV12, of the same picture as
+  `image`, which is shown where the driver cannot move it. For a pan it
+  covers the screen; for a zoom each view is from half the screen's size
+  to one and a half times it, each way, all the time. Give a view the
+  screen's shape, or the picture is stretched, and keep it inside the
+  photograph, or it is cut to it. The photograph takes at most 40 MiB, its
+  rows rounded up to 32 bytes: 5760 by 4072 fits.
+- **A grid's pages** are pictures of the screen's size with every tile
+  drawn, and any title: the player adds only the gold box. Tiles go in the
+  order of `shows`, row by row, and there are exactly as many pages as they
+  need. Leave `grid` out for a show that plays at once.
+- **Clips** need a record that agrees with the stream frame by frame, so it
+  cannot be written by hand. `SETTINGS` in
+  [make.py](../tools/hevc-testdata/make.py) are x265's for a stream the
+  decoder takes, and `stream_facts` and `record` in
+  [facts.py](../tools/hevc-testdata/facts.py) make the record from one.
+  They are the test clips' tools, and need `x265` and `ffmpeg`. Without
+  them, leave `clip` out: the video is its still picture.
+
+**What fails unsaid.** A show, a photograph or a clip that is refused is
+said on the `PLAYER ` lines, with why. A `transition`, `caption` or
+`panSource` whose JSON is wrong is only left out, with no line. So check
+these before writing:
+
+- a push has `"easing": "smooth"`, a `panSource` `"easing": "linear"`;
+- whole numbers are written so, `800` and not `800.0`, everywhere but in a
+  VIEW; there, at most two decimals, no exponent and nothing below 0, so
+  round what was computed;
+- a transition is at most 10,000 ms, and a caption's `x` and `y` are both
+  there;
+- digests are lowercase, and `xx` is the digest's own first two.
+
+The player's `show:` line counts the slides pushed to, those that pan or
+zoom and those with a clip: fewer than were written means one was left
+out. Fades and captions are not counted. Try a show on a Pi 5
+([below](#on-a-raspberry-pi-5)): QEMU's display does none of these
+([Limits](#limits)), so a boot there tries only the photographs and that
+the show is taken.
+
 ## The player
 
 ```
@@ -254,21 +351,100 @@ state of the clips is `film.l0`'s, pure, and `films.l0` asks and is told.
 
 ## The sample show
 
-`make showoff` boots the player on QEMU, on a screen of 1920×1080, in
-place of the desktop ([demo/showoff/etc](../demo/showoff/etc/inittab)),
-with a show [tools/mkshow](../tools/mkshow) makes on a FAT32 disk,
-`build/showoff.img`: `bars`, eight slides of color bars, one of a duration
-of 0, three of them damaged on purpose, a CRC, an end cut short and a byte
-too many. The five others go round until Q. Where the driver serves them,
-their transitions are a cut, fades and a push, three have a caption, the
-one pushed in zooms for 6 s into a larger photograph, and the last pans
-for 6 s across another. A second show, `ramp`, of one slide, and a third,
-`clips`, are there for the slideshows screen, a grid of the three. `clips`
-is two photographs and three videos, whose clip is the pattern the
-decoder's tests use: one plays whole, under a caption, one is pushed in and
-cut, and one, its stream cut short, is left out. On QEMU they are still
-pictures.
-`tests/showoff.sh` ([testing.md](testing.md)) plays `bars`.
+[tools/mkshow](../tools/mkshow) makes it, for a screen of 1920×1080: three
+shows, and a grid of them for the slideshows screen.
+
+- `bars`, the one selected, is eight slides of color bars, one of a
+  duration of 0, which waits for a key, and three damaged on purpose, a
+  CRC, an end cut short and a byte too many, which are left out. The five
+  others go round until Q. Their transitions are a cut, fades and a push,
+  three have a caption, the one pushed in zooms for 6 s into a larger
+  photograph, and the last pans for 6 s across another.
+- `ramp` is one slide.
+- `clips` is two photographs and three videos, whose clip is the pattern
+  the decoder's tests use: one plays whole, under a caption, one is pushed
+  in and cut, and one, its stream cut short, is left out.
+
+### On a Raspberry Pi 5
+
+A card that starts straight into the slideshows screen, from the top of
+the project:
+
+```
+make pi5-card PI5_ETC=pi5/show PI5_ARGS=hdmi=boot
+tools/mkshow build/pi5-show
+```
+
+`hdmi=boot` is there for a 4K monitor ([below](#on-a-4k-monitor)), and does
+no harm on another.
+
+1. **Format a card** with a Master Boot Record and one FAT32 partition
+   named `SHOW`, in capitals. This erases the card.
+2. **Copy onto it** the files in `build/pi5-card`, not the folder, and
+   beside them the folder `build/pi5-show/showoff`:
+
+   ```
+   SHOW/   l0.img  input.bin  config.txt  cmdline.txt
+           bcm2712-rpi-5-b.dtb  bcm2712d0-rpi-5-b.dtb
+           showoff/   catalog.json  shows/  assets/
+   ```
+
+3. **Connect the monitor to HDMI0**, the port beside the USB-C power, and
+   turn it on before the board. Plug in a USB keyboard or a remote's
+   receiver, which is all the player takes keys from here.
+4. **Power it on.** The arrows move the gold box and Enter plays the show
+   in it. The first slide of `bars` waits for Right. Space pauses, and Esc
+   comes back to the slideshows screen ([the keys](#the-player)). Esc there
+   opens the menu, to restart or power off.
+
+**Another show**, ShowOff's or one's own, goes in place of the folder
+`showoff`, with `catalog.json` directly in it.
+
+**A Pi 5 that runs L0S from a system volume** needs no new card. With the
+folder `showoff` on a volume named `SHOW`, `startup use slideshow` at its
+shell plays it from the next boot on, and `startup revert` brings the
+desktop back ([boot.md](boot.md#changing-what-starts)). On a 4K
+monitor it needs `hdmi=boot` too ([below](#on-a-4k-monitor)).
+
+If the screen stays black, the serial line has the shell, and `dmesg`
+there says what each driver found. Fades, captions, pans, zooms, clips and
+the slideshows screen need the D0 stepping of the board's chip
+([display.md](display.md#photographs-hvs-show)).
+[pi5.md](pi5.md#a-card-that-plays-a-slideshow) says what else the card
+starts.
+
+### On a 4K monitor
+
+A show plays only on a screen of the size it was made for, and the driver
+sets the monitor's preferred size ([display.md](display.md)). So on a 4K
+monitor a show for 1920×1080, as the sample is, is refused, and nothing
+plays; the player's line says `the show is for 1920x1080, the screen is
+3840x2160`.
+
+- **To play it**, boot with `hdmi=boot`, which keeps the firmware's
+  1920×1080 and leaves the monitor to scale it up. `PI5_ARGS=hdmi=boot`
+  builds a card so. On one already made, `cmdline.txt` on its boot
+  partition is to say
+
+  ```
+  --l0-args hdmi=boot
+  ```
+
+  with any other arguments it had after it. The desktop booted from that
+  partition is then 1920×1080 too, until the word is taken out.
+- **To play at 4K**, leave `hdmi=boot` out, and make the show for
+  3840×2160: `screen` in `catalog.json`, and every photograph fitted to it.
+  `mkshow` makes only 1920×1080. This has not been tried on a board
+  ([Limits](#limits)).
+
+### On QEMU
+
+`make showoff` boots the player on a screen of 1920×1080, in place of the
+desktop ([demo/showoff/etc](../demo/showoff/etc/inittab)), with the sample
+show on a FAT32 disk, `build/showoff.img`. It shows the photographs of
+`bars` by cuts, and none of the rest ([Limits](#limits)): it is for trying
+a change to the player with no board, not for seeing a show.
+`tests/showoff.sh` ([testing.md](testing.md)) plays it.
 
 ## Limits
 
@@ -288,13 +464,14 @@ pictures.
   `tryboot.txt` says. On a card with neither, as `make pi5-card` makes it,
   it looks on USB, then starts over, and L0S is not booted again until the
   power is taken off and put back.
-- **A photograph of 1920×1080 takes some 1.2 s to read from a Pi 5's
-  card**, and a pan's source of 1920×3414 some 4 s, so a slide after one
-  timed for less comes late. The others came at most 66 ms after their
-  time, but for one after damaged files. A pan there now and then holds a
-  frame a refresh or two too long.
-- **A photograph of 1920×1080, 3 MB, takes some 7 s to read on QEMU**, so
-  slides there come later than their times. The player says how much.
+- **A slide after one shorter than its own photograph takes to read comes
+  late.** From a Pi 5's card, on four lines at 50 MHz, photographs of 1.0
+  to 9.8 MB took 0.10 to 0.71 s; from a card that is read on one line at
+  25 MHz the largest would take some 4 s
+  ([storage.md](storage.md#limits)).
+- **On QEMU a photograph of 1920×1080, 3 MB, takes some 2 s**, to read and
+  to make packed pixels of. The player says how long each took, and how
+  late a slide came.
 - **No start on a screen 4096 wide by 2160** where the driver has no
   `yuv`: a photograph's buffer there would be past the 64 MiB a process
   can share at once, and the player says so and ends.
@@ -311,6 +488,9 @@ pictures.
 - **A clip on a card too slow for it** passes frames over, and the clip
   after it is not read ahead meanwhile.
 - **One size of screen.** A show for another size than the display's mode
-  is refused, not scaled.
+  is refused, not scaled ([On a 4K monitor](#on-a-4k-monitor)).
+- **No show has been played at 3840×2160 on a board**, nor one with
+  `hdmi=boot` on a 4K monitor: `hvs-show` has been seen on one Pi 5 alone,
+  at 1920×1080.
 - **Nothing tells of a volume mounted**, so the folder is looked for every
   100 ms.
