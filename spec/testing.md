@@ -603,8 +603,10 @@ Ctrl-C as a person would:
   end, and send them back, which that client checks; and `net tcp` show
   no connection is left.
 - `sshd`, with a forward from a port of the host's loopback to port 22
-  of the board, has [the host's OpenSSH `ssh`](../tests/e2e/sshd/peer.sh)
-  log in to `sshd` by the ssh case's user key, against the host key
+  of the board, starts `sshd` with no `inet`, which the shell starts 8 s
+  later, past `inet_open`'s 5 s, and has [the host's OpenSSH
+  `ssh`](../tests/e2e/sshd/peer.sh) log in to `sshd` once it listens, by
+  the ssh case's user key, against the host key
   staged in the case's `/etc/ssh`: a command's output, `exit 3`'s
   status, a shell on a pty to which a line is typed, another key
   refused, and `reboot`, from a session, ends the boot.

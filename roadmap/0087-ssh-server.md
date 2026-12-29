@@ -115,3 +115,6 @@ over a channel.
   staged as `/etc/ssh/authorized_keys`, which `tools/mkrelease` leaves
   out of a release as it does the private key: a release's
   authorized_keys would let its builder into every board installing it.
+- 2026-12-28: sshd exited on a Pi 5 before DHCP gave inet an address:
+  `inet_open` waits only 5 s. It now waits for inet as long as it takes,
+  and says so once; the e2e case starts inet 8 s after sshd.

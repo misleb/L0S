@@ -260,7 +260,7 @@ card's volumes mounted, and nothing more.
 | `gem`, `inet dhcp` | the Ethernet port, RP1's GEM, serving `nic`, and the IPv4 stack over it at the address DHCP gives (see [The network on the Raspberry Pi 5](network.md#the-network-on-the-raspberry-pi-5)) |
 | `rng200` | the BCM2712's random number generator, at 0x107D208000, serving `random` (see [Randomness](devices.md#randomness)), started before `inet`, which keys TCP's first sequence numbers from it, and which TLS needs |
 | `ntp` | the time from the network, once `inet` registers: asked of the NTP server DHCP named, or `pool.ntp.org`, and given `rtc clock`, which writes it to the RTC; again every hour (see [The network](network.md#the-network)) |
-| `sshd` | the SSH server, on port 22 once `inet` is up: a shell or a command from another machine, for a key in `/etc/ssh/authorized_keys` (`make ssh-etc AUTHORIZED=PATH` stages one). Its host key is made at the first start and kept in `/etc/ssh` on the system volume, or made at every start where `/` is the initramfs (see [SSH](network.md#ssh)) |
+| `sshd` | the SSH server, on port 22 once `inet` is up, waited for however long DHCP takes: a shell or a command from another machine, for a key in `/etc/ssh/authorized_keys` (`make ssh-etc AUTHORIZED=PATH` stages one). Its host key is made at the first start and kept in `/etc/ssh` on the system volume, or made at every start where `/` is the initramfs (see [SSH](network.md#ssh)) |
 
 Nothing else of the demo's has a device here: no virtio-rng (`rng200`
 stands for it), no PCIe for `pcie virt`, and no `sdhci pci`. The first

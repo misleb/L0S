@@ -534,7 +534,10 @@ command run by L0S's client over the transport.
 
 **The server.** `/sbin/sshd [PORT]` listens on port 22, or PORT, once
 `inet` is up, and says so with its host key's fingerprint and how many
-keys may log in. Its host key is `/etc/ssh/ssh_host_ed25519_key`, an
+keys may log in. It waits for `inet` as long as it takes, looking four
+times a second and saying once that it waits: `inet` registers only
+once it has an address, which DHCP may give late, or after a cable is
+put in. Its host key is `/etc/ssh/ssh_host_ed25519_key`, an
 OpenSSH private key file; with none it makes one from `random`'s bytes
 and writes it there as `ssh-keygen` would (`ssh_key_text`), or, where it
 cannot, keeps it for this run only, which it warns of. Each connection
