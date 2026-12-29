@@ -15,7 +15,7 @@
 #   5. after five slides it ends with PLAYER result: PASS, and the board
 #      stops with status 0
 #
-# The player reads a photograph of the screen's size in some 7 s here.
+# The player reads a photograph of the screen's size in some 2 s here.
 # Run from the top of the project, after make showoff-initramfs
 # build/showoff.img.
 set -u
