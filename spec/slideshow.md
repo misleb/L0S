@@ -9,11 +9,11 @@ screen, and stored as raw pixels, so nothing is decoded or scaled here.
 
 It is a command, not an app of the desktop. It has no window, and is the
 display driver's one client, so it runs in place of `wm`, never beside
-it. `make showoff` boots it on QEMU with a sample show
-([below](#the-sample-show)), and a card made with `PI5_ETC=pi5/show` plays
-one on a Raspberry Pi 5, over `hvs-show`
-([pi5.md](pi5.md#a-card-that-plays-a-slideshow)). The desktop's inittabs
-do not start it.
+it. A Raspberry Pi 5 is where to see it, over `hvs-show`:
+[On a Raspberry Pi 5](#on-a-raspberry-pi-5) makes a card that plays the
+sample show. `make showoff` boots the same show on QEMU, which shows its
+photographs alone, by cuts ([On QEMU](#on-qemu)). The desktop's inittabs do
+not start it.
 
 ## The bundle
 
@@ -236,7 +236,8 @@ these before writing:
 
 The player's `show:` line counts the slides pushed to, those that pan or
 zoom and those with a clip: fewer than were written means one was left
-out. Fades and captions are not counted. QEMU's display does none of these
+out. Fades and captions are not counted. Try a show on a Pi 5
+([below](#on-a-raspberry-pi-5)): QEMU's display does none of these
 ([Limits](#limits)), so a boot there tries only the photographs and that
 the show is taken.
 
@@ -350,21 +351,79 @@ state of the clips is `film.l0`'s, pure, and `films.l0` asks and is told.
 
 ## The sample show
 
-`make showoff` boots the player on QEMU, on a screen of 1920×1080, in
-place of the desktop ([demo/showoff/etc](../demo/showoff/etc/inittab)),
-with a show [tools/mkshow](../tools/mkshow) makes on a FAT32 disk,
-`build/showoff.img`: `bars`, eight slides of color bars, one of a duration
-of 0, three of them damaged on purpose, a CRC, an end cut short and a byte
-too many. The five others go round until Q. Where the driver serves them,
-their transitions are a cut, fades and a push, three have a caption, the
-one pushed in zooms for 6 s into a larger photograph, and the last pans
-for 6 s across another. A second show, `ramp`, of one slide, and a third,
-`clips`, are there for the slideshows screen, a grid of the three. `clips`
-is two photographs and three videos, whose clip is the pattern the
-decoder's tests use: one plays whole, under a caption, one is pushed in and
-cut, and one, its stream cut short, is left out. On QEMU they are still
-pictures.
-`tests/showoff.sh` ([testing.md](testing.md)) plays `bars`.
+[tools/mkshow](../tools/mkshow) makes it, for a screen of 1920×1080: three
+shows, and a grid of them for the slideshows screen.
+
+- `bars`, the one selected, is eight slides of color bars, one of a
+  duration of 0, which waits for a key, and three damaged on purpose, a
+  CRC, an end cut short and a byte too many, which are left out. The five
+  others go round until Q. Their transitions are a cut, fades and a push,
+  three have a caption, the one pushed in zooms for 6 s into a larger
+  photograph, and the last pans for 6 s across another.
+- `ramp` is one slide.
+- `clips` is two photographs and three videos, whose clip is the pattern
+  the decoder's tests use: one plays whole, under a caption, one is pushed
+  in and cut, and one, its stream cut short, is left out.
+
+### On a Raspberry Pi 5
+
+A card that starts straight into the slideshows screen, from the top of
+the project:
+
+```
+make pi5-card PI5_ETC=pi5/show PI5_ARGS=hdmi=boot
+tools/mkshow build/pi5-show
+```
+
+1. **Format a card** with a Master Boot Record and one FAT32 partition
+   named `SHOW`, in capitals. This erases the card.
+2. **Copy onto it** the files in `build/pi5-card`, not the folder, and
+   beside them the folder `build/pi5-show/showoff`:
+
+   ```
+   SHOW/   l0.img  input.bin  config.txt  cmdline.txt
+           bcm2712-rpi-5-b.dtb  bcm2712d0-rpi-5-b.dtb
+           showoff/   catalog.json  shows/  assets/
+   ```
+
+3. **Connect the monitor to HDMI0**, the port beside the USB-C power, and
+   turn it on before the board. Plug in a USB keyboard or a remote's
+   receiver, which is all the player takes keys from here.
+4. **Power it on.** The arrows move the gold box and Enter plays the show
+   in it. The first slide of `bars` waits for Right. Space pauses, and Esc
+   comes back to the slideshows screen ([the keys](#the-player)). Esc there
+   opens the menu, to restart or power off.
+
+`hdmi=boot` keeps the screen at the firmware's 1920×1080. Without it the
+driver sets the monitor's preferred size ([display.md](display.md)), and on
+a 4K monitor the player refuses the show, `the show is for 1920x1080, the
+screen is 3840x2160`, and nothing plays. For a show made for the monitor's
+own size, leave `PI5_ARGS` out.
+
+**Another show**, ShowOff's or one's own, goes in place of the folder
+`showoff`, with `catalog.json` directly in it.
+
+**A Pi 5 that runs L0S from a system volume** needs no new card. With the
+folder `showoff` on a volume named `SHOW`, `startup use slideshow` at its
+shell plays it from the next boot on, and `startup revert` brings the
+desktop back ([boot.md](boot.md#changing-what-starts)). `hdmi=boot` then
+goes in its boot partition's `cmdline.txt`, after `--l0-args`.
+
+If the screen stays black, the serial line has the shell, and `dmesg`
+there says what each driver found. Fades, captions, pans, zooms, clips and
+the slideshows screen need the D0 stepping of the board's chip
+([display.md](display.md#photographs-hvs-show)).
+[pi5.md](pi5.md#a-card-that-plays-a-slideshow) says what else the card
+starts.
+
+### On QEMU
+
+`make showoff` boots the player on a screen of 1920×1080, in place of the
+desktop ([demo/showoff/etc](../demo/showoff/etc/inittab)), with the sample
+show on a FAT32 disk, `build/showoff.img`. It shows the photographs of
+`bars` by cuts, and none of the rest ([Limits](#limits)): it is for trying
+a change to the player with no board, not for seeing a show.
+`tests/showoff.sh` ([testing.md](testing.md)) plays it.
 
 ## Limits
 
@@ -384,13 +443,14 @@ pictures.
   `tryboot.txt` says. On a card with neither, as `make pi5-card` makes it,
   it looks on USB, then starts over, and L0S is not booted again until the
   power is taken off and put back.
-- **A photograph of 1920×1080 takes some 1.2 s to read from a Pi 5's
-  card**, and a pan's source of 1920×3414 some 4 s, so a slide after one
-  timed for less comes late. The others came at most 66 ms after their
-  time, but for one after damaged files. A pan there now and then holds a
-  frame a refresh or two too long.
-- **A photograph of 1920×1080, 3 MB, takes some 7 s to read on QEMU**, so
-  slides there come later than their times. The player says how much.
+- **A slide after one shorter than its own photograph takes to read comes
+  late.** From a Pi 5's card, on four lines at 50 MHz, photographs of 1.0
+  to 9.8 MB took 0.10 to 0.71 s; from a card that is read on one line at
+  25 MHz the largest would take some 4 s
+  ([storage.md](storage.md#limits)).
+- **On QEMU a photograph of 1920×1080, 3 MB, takes some 2 s**, to read and
+  to make packed pixels of. The player says how long each took, and how
+  late a slide came.
 - **No start on a screen 4096 wide by 2160** where the driver has no
   `yuv`: a photograph's buffer there would be past the 64 MiB a process
   can share at once, and the player says so and ends.
