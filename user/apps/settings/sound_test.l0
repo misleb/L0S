@@ -1,0 +1,119 @@
+; sound_test.l0 -- tests of Settings' Sound panel: what it shows, what a
+; click asks of the audio server, and what is kept in /etc/audio.
+
+; Two speakers and a microphone, the first speaker the default.
+(def devs_text () (list int)
+  "1 out hdmi0 2 32000,48000 default\n2 out usb-speaker 2 48000\n3 in usb-microphone 1 16000 default\n")
+
+; A message from the audio server, pid 9.
+(def from_audio ((text (list int))) Message (message_new 9 text))
+
+; s with its next request out, as snd_sent leaves it once it is sent.
+(def sent ((s SgSound)) SgSound
+  (.asking (.todo s (tail (.todo s))) (head (.todo s))))
+
+; The panel with the server found and its devices known, / writable.
+(def panel () SgSound
+  (let (s (sent (snd_found (.writable (snd_new) true) 5 6))
+        t (sent (snd_heard s (from_audio "ok"))))
+    (snd_heard t (from_audio (devs_text)))))
+
+; The panel laid out in Settings' window.
+(def shown ((s SgSound)) (list UiNode)
+  (ui_laid (settings_view (.panel (.sound (settings_new) s) "sound")) 820 600))
+
+; The panel after device 2 was clicked and the server said ok.
+(def chosen () SgSound
+  (snd_heard (sent (snd_update (panel) "outs.select.2")) (from_audio "ok")))
+
+; Found, it watches first, then asks the devices.
+(def test_asks () int
+  (let s (snd_found (snd_new) 5 6)
+    (add (check_strs "watch" (.todo s) (cons "watch" (nil (list int))))
+         (check_strs "devices" (.todo (snd_heard (sent s) (from_audio "ok"))) (cons "devices" (nil (list int)))))))
+
+; The devices, each of its kind, what it takes, and both headings.
+(def test_shows () int
+  (let ns (shown (panel))
+    (add (check_bool "an output" (ui_has_target ns "outs.select.2") true)
+         (add (check_bool "an input" (ui_has_target ns "ins.select.3") true)
+              (add (check_bool "its rates" (ui_has_text ns "2 channels at 32000, 48000 Hz") true)
+                   (check_bool "one channel" (ui_has_text ns "1 channel at 16000 Hz") true))))))
+
+(def test_shows_none () int
+  (add (check_bool "no server" (ui_has_text (shown (snd_new)) "No Audio Server") true)
+       (add (check_bool "not yet known" (ui_has_text (shown (snd_found (snd_new) 5 6)) "Finding Devices...") true)
+            (check_bool "no input" (ui_has_text (shown (.devices (panel) (audio_devices_of "1 out a 2 48000 default\n"))) "No input devices") true))))
+
+; The sidebar opens the panel.
+(def test_sidebar () int
+  (check_str "sound" (.panel (settings_update (settings_new) "side.select.sound" (UiOther 0 ""))) "sound"))
+
+; A click asks for the default, of either kind; one on no device nothing.
+(def test_click () int
+  (add (check_strs "output" (.todo (snd_update (panel) "outs.select.2")) (cons "default 2" (nil (list int))))
+       (add (check_strs "input" (.todo (snd_update (panel) "ins.select.3")) (cons "default 3" (nil (list int))))
+            (check_int "gone" (length (.todo (snd_update (panel) "outs.select.7"))) 0))))
+
+; Through the window's own update, as the toolkit sets it off.
+(def test_click_routed () int
+  (let s (settings_update (.sound (settings_new) (panel)) "outs.select.2" (UiOther 0 ""))
+    (check_strs "asked" (.todo (.sound s)) (cons "default 2" (nil (list int))))))
+
+; Made the default: said, and /etc/audio read to keep it.
+(def test_chosen () int
+  (let s (chosen)
+    (add (check_str "said" (.note s) "usb-speaker is the default output")
+         (check_bool "reads" (eq (.ops (.jobs s)) (cons (SgRead "/etc/audio") (nil SgOp))) true))))
+
+; While / is the initramfs nothing is written, and the panel says so.
+(def test_chosen_initramfs () int
+  (let s (snd_heard (sent (snd_update (.writable (panel) false) "outs.select.2")) (from_audio "ok"))
+    (add (check_bool "nothing written" (sg_jobs_busy (.jobs s)) false)
+         (check_str "said" (.note s) "usb-speaker is the default output until the board restarts: / is the initramfs, which cannot be written"))))
+
+(def test_refused () int
+  (let s (snd_heard (sent (snd_update (panel) "outs.select.2")) (from_audio "error: no such device"))
+    (add (check_str "why" (.note s) "Not changed: no such device")
+         (check_bool "nothing kept" (sg_jobs_busy (.jobs s)) false))))
+
+; A notice asks the devices again, once however many come.
+(def test_notice () int
+  (let s (snd_heard (snd_heard (panel) (from_audio (audio_default_notice 2))) (from_audio (audio_device_notice 4 true)))
+    (check_strs "devices" (.todo s) (cons "devices" (nil (list int))))))
+
+; A notice before an answer leaves what was asked still asked.
+(def test_notice_before_answer () int
+  (let s (snd_heard (sent (snd_update (panel) "outs.select.2")) (from_audio (audio_device_notice 4 true)))
+    (check_str "still out" (.asking s) "default 2")))
+
+; What is written, with the file's read done, its job off the queue.
+(def written_ops ((d SgDone)) (list SgOp)
+  (.ops (.jobs (snd_done (.jobs (chosen) (sg_jobs_none)) d))))
+
+; Read, it is written anew and renamed over; not there, made.
+(def test_kept () int
+  (add (check_bool "written" (eq (written_ops (SgGot "/etc/audio" "volume hdmi0 40\n"))
+                                 (cons (SgWrite "/etc/audio.new" "volume hdmi0 40\noutput usb-speaker\n") (cons (SgRename "/etc/audio.new" "/etc/audio") (nil SgOp)))) true)
+       (check_bool "made" (eq (head (written_ops (SgFailed (SgRead "/etc/audio") "/etc/audio: not there"))) (SgWrite "/etc/audio.new" "output usb-speaker\n")) true)))
+
+; A file that could not be read is never written over.
+(def test_not_kept () int
+  (let s (snd_done (.jobs (chosen) (sg_jobs_none)) (SgFailed (SgRead "/etc/audio") "/etc/audio: not allowed"))
+    (add (check_int "no write" (length (.ops (.jobs s))) 0)
+         (check_str "said" (.note s) "Not kept for the next boot: /etc/audio: not allowed"))))
+
+; One chosen while the last is written is kept after it.
+(def test_kept_after () int
+  (let (busy (snd_writing (.jobs (chosen) (sg_jobs_none)) "")
+        two (snd_heard (sent (snd_update busy "ins.select.3")) (from_audio "ok"))
+        done (snd_done (.jobs two (sg_jobs_none)) (SgRenamed "/etc/audio")))
+    (add (check_int "waits" (length (.ops (.jobs two))) 2)
+         (check_bool "then read" (eq (.ops (.jobs done)) (cons (SgRead "/etc/audio") (nil SgOp))) true))))
+
+; A line replaced where it is, a second dropped, the rest as it was; a
+; comment that names the key is no line of it.
+(def test_conf () int
+  (add (check_str "replaced" (snd_conf "# output x\noutput a # tv\nchime off\n\noutput b\nfoo bar" "output" "c") "# output x\noutput c\nchime off\n\nfoo bar\n")
+       (add (check_str "added" (snd_conf "output a\n" "input" "m") "output a\ninput m\n")
+            (check_str "empty" (snd_conf "" "input" "m") "input m\n"))))

@@ -7,7 +7,7 @@
 #   1. the card open: the button on its pill, the card's ground under the
 #      bar, at the right
 #   2. Esc, on the virtio keyboard, closes it
-#   3. the settings button does nothing yet: the card stays open
+#   3. the settings button closes the card and opens Settings, in front
 #   4. power opens Restart and Shut Down in the card, which grows
 #   5. Restart resets the board: the kernel says so, and boots again
 #   6. Shut Down kills pid 1: QEMU exits by itself
@@ -115,8 +115,17 @@ shows "Esc closed it" "1250 16 0 0 0"
 click 1262 16
 shows "opened again" "1250 16 $pill"
 click 1201 65
-sleep 1
-shows "settings did nothing: the card is open" "1250 16 $pill" "950 65 $card"
+shows "settings closed the card" "1250 16 0 0 0"
+end=$((SECONDS + 30))
+until grep -qE '^[0-9]+ Settings .* front' "$out"; do
+  [ $SECONDS -ge $end ] && fail "the settings button never opened Settings; it showed:"
+  printf 'run windows\n' >&3
+  sleep 0.5
+done
+echo "ok - status-menu: settings opened Settings, in front"
+
+click 1262 16
+shows "opened over Settings" "1250 16 $pill" "950 65 $card"
 click 1247 65
 shows "power opened Restart and Shut Down: the card grew" "920 230 $card"
 click 100 400

@@ -1,0 +1,228 @@
+; sound.l0 -- Settings' Sound panel: the audio server's outputs and
+; inputs (proto/audio.l0), a list each, the default of each marked, and a
+; click making another the default. The server makes it so at once, for
+; what opens next, and tells every watcher, wm's volume slider among
+; them; then its name is kept in /etc/audio, so that it is the default at
+; the next boot too, every other line of the file as it was. While / is
+; the initramfs it lasts until the board restarts, and the panel says so.
+;
+; The panel is a client that never waits: its requests go to the server
+; one at a time, answered on a port of the panel's own, where the
+; server's notices come too, a device come, gone or made the default;
+; and /etc/audio is read and written by a queue of file work of its own
+; (jobs.l0). What each answer makes of it is pure; snd_looked and
+; snd_sent, at the end, do the asking.
+
+; The panel: the audio server's port, 0 until found, and the port its
+; answers and notices come to, 0 until made; what was asked of it and is
+; not yet answered, "" for nothing, and what to ask after it; whether its
+; devices are known, and what they are; the devices made the default and
+; not yet kept in /etc/audio, the oldest first; what came of the last
+; change; the first output and input shown; whether / can be written; and
+; the file work under way.
+(data SgSound (SgSound (port int) (np int) (asking (list int)) (todo (list (list int))) (known bool) (devices (list AudioDevice))
+                       (keep (list AudioDevice)) (note (list int)) (outs int) (ins int) (writable bool) (jobs SgJobs)))
+
+; Nothing asked yet.
+(def snd_new () SgSound
+  (SgSound 0 0 "" (nil (list int)) false (nil AudioDevice) (nil AudioDevice) "" 0 0 false (sg_jobs_none)))
+
+; The settings file the server reads as it starts, and where a new one is
+; written before it is renamed over it.
+(def snd_file () (list int) "/etc/audio")
+(def snd_new_file () (list int) "/etc/audio.new")
+
+; The lists' prefixes: a click on device ID sets off outs.select.ID or
+; ins.select.ID.
+(def snd_outs () (list int) "outs")
+(def snd_ins () (list int) "ins")
+
+; ------------------------------------------------------------------ view
+
+; The page: the outputs, the inputs, and what came of the last change; or
+; that there is no audio server, or no answer from it yet.
+(def snd_page ((s SgSound)) UiWidget
+  (ui_page "Sound" "The devices sound plays on and is heard from. A change is for what opens next."
+           (if (eq (.port s) 0) (cons (UiExpand (UiStatusPage "audio-volume-muted" "No Audio Server" "Nothing serves sound: Startup says whether /sbin/audio starts")) (nil UiWidget))
+               (not (.known s)) (cons (UiExpand (UiStatusPage "audio-volume-high" "Finding Devices..." "")) (nil UiWidget))
+               (append (snd_kind "Output" "No output devices" (snd_outs) (audio_devices_kind (.devices s) false (nil AudioDevice)) (.outs s))
+                       (append (snd_kind "Input" "No input devices" (snd_ins) (audio_devices_kind (.devices s) true (nil AudioDevice)) (.ins s))
+                               (cons (UiExpand (UiSpace 0 0))
+                                     (cons (UiShrinks (UiLabel (.note s) (UiDimmed) (UiStart))) (nil UiWidget))))))))
+
+; A kind's heading over its devices ds, listed as prefix from row first;
+; or none, if there are none.
+(def snd_kind ((title (list int)) (none (list int)) (prefix (list int)) (ds (list AudioDevice)) (first int)) (list UiWidget)
+  (cons (UiLabel title (UiHeading) (UiStart))
+        (cons (if (is_empty ds)
+                  (UiLabel none (UiDimmed) (UiStart))
+                  (UiList (UiListData prefix (snd_rows ds (nil UiListRow)) first)))
+              (nil UiWidget))))
+
+; Each device a row, after the reversed acc: its name, its channels and
+; rates, and a check mark at its end if it is the default.
+(def snd_rows ((ds (list AudioDevice)) (acc (list UiListRow))) (list UiListRow)
+  (if (is_empty ds)
+      (rev acc)
+      (let (d (head ds)
+            row (ui_list_row (digits (.id d)) (.name d) (snd_format d)))
+        (snd_rows (tail ds)
+                  (cons (if (.default d) (.end row (UiButton "" "object-select" "" (UiBtnFlat) true)) row) acc)))))
+
+; What a device takes: 2 channels at 44100, 48000 Hz.
+(def snd_format ((d AudioDevice)) (list int)
+  (append (digits (.chans d))
+          (append (if (eq (.chans d) 1) " channel at " " channels at ")
+                  (append (join_with ", " (numbers_words (.rates d))) " Hz"))))
+
+; ---------------------------------------------------------------- update
+
+; The panel after action: a device clicked asked to be the default, also
+; one that is it already, as the first of its kind is with nothing kept,
+; so that it is kept; or a list scrolled.
+(def snd_update ((s SgSound) (action (list int))) SgSound
+  (let (out (ui_select_key (snd_outs) action)
+        key (if (is_empty out) (ui_select_key (snd_ins) action) out))
+    (if (is_empty key)
+        (.ins (.outs s (ui_list_first (.outs s) (snd_outs) action)) (ui_list_first (.ins s) (snd_ins) action))
+        (match (snd_keyed (.devices s) key)
+          ((None) s)
+          ((Some d) (snd_wants s (audio_word_reply "default" (.id d))))))))
+
+; The one of ds whose id is written key, or none.
+(def snd_keyed ((ds (list AudioDevice)) (key (list int))) (Option AudioDevice)
+  (if (is_empty ds) ((None AudioDevice))
+      (eq (digits (.id (head ds))) key) (Some (head ds))
+      (snd_keyed (tail ds) key)))
+
+; s with request ask to be made of the server, once, after any others.
+(def snd_wants ((s SgSound) (ask (list int))) SgSound
+  (if (any_eq ask (.todo s)) s (.todo s (append (.todo s) (cons ask (nil (list int)))))))
+
+; The server found at port, answering to np: told to watch, from which
+; its devices are asked; nothing known of them until it says.
+(def snd_found ((s SgSound) (port int) (np int)) SgSound
+  (.known (.todo (.asking (.np (.port s port) np) "") (cons "watch" (nil (list int)))) false))
+
+; The server gone, or never there: nothing known or asked.
+(def snd_unheard ((s SgSound)) SgSound
+  (.known (.devices (.todo (.asking (.port s 0) "") (nil (list int))) (nil AudioDevice)) false))
+
+; What the server sent, m: a device come, gone or made the default, the
+; devices asked again; or the answer to what was asked.
+(def snd_heard ((s SgSound) (m Message)) SgSound
+  (match (audio_device_notice_of m)
+    ((Some ns) (snd_wants s "devices"))
+    ((None)
+      (match m
+        ((RecvFailed) s)
+        ((Message from b) (snd_answered (.asking s "") (.asking s) (msg_text b)))))))
+
+; s after text, the server's answer to asked: once it watches, its
+; devices asked; the devices taken; a device made the default, kept, or
+; why it was not.
+(def snd_answered ((s SgSound) (asked (list int)) (text (list int))) SgSound
+  (let why (audio_error text)
+    (if (eq asked "watch") (snd_wants s "devices")
+        (eq asked "devices") (if (starts_with text "error: ") (.note s why) (.known (.devices s (audio_devices_of text)) true))
+        (not (starts_with asked "default ")) s
+        (not (is_empty why)) (.note s (append "Not changed: " why))
+        (match (snd_keyed (.devices s) (drop_n asked 8))
+          ((None) s)
+          ((Some d) (snd_chosen s d))))))
+
+; Device d now the default of its kind: said, and to be kept in
+; /etc/audio, if / can be written.
+(def snd_chosen ((s SgSound) (d AudioDevice)) SgSound
+  (let now (append (.name d) (append " is the default " (snd_key d)))
+    (if (.writable s)
+        (snd_keeping (.keep (.note s now) (append (.keep s) (cons d (nil AudioDevice)))))
+        (.note s (append now " until the board restarts: / is the initramfs, which cannot be written")))))
+
+; What d is, and the key of its line in /etc/audio: output or input.
+(def snd_key ((d AudioDevice)) (list int) (if (.input d) "input" "output"))
+
+; --------------------------------------------------------------- the file
+
+; /etc/audio read, to keep what waits to be kept, unless nothing does or
+; it is being written: then what waits is kept after.
+(def snd_keeping ((s SgSound)) SgSound
+  (if (or (is_empty (.keep s)) (sg_jobs_busy (.jobs s)))
+      s
+      (.jobs s (sg_jobs_more (.jobs s) (cons (SgRead (snd_file)) (nil SgOp))))))
+
+; The panel with what its file work came to: /etc/audio read, or not
+; there, written again with the defaults to keep; written, said, and what
+; was chosen meanwhile kept; or why it was not.
+(def snd_done ((s SgSound) (d SgDone)) SgSound
+  (match d
+    ((SgGot path text) (snd_writing s text))
+    ((SgWrote path) s)
+    ((SgRenamed to) (if (is_empty (.keep s)) (.note s "Kept in /etc/audio: the default at the next boot too") (snd_keeping s)))
+    ((SgListed dir names) s)
+    ((SgFailed op why)
+      (if (eq op (SgRead (snd_file)))
+          (if (eq why (sg_why op -3)) (snd_writing s "") (snd_not_kept s why))
+          (snd_not_kept s why)))))
+
+; The defaults to keep not kept, and why.
+(def snd_not_kept ((s SgSound) (why (list int))) SgSound
+  (.note (.keep s (nil AudioDevice)) (append "Not kept for the next boot: " why)))
+
+; text, what /etc/audio holds, with the defaults to keep, written to a
+; file beside it and renamed over it, so that it is never half written.
+(def snd_writing ((s SgSound) (text (list int))) SgSound
+  (let new (snd_conf_all text (.keep s))
+    (.jobs (.keep s (nil AudioDevice))
+           (sg_jobs_more (.jobs s) (cons (SgWrite (snd_new_file) new) (cons (SgRename (snd_new_file) (snd_file)) (nil SgOp)))))))
+
+; text with each of ds the default of its kind, the last of a kind the
+; one that holds.
+(def snd_conf_all ((text (list int)) (ds (list AudioDevice))) (list int)
+  (if (is_empty ds) text (snd_conf_all (snd_conf text (snd_key (head ds)) (.name (head ds))) (tail ds))))
+
+; text, /etc/audio's, with KEY NAME in place of its line for key, or at
+; its end if it has none; a second line for key, which the server would
+; heed over the first, left out; every other line and comment as it was.
+(def snd_conf ((text (list int)) (key (list int)) (name (list int))) (list int)
+  (snd_conf_lines (lines text) key (append key (append " " name)) false (nil int)))
+
+; snd_conf's loop: line in place of the first of ls that is key's, onto
+; the reversed acc, put whether it is there yet.
+(def snd_conf_lines ((ls (list (list int))) (key (list int)) (line (list int)) (put bool) (acc (list int))) (list int)
+  (if (is_empty ls)
+      (rev (if put acc (push "\n" (push line acc))))
+      (let mine (snd_is_key (head ls) key)
+        (if (and mine put)
+            (snd_conf_lines (tail ls) key line put acc)
+            (snd_conf_lines (tail ls) key line (or mine put) (push "\n" (push (if mine line (head ls)) acc)))))))
+
+; Whether line l of /etc/audio is key's: its first word, before any
+; comment, is key.
+(def snd_is_key ((l (list int)) (key (list int))) bool
+  (let ws (split_spaces (up_to 35 (strip_cr l)))
+    (and (not (is_empty ws)) (eq (head ws) key))))
+
+; ---------------------------------------------------------------- asking
+
+; The audio server looked for, as the window opens and each time the
+; panel is chosen, since it may start after Settings: found where it was
+; not, a port made for its answers, once; not there, nothing known.
+(def snd_looked ((s SgSound)) SgSound
+  (match (name_lookup (audio_name))
+    ((NotFound) (snd_unheard s))
+    ((Found port)
+      (if (eq port (.port s))
+          s
+          (let np (if (gt (.np s) 0) (.np s) (port_new))
+            (if (lt np 0) (snd_unheard s) (snd_found s port np)))))))
+
+; s with its next request sent to the server, if none is out; a server
+; that cannot be sent to is gone.
+(def snd_sent ((s SgSound)) SgSound
+  (if (or (eq (.port s) 0) (or (not (is_empty (.asking s))) (is_empty (.todo s))))
+      s
+      (let ask (head (.todo s))
+        (if (eq (port_send (.port s) (request (.np s) ask)) (Sent))
+            (.asking (.todo s (tail (.todo s))) ask)
+            (snd_unheard s)))))

@@ -490,7 +490,7 @@ LIBS_open       := $(RECT) $(WMLIB)
 LIBS_widgets    := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
 LIBS_todo       := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
 LIBS_slideshow  := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(PATHS)
-LIBS_settings   := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(PATHS) $(STARTUP_SVCS)
+LIBS_settings   := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(PATHS) $(STARTUP_SVCS) $(AUDIOLIB)
 LIBS_calc       := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
 LIBS_chat       := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(AGENTLIB) $(SPEECHLIB) $(PATHS) $(PNGREAD)
 LIBS_about      := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
@@ -568,7 +568,7 @@ PROG_DOC_SRCS := $(foreach p,$(PROGRAMS),$(SRCS_$(p))) kernel/asm.l0 \
 # to ask for it: the only ones that may still lack it, as make check says.
 DOC_GAPS := tools/l0sdoc/undocumented.txt
 
-.PHONY: FORCE all check fmt test check-each test-each test-virt test-virt-heap e2e app-libs images root release-apps initramfs screen-initramfs usb-initramfs screenshot-initramfs vt-initramfs disks-initramfs launcher-install-initramfs installer-initramfs agent-screen-initramfs showoff-initramfs boot demo showoff demo-system sysdisk clean sample doc doc-prune metrics mcp proxy proxy-run release agent-etc ssh-etc icon-sheet graph graph-hook preview
+.PHONY: FORCE all check fmt test check-each test-each test-virt test-virt-heap e2e app-libs images root release-apps initramfs screen-initramfs usb-initramfs screenshot-initramfs vt-initramfs disks-initramfs launcher-install-initramfs settings-sound-initramfs installer-initramfs agent-screen-initramfs showoff-initramfs boot demo showoff demo-system sysdisk clean sample doc doc-prune metrics mcp proxy proxy-run release agent-etc ssh-etc icon-sheet graph graph-hook preview
 
 all: check test test-virt e2e
 
@@ -1320,6 +1320,13 @@ launcher-install-initramfs: images root $(ETC_DEPS)
 	$(call stage_etc,$(BUILD)/launcher-install-etc)
 	tools/mkinitramfs $(BUILD)/launcher-install.cpio $(BUILD)/launcher-install-etc $(ROOT)
 
+# What tests/settings-sound.sh boots, and copies onto its disk's System
+# volume to boot from: the compositor and the audio server, with USB.
+settings-sound-initramfs: images root $(ETC_DEPS)
+	rm -rf $(BUILD)/settings-sound-etc && cp -R tests/settings-sound/etc $(BUILD)/settings-sound-etc
+	$(call stage_etc,$(BUILD)/settings-sound-etc)
+	tools/mkinitramfs $(BUILD)/settings-sound.cpio $(BUILD)/settings-sound-etc $(ROOT)
+
 # The sample show tools/mkshow makes, on a disk with an MBR and one FAT32
 # volume, media, as a card written on a Mac is: what make showoff plays,
 # and tests/showoff.sh a copy of.
@@ -1339,10 +1346,10 @@ showoff-initramfs: images root
 # is built first, as the tests that make disks would each build it, and
 # the chime, which usbaudio's cases play. The screen tests are listed
 # longest first, so the last to start are short.
-SCREEN_TESTS := vt files launch slideshow fullscreen responsive disks-create resize status-menu screenshot procmon disks launcher launcher-install \
+SCREEN_TESTS := vt files launch slideshow fullscreen responsive disks-create resize settings-sound status-menu screenshot procmon disks launcher launcher-install \
                 installer agent showoff sdhci fontview partitions big-volume usb fat hidpi widgets keyboard gpu-screen todo
 
-e2e: images root initramfs screen-initramfs screenshot-initramfs usb-initramfs vt-initramfs disks-initramfs launcher-install-initramfs installer-initramfs agent-screen-initramfs showoff-initramfs $(BUILD)/showoff.img $(BUILD)/mkfs $(CHIME) $(PROXY_VENV)/.installed
+e2e: images root initramfs screen-initramfs screenshot-initramfs usb-initramfs vt-initramfs disks-initramfs launcher-install-initramfs settings-sound-initramfs installer-initramfs agent-screen-initramfs showoff-initramfs $(BUILD)/showoff.img $(BUILD)/mkfs $(CHIME) $(PROXY_VENV)/.installed
 	tests/e2e.sh
 	tests/screens.sh $(SCREEN_TESTS)
 

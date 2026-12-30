@@ -32,8 +32,8 @@ changing one thing and saying what it changed.
 
 - To be written. What it will at least hold:
   - A Settings app in the launcher, and opened by the top bar's status
-    menu's gear, its settings button, which does nothing until then
-    ([desktop.md](../spec/desktop.md)), GNOME's layout (a sidebar of
+    menu's gear, its settings button (both done,
+    [desktop.md](../spec/desktop.md)), GNOME's layout (a sidebar of
     panels, each a page of rows), with these panels:
     - **Appearance:** the desktop's wallpaper, chosen from images on
       the system (the boot splash, 0028's driver frame, stays fixed);
@@ -45,10 +45,11 @@ changing one thing and saying what it changed.
       US Pacific time by 0056 until this panel can change it, in
       `clock_zone_at` (`user/sbin/rtc/zone.l0`), the one place every
       client asks; other zones' rules are 0057's.
-    - **Sound:** the default output and input, and each device's
-      volume, written to `/etc/audio` and the audio server told to
-      `reload` ([sound.md](../spec/sound.md#the-settings)), so the
-      volume the status menu's slider sets holds across boots.
+    - **Sound:** the default output and input (done,
+      [sound.md](../spec/sound.md#the-settings)), and still to do each
+      device's volume, kept in `/etc/audio`, so the volume the status
+      menu's slider sets holds across boots; and what is playing moved
+      to a new default, which now is only for what opens next.
     - **Boot:** the boot volume's `cmdline.txt` words (the root, and
       others), and what `/etc/system` starts.
     - **Raspberry Pi** (only on a Pi 5): the bootloader's settings
@@ -107,3 +108,8 @@ To be written with the steps.
   goal asked for, though only for that one file. The Boot panel's
   `cmdline.txt` words are still to do. New panels go beside Startup in
   its sidebar.
+- 2026-12-29: the status menu's settings button opens Settings, and the
+  Sound panel chooses the default output and input: the audio server's
+  new `default ID` makes it so at once, without the volumes a `reload`
+  would reset, and the panel keeps it in `/etc/audio`. Each device's
+  volume is still to do.

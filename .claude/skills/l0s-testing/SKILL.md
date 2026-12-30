@@ -228,12 +228,16 @@ It checks text is smoothed by counting the colors along a row through a
 title, and boots again with `QEMU_APPEND=scale=1`. It keeps the 2x screen
 in `build/hidpi-2x.ppm` for looking at.
 `status-menu.sh` (`make screen-initramfs`) drives the top bar's status
-menu at its right end and restarts and shuts the board down from it;
+menu at its right end, opens Settings, and restarts and shuts the board
+down from it;
 `screenshot.sh` (`make screenshot-initramfs`, `tests/screenshot/etc`)
 boots on USB's keyboard and tablet with the audio server and QEMU's
 speaker (`QEMU_INPUT=usb QEMU_USB="tablet audio"`) and a FAT32 data
 volume, drags the volume slider, takes screenshots, and reads the PNGs
 back off the disk with mtools, comparing them with the screendump.
+`settings-sound.sh` (`make settings-sound-initramfs`) boots a system
+volume with two USB speakers, chooses the second in Settings, and
+reboots to see it kept.
 
 Their helpers, copied in each script:
 

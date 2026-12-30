@@ -8,7 +8,9 @@
 ; the lines said under them. Nothing is written until Apply, which is
 ; offered only once nothing is bad: then the lines are written as the
 ; startup command writes them, the last kept as /etc/system.previous,
-; which Revert brings back. All of it is seen at the next boot.
+; which Revert brings back. All of it is seen at the next boot. Its
+; second, Sound, is the default output and input, chosen among the audio
+; server's devices (sound.l0).
 ;
 ; The files are read and written through the file server without
 ; waiting (jobs.l0), so the window answers while they are. While / is the
@@ -28,14 +30,15 @@
 ; presets' names; whether / can be written; whether the first read is
 ; done; what came of the last change, said along the foot; the list's
 ; first row shown; the dialog; its two entries; the file work under way;
-; and what to say once a change is renamed in.
+; what to say once a change is renamed in; and the Sound panel, all of
+; the fields before it but the first the Startup panel's.
 (data Settings (Settings (panel (list int)) (saved (list int)) (start Startup) (failed (list int)) (previous (list int))
                          (presets (list (list int))) (writable bool) (loaded bool) (note (list int)) (first int)
-                         (dialog SgDialog) (prog UiEntryText) (args UiEntryText) (jobs SgJobs) (done_note (list int))))
+                         (dialog SgDialog) (prog UiEntryText) (args UiEntryText) (jobs SgJobs) (done_note (list int)) (sound SgSound)))
 
 ; Nothing read yet.
 (def settings_new () Settings
-  (Settings "startup" "" (sg_empty) "" "" (nil (list int)) false false "" 0 (SgNoDialog) (UiEntryText "" 0) (UiEntryText "" 0) (sg_jobs_none) ""))
+  (Settings "startup" "" (sg_empty) "" "" (nil (list int)) false false "" 0 (SgNoDialog) (UiEntryText "" 0) (UiEntryText "" 0) (sg_jobs_none) "" (snd_new)))
 
 ; A startup of no lines.
 (def sg_empty () Startup (Startup (nil (list int)) (nil StartupLine) (nil (list int))))
@@ -72,16 +75,20 @@
 ; The window: the sidebar of panels beside the panel's page; and over
 ; it, while one is open, a dialog.
 (def settings_view ((s Settings)) UiWidget
-  (let page (ui_split (UiSidebar (ui_sidebar_w) (sg_side_rows) "side" (.panel s)) (sg_startup_page s))
+  (let page (ui_split (UiSidebar (ui_sidebar_w) (sg_side_rows) (sg_side) (.panel s))
+                      (if (eq (.panel s) "sound") (snd_page (.sound s)) (sg_startup_page s)))
     (match (.dialog s)
       ((SgNoDialog) page)
       ((SgEdit i) (UiModal page (sg_line_alert s true)))
       ((SgAdd) (UiModal page (sg_line_alert s false)))
       ((SgAskRevert) (UiModal page (sg_revert_alert s))))))
 
-; The sidebar's panels: Startup alone, so far.
+; The sidebar's prefix, a click on a panel setting off side.select.PANEL,
+; and its panels.
+(def sg_side () (list int) "side")
 (def sg_side_rows () (list UiSideRow)
-  (cons (UiSideRow "startup" "system-shutdown" "Startup" "What boot starts" (nil UiCov)) (nil UiSideRow)))
+  (cons (UiSideRow "startup" "system-shutdown" "Startup" "What boot starts" (nil UiCov))
+        (cons (UiSideRow "sound" "audio-volume-high" "Sound" "Output and input" (nil UiCov)) (nil UiSideRow))))
 
 ; The Startup page: what it is, what stops a change, the presets and
 ; Add, the lines, what is wrong with them, what came of the last change
@@ -222,8 +229,11 @@
 ; The app after action, set off with ev.
 (def settings_update ((s Settings) (action (list int)) (ev UiEvent)) Settings
   (let (sel (ui_select_key (sg_lines) action)
+        panel (ui_select_key (sg_side) action)
         n (startup_count (.start s)))
     (if (not (is_empty sel)) (sg_opened_line s (sg_index sel n))
+        (not (is_empty panel)) (.panel s panel)
+        (or (starts_with action (append (snd_outs) ".")) (starts_with action (append (snd_ins) "."))) (.sound s (snd_update (.sound s) action))
         (eq action "app.add") (.dialog (.args (.prog s (UiEntryText "" 0)) (UiEntryText "" 0)) (SgAdd))
         (starts_with action "app.up.") (sg_moved s (sg_index (drop_n action 7) n) -1)
         (starts_with action "app.down.") (sg_moved s (sg_index (drop_n action 9) n) 1)
@@ -377,13 +387,26 @@
 
 ; A step of the window: the page read as it opens, from the file server,
 ; or from the initramfs while / is that; a file server's answer taken;
-; the dialog's program entry given the focus as it opens; and the next
-; file request asked.
+; the dialog's program entry given the focus as it opens; the Sound
+; panel's step; and the next file request asked.
 (def settings_step ((s Settings) (action (list int)) (ev UiEvent) (w UiWin)) (UiStepped Settings)
   (let (opening (and (eq action "app.add") (not (sg_busy s)))
         editing (not (is_empty (ui_select_key (sg_lines) action)))
         t (if (eq action (ui_start_action)) (sg_started s) (sg_answered (settings_update s action ev) ev)))
-    (sg_ask (if (or opening editing) (ui_win_focusing w (append (sg_prog) ".entry")) w) t)))
+    (sg_sounded (if (or opening editing) (ui_win_focusing w (append (sg_prog) ".entry")) w) t action ev)))
+
+; The Sound panel's part of a step: the audio server looked for as the
+; window opens and as the panel is chosen; what it sent taken; its next
+; request sent; and its port waited on, once it has one.
+(def sg_sounded ((w UiWin) (s Settings) (action (list int)) (ev UiEvent)) (UiStepped Settings)
+  (let (x (.sound s)
+        x1 (if (eq action (ui_start_action)) (snd_looked (.writable x (not (on_initramfs (snd_file)))))
+               (eq action (ui_select_action (sg_side) "sound")) (snd_looked x)
+               (match (ui_port_of ev)
+                 ((UiOnPort p m) (if (eq p (.np x)) (snd_heard x m) x))
+                 ((UiNoPort) x)))
+        x2 (snd_sent x1))
+    (sg_ask (if (gt (.np x2) 0) (ui_win_ports w (cons (.np x2) (nil int))) w) (.sound s x2))))
 
 ; The page read, as the window opens.
 (def sg_started ((s Settings)) Settings
@@ -396,7 +419,9 @@
   (match (ui_reply_of ev)
     ((UiNoReply) s)
     ((UiReplyTo tag m)
-      (if (not (eq tag (sg_tag)))
+      (if (eq tag (snd_tag))
+          (.sound s (sg_sound_answered (.sound s) m))
+          (not (eq tag (sg_tag)))
           s
           (match (sg_jobs_answered (.jobs s) m)
             ((SgAnswered j d)
@@ -404,14 +429,32 @@
                 ((None) (.jobs s j))
                 ((Some x) (sg_done (.jobs s j) x)))))))))
 
-; The tag of the file server's answers.
-(def sg_tag () int 7)
+; The Sound panel x with m, the file server's answer to its file work.
+(def sg_sound_answered ((x SgSound) (m Message)) SgSound
+  (match (sg_jobs_answered (.jobs x) m)
+    ((SgAnswered j d)
+      (match d
+        ((None) (.jobs x j))
+        ((Some y) (snd_done (.jobs x j) y))))))
 
-; The next file request asked, if one is to be.
+; The tags of the file server's answers, to the Startup panel's file work
+; and to the Sound panel's.
+(def sg_tag () int 7)
+(def snd_tag () int 8)
+
+; The next file request asked, if one is to be: the Startup panel's, or
+; if it has none, the Sound panel's; none while either's is out, since
+; the toolkit tells answers apart by the order they were asked in.
 (def sg_ask ((w UiWin) (s Settings)) (UiStepped Settings)
-  (match (sg_jobs_ask (.jobs s))
-    ((None) (UiStepped w s))
-    ((Some a) (UiStepped (ui_win_ask w (sg_tag) (.port a) (.body a)) (.jobs s (sg_jobs_asked (.jobs s)))))))
+  (let x (.sound s)
+    (if (or (.asked (.jobs s)) (.asked (.jobs x)))
+        (UiStepped w s)
+        (match (sg_jobs_ask (.jobs s))
+          ((Some a) (UiStepped (ui_win_ask w (sg_tag) (.port a) (.body a)) (.jobs s (sg_jobs_asked (.jobs s)))))
+          ((None)
+            (match (sg_jobs_ask (.jobs x))
+              ((None) (UiStepped w s))
+              ((Some a) (UiStepped (ui_win_ask w (snd_tag) (.port a) (.body a)) (.sound s (.jobs x (sg_jobs_asked (.jobs x))))))))))))
 
 ; Its window, until it is closed.
 (def settings () int

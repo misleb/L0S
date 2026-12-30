@@ -40,7 +40,8 @@ microphone is passed through.
 | `devices` | a line for each device: `ID in\|out NAME CHANS RATES`, the rates separated by commas, then `default` if it is the default of its kind: `1 out hdmi0 2 32000,44100,48000 default`; nothing if there are none |
 | `volume ID [PCT]` | `volume PCT`: device ID's volume, 0 to 100, set first if PCT is given |
 | `reload` | `ok`: `/etc/audio` read again, the defaults and volumes as it says; `error: WHY` for a line that is wrong, the old settings kept |
-| `watch` | `ok`; then a notice to the reply port, `adv`, the device's id and 1 as a device is attached, or 0 as one is detached |
+| `default ID` | `ok`: device ID the default of its kind from then on, until a `reload` or another `default`; streams and listeners already open stay on their device; `error: no such device` |
+| `watch` | `ok`; then a notice to the reply port, `adv`, the device's id and 1 as a device is attached, 0 as one is detached, or 2 as `default` makes one the default of its kind |
 | `open RATE CHANS [ID]` | `stream N`: a stream of 16-bit frames at RATE, 8000 to 192000, of CHANS channels, 1 or 2, to play on output ID, or on the default output; the client then shares pages with the server (`shm_share`, to the pid that answered) |
 | `write N VA FRAMES` | `taken K`: up to FRAMES frames of stream N from the client's pages at VA there, as many as the stream's queue has room for, a quarter second at the output's rate; K may be 0, and the client offers the rest again later |
 | `drain N` | `queued K`: the frames of stream N not yet played, 0 once all have |
@@ -106,6 +107,20 @@ A key not known is passed over, so another program's lines may share
 the file; a line of a key known that is wrong fails the whole, and
 `reload` answers why. Without the file every default is the first
 device of its kind, at 100.
+
+**Choosing the defaults.** Settings' Sound panel
+([user/apps/settings/sound.l0](../user/apps/settings/sound.l0)) lists
+the outputs and the inputs, a check mark on the default of each. A click
+on one asks the server `default ID`, which takes effect at once and
+leaves every volume as it is, as `reload` would not; and then, when `/`
+is a volume, puts `output NAME` or `input NAME` in `/etc/audio`, in place
+of the line there was or at its end, every other line kept, written to
+`/etc/audio.new` and renamed over it, so that it is the default at the
+next boot too. While `/` is the initramfs nothing can be kept, and the
+panel says the choice lasts until the board restarts. The panel asks
+`watch`, so a device that comes or goes, or a default another client
+sets, shows at once. `sound default ID` at the shell asks the server
+the same, and writes nothing.
 
 **The top bar's volume** is a client's too: `wm`'s status menu
 ([desktop.md](desktop.md)) asks `watch`, `devices` and the default
@@ -278,6 +293,11 @@ key.
   file brought up to 48 kHz images above its own band, faintly, and
   one brought down below 48 kHz from a rate above it folds what lies
   above half the new rate.
+- **A new default is for what opens next**: a stream playing or a
+  listener hearing as the default changes stays on its device until it
+  closes. `speech` listens anew at each press of its key, so its next
+  press hears the new one. A `reload` that changes a default tells no
+  watcher.
 - **The chime is one file, played whole** on the default output as it
   attaches, held in memory while it plays (240 KB on the Pi 5); an
   output attached later, or made the default by a reload, plays none.

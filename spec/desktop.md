@@ -163,8 +163,9 @@ only while it is shown), laid out with the toolkit's widgets and painted
 by `wm`:
 
 - a row of round buttons at its end: **screenshot**, which closes the
-  card and starts choosing an area (below); **settings**, which does
-  nothing yet; and **power**, which opens, under the row, a boxed list
+  card and starts choosing an area (below); **settings**, which closes
+  the card and launches Settings as the launcher does, bringing its
+  window forward if it is open; and **power**, which opens, under the row, a boxed list
   of **Restart**, which restarts the board as `reboot` does
   (`board_restart`), and **Shut Down**, which kills pid 1 (`proc_kill
   1`), so `boot` exits and the kernel halts. Neither tells anything
@@ -181,8 +182,8 @@ no window is told of the pointer or the keys (`tests/status-menu.sh`).
 answers come on a port of its own: it looks the server up as it starts,
 and, until it is found, each minute and each time the card opens; asks
 it to `watch`, then for its `devices`, the default output among them,
-and that output's `volume`; asks the devices again when a device comes
-or goes, and the volume again each time the card opens, since no notice
+and that output's `volume`; asks the devices again when a device comes,
+goes or is made the default, and the volume again each time the card opens, since no notice
 says another client changed it. The slider sets it with `volume ID PCT`,
 one ask out at a time: a value moved to meanwhile is shown at once and
 sent when the answer comes (`tests/screenshot.sh`).
@@ -608,8 +609,8 @@ than a 1280×800 one's, so the 64-entry control queue has less to spare
   open behind the desktop. Slideshow's is the one an app in the
   launcher opens ([slideshow.md](slideshow.md#from-the-desktop)). It has run on QEMU's 2D screen and on a Pi 5,
   not on the GL device.
-- **The status menu has a screenshot button, settings that do nothing
-  yet, power, and the default output's volume**, and nothing more of
+- **The status menu has a screenshot button, one that opens Settings,
+  power, and the default output's volume**, and nothing more of
   GNOME's quick settings: no toggles, no other device's volume, no
   mute. The volume it sets is the audio server's, kept only until the
   server restarts or reloads `/etc/audio`. A change another client
