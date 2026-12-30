@@ -238,12 +238,31 @@
   (match (.piece s)
     ((Piece r addr pitch alpha key cover)
       (match (map_get yuv (piece_buffer key))
-        ((None) (upm_held key (upm_for (mul 4 (.w r))) b))
+        ((None)
+          (and (upm_held key (upm_for (packed_row (.crop s))) b)
+               (or (not (crop_scaled (.crop s)))
+                   (lbm_held key (packed_lbm s) b))))
         ((Some n)
           (let o (yuv_origin n (buffer_base bufs key) addr)
             (and (upm_held key (upm_for (nv12_row (yuv_memory n (.ox o)) (.ys n))) b)
                  (and (upm_held (chroma_key key) (upm_for (nv12_row (yuv_memory n (.ox o)) (.cs n))) b)
-                      (match (lbm_kept key (crop_lbm (.crop s) (.w r) (odd (.ox o))) (.lbm b) (.lbm b) (nil Alloc)) ((None) false) ((Some a) true))))))))))
+                      (lbm_held key (crop_lbm (.crop s) (.w r) (.w n) (odd (.ox o))) b)))))))))
+
+; Whether a plane keyed key of need units of LBM keeps its own of a list of
+; b.
+(def lbm_held ((key int) (need int) (b Beside)) bool
+  (match (lbm_kept key need (.lbm b) (.lbm b) (nil Alloc)) ((None) false) ((Some a) true)))
+
+; The bytes of a row a packed plane fetching c fetches, which its UPM is
+; sized for: its own width's, and scaled the part's, not what it shows.
+(def packed_row ((c Crop)) int (mul 4 (add (.sw c) (nv12_more (.fx c)))))
+
+; The LBM a packed plane of shot s takes, if it is scaled (scaled_lbm).
+(def packed_lbm ((s Shot)) int
+  (scaled_lbm (div (packed_row (.crop s)) 4) (.w (piece_rect (.piece s))) (look_has_alpha (.look s))))
+
+; Where on the screen piece p is.
+(def piece_rect ((p Piece)) Rect (match p ((Piece r addr pitch alpha key cover) r)))
 
 ; Whether a plane keyed key of need units keeps its own of a list of b.
 (def upm_held ((key int) (need int) (b Beside)) bool
@@ -273,7 +292,8 @@
 
 ; A piece of the screen as its plane is to show it: how it looks, a
 ; photograph's its opacity alone, as its pixels have no alpha; and what it
-; fetches, from within a pixel or scaled only if a photograph's.
+; fetches, from within a pixel only if a photograph's, or if it is scaled
+; and cut there.
 (data Shot (Shot (piece Piece) (look Look) (crop Crop)))
 
 ; pieces as shots, whole and not filtered, after acc reversed: the pixels
@@ -333,14 +353,26 @@
           (let base (buffer_base bufs key)
             (photo_planned n base r (yuv_origin n base addr) (.a (.look s)) (.crop s) key b taken lb)))
         ((None)
-          (match (clear_got key (upm_for (mul 4 (.w r))) (.upm b) (.vacated b) taken)
+          (match (clear_got key (upm_for (packed_row (.crop s))) (.upm b) (.vacated b) taken)
             ((NoUnits) (NoPiecePlan (upm_short)))
             ((NoHandle) (NoPiecePlan (handles_short)))
             ((Got a)
               (match a
                 ((Alloc k u m hd)
-                  (PiecePlan (PlanePacked (Looked (Plane (.x r) (.y r) (.w r) (.h r) addr pitch u hd alpha) (.look s)))
-                             (cons a (nil Alloc)) (nil Alloc)))))))))))
+                  (let p (Looked (Plane (.x r) (.y r) (.w r) (.h r) addr pitch u hd alpha) (.look s))
+                    (if (crop_scaled (.crop s))
+                        (scaled_planned p s key a b lb)
+                        (PiecePlan (PlanePacked p) (cons a (nil Alloc)) (nil Alloc)))))))))))))
+
+; Packed plane p of the shot s keyed key, scaled, its UPM a, with an LBM of
+; its own beside b and lb.
+(def scaled_planned ((p Looked) (s Shot) (key int) (a Alloc) (b Beside) (lb (list Alloc))) PiecePlan
+  (match (lbm_got key (packed_lbm s) (.lbm b) lb)
+    ((None) (NoPiecePlan (lbm_short)))
+    ((Some la)
+      (let c (.crop s)
+        (PiecePlan (PlaneScaled (ScaledPlane p (.sw c) (.sh c) (.fx c) (.fy c) (.across c) (.down c) (alloc_unit la) (yuv_kernel_at)))
+                   (cons a (nil Alloc)) (cons la (nil Alloc)))))))
 
 ; The piece keyed key of photograph n, its stand-in from base, in
 ; rectangle r and cut at o, at opacity a and fetching c: its luma's UPM
@@ -355,17 +387,19 @@
         ((NoUnits) (NoPiecePlan (upm_short)))
         ((NoHandle) (NoPiecePlan (handles_short)))
         ((Got ca)
-          (match (lbm_got key (crop_lbm c (.w r) (odd (.ox o))) (.lbm b) lb)
+          (match (lbm_got key (crop_lbm c (.w r) (.w n) (odd (.ox o))) (.lbm b) lb)
             ((None) (NoPiecePlan (lbm_short)))
             ((Some la)
               (PiecePlan (PlaneNv12 (yuv_plane n base r o a c ya ca (alloc_unit la))) (cons ya (cons ca (nil Alloc))) (cons la (nil Alloc))))))))))
 
-; The LBM a plane w pixels wide on the screen takes, fetching c, from an
-; odd pixel if xodd. One filtered, scaled or not, is always given what the
-; most it could fetch takes, at 2/3 its size (stack.l0's scale_shown), so
-; that a zoom or a pan needs as many units at each step and keeps its own,
-; a zoom passing through its own size too. Otherwise two fading at 3840
-; wide, 361 units each at the most, would need new ones beside those shown,
-; of 1,024.
-(def crop_lbm ((c Crop) (w int) (xodd bool)) int
-  (lbm_for (if (or (.filter c) (crop_scaled c)) (add (ceil_div (mul 3 w) 2) 1) w) xodd))
+; The LBM a plane w pixels wide on the screen takes, fetching c of a
+; photograph bw wide, from an odd pixel if xodd. One filtered, scaled or
+; not, is always given what the most it could fetch takes, at 2/3 its size
+; (stack.l0's scale_shown) or the whole photograph's width, whichever is
+; less, and from an odd pixel, so that a zoom or a pan needs as many units
+; at each step and keeps its own, a zoom passing through its own size too.
+; Otherwise two fading at 3840 wide, 361 units each at the most, would need
+; new ones beside those shown, of 1,024. A photograph 1,920 wide enlarged
+; to it takes 121, which leaves a 1080p show's captions room at 4K.
+(def crop_lbm ((c Crop) (w int) (bw int) (xodd bool)) int
+  (if (or (.filter c) (crop_scaled c)) (lbm_for (min bw (add (ceil_div (mul 3 w) 2) 1)) true) (lbm_for w xodd)))

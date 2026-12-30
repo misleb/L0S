@@ -20,12 +20,17 @@
 ;              (l0s.l0); and QEMU's tablet: each report, as a
 ;              PointerEvent, after a WheelEvent if its wheel turned
 ;
-; It waits on three ports at once, a set (port_set): its own, where the
-; usb server's answers and notices come, told apart by the server's pid,
-; and the kernel's alarms, which time a held key's repeats; and one for
-; each name it serves, where that name's clients ask to listen, told
-; apart by the port. A notice that comes while it waits for an answer is
-; kept, and handled after.
+; It waits on four ports at once, a set (port_set): its own, where the
+; usb server's answers come and its notices of devices, told apart by the
+; server's pid, and the kernel's alarms, which time a held key's repeats;
+; one the devices' reports come to, so that however many come none takes
+; the room of an answer; and one for each name it serves, where that
+; name's clients ask to listen, told apart by the port. While it waits
+; for an answer it goes on with reports, alarms and requests; a device's
+; notice that comes then is kept, and handled after.
+;
+; A key held on two keyboards is held until neither holds it: only the
+; first press and the last release are told.
 
 ; Fails, saying why.
 (def complain ((why (list int))) int (fail_as "usb-hid" why))
@@ -64,6 +69,10 @@
       (and (eq sub 0) (eq vid (qemu_vendor))) (Some (Tablets))
       ((None Kind))))
 
+; k, for an interface at its setting 0, the one a device starts in; none
+; for its others, each listed as an interface of the same number.
+(def kind_at_setting ((alt int) (k (Option Kind))) (Option Kind) (if (eq alt 0) k ((None Kind))))
+
 ; The kinds the arguments say to drive: both with none, or one, keyboard
 ; or mouse; none for any other arguments.
 (def kinds_of ((argv (list (list int)))) (Option (list Kind))
@@ -97,33 +106,34 @@
         ((Message from b)
           (if (not (msg_is b "ok"))
               (complain (reply_why (msg_text b) "usb"))
-              (named (HidPorts port (port_new) (port_new) ks) usb from)))))
+              (named (HidPorts port (port_new) (port_new) (port_new) ks) usb from)))))
     ((SendNoPort) (complain "usb is gone"))
     ((SendFull) (complain "usb is busy"))
     ((SendTooBig) (complain "listen is too big"))))
 
 ; keyboard and pointer registered, each on its own port, those of the
-; kinds served, and the three ports made the set it waits on; then
+; kinds served, and the four ports made the set it waits on; then
 ; served.
 (def named ((ps HidPorts) (usb int) (pid int)) int
   (match ps
-    ((HidPorts own kp pp ks)
+    ((HidPorts own rp kp pp ks)
       (let r (if (kinds_hold ks (Keyboards)) (name_register_or_why kp "keyboard") "")
         (if (not (is_empty r))
             (complain r)
             (let r2 (if (kinds_hold ks (Mice)) (name_register_or_why pp "pointer") "")
               (if (not (is_empty r2))
                   (complain r2)
-                  (match (port_set (cons own (cons kp (cons pp (nil int)))))
-                    ((PortSetMade) (serve (Hid ps usb pid (nil int) (nil int) (nil Board) 0 (NoRepeat) (nil Message))))
+                  (match (port_set (cons own (cons rp (cons kp (cons pp (nil int))))))
+                    ((PortSetMade) (serve (Hid ps usb pid (nil Ear) (nil int) (nil Board) 0 (NoRepeat) (nil Message) 0)))
                     ((PortSetNotYours) (complain (port_setting_why (PortSetNotYours))))
                     ((PortSetSize) (complain (port_setting_why (PortSetSize))))))))))))
 
 ; ------------------------------------------------------------------ state
 
-; Its ports: its own, for the usb server and the alarms, and keyboard's
-; and pointer's, where their clients ask; and the kinds it drives.
-(data HidPorts (HidPorts int int int (list Kind)))
+; Its ports: its own, for the usb server and the alarms, the reports',
+; and keyboard's and pointer's, where their clients ask; and the kinds it
+; drives.
+(data HidPorts (HidPorts (own int) (reports int) (keyboard int) (pointer int) (kinds (list Kind))))
 
 ; A device driven: what it is, its number, its endpoint, and, for a boot
 ; keyboard, what it last said it held. A keyboard read from its report
@@ -132,19 +142,20 @@
 
 ; The driver: its ports, the usb server's port and pid, the ports
 ; listening to keyboard and to pointer, the devices, the modifiers held,
-; as keymap.l0 keeps them, the key repeating, and the usb server's
-; messages kept to handle.
-(data Hid (Hid (ps HidPorts) (usb int) (pid int) (kls (list int)) (pls (list int)) (bs (list Board)) (mods int) (repeat Repeat) (kept (list Message))))
+; as keymap.l0 keeps them, the key repeating, the usb server's messages
+; kept to handle, and when what keyboard's listeners are owed is next
+; tried, 0 with nothing owed.
+(data Hid (Hid (ps HidPorts) (usb int) (pid int) (kls (list Ear)) (pls (list int)) (bs (list Board)) (mods int) (repeat Repeat) (kept (list Message)) (retry int)))
 
 ; Its own port.
-(def hid_port ((h Hid)) int (match (.ps h) ((HidPorts own kp pp ks) own)))
+(def hid_port ((h Hid)) int (.own (.ps h)))
 
 ; Whether it drives k: a tablet, if it drives mice.
 (def hid_drives ((h Hid) (k Kind)) bool
-  (match h ((Hid ps usb pid kls pls bs mods r kept) (match ps ((HidPorts own kp pp ks) (kinds_hold ks (if (eq k (Tablets)) (Mice) k)))))))
+  (kinds_hold (.kinds (.ps h)) (if (eq k (Tablets)) (Mice) k)))
 
 ; Each message handled, those kept first, else the next on any of its
-; ports; the alarm set again whenever the key repeating changes.
+; ports; the alarm set again whenever what it is for changes.
 (def serve ((h Hid)) int
   (let kept (.kept h)
     (if (not (is_empty kept))
@@ -153,30 +164,39 @@
           ((SetRecvFailed) (complain "lost its ports"))
           ((SetMessage port m) (serve (stepped h (handled_on h port m))))))))
 
-; h2, after h, with the alarm set for its repeat if that changed to one
-; due at a time: the alarm rings once at that time, on its own port.
+; How long after a release that found its listener full it is tried
+; again: 50 ms.
+(def retry_ns () int 50000000)
+
+; When h next has something to do unasked: repeat a key, or tell a
+; listener what it is owed; 0 for never.
+(def hid_due ((h Hid)) int
+  (let t (.retry h)
+    (match (.repeat h)
+      ((NoRepeat) t)
+      ((Repeating code at) (if (eq t 0) at (min t at))))))
+
+; h2, after h, with the alarm set for what it next has to do if that
+; changed: the alarm rings once at that time, on its own port.
 (def stepped ((h Hid) (h2 Hid)) Hid
-  (if (eq (.repeat h) (.repeat h2))
-      h2
-      (match (.repeat h2)
-        ((NoRepeat) h2)
-        ((Repeating code at) (let a (alarm_at (hid_port h2) at) h2)))))
+  (let due (hid_due h2)
+    (if (or (eq due 0) (eq due (hid_due h)))
+        h2
+        (let a (alarm_at (hid_port h2) due) h2))))
 
 ; A message that came on port: on its own, the usb server's notice or
-; the kernel's alarm; on keyboard's or pointer's, a client's request.
+; the kernel's alarm; on the reports', a report; on keyboard's or
+; pointer's, a client's request.
 (def handled_on ((h Hid) (port int) (m Message)) Hid
-  (match h
-    ((Hid ps usb pid kls pls bs mods r kept)
-      (match ps
-        ((HidPorts own kp pp ks)
-          (match m
-            ((RecvFailed) h)
-            ((Message from b)
-              (if (eq port own)
-                  (if (eq from pid) (noticed h m) (is_alarm_notice m) (alarm_rang h (clock_ns)) h)
-                  (eq port kp) (requested h (Keyboards) (msg_text b))
-                  (eq port pp) (requested h (Mice) (msg_text b))
-                  h))))))))
+  (let ps (.ps h)
+    (match m
+      ((RecvFailed) h)
+      ((Message from b)
+        (if (or (eq port (.own ps)) (eq port (.reports ps)))
+            (if (eq from (.pid h)) (noticed h m) (is_alarm_notice m) (alarm_rang h (clock_ns)) h)
+            (eq port (.keyboard ps)) (requested h (Keyboards) (msg_text b))
+            (eq port (.pointer ps)) (requested h (Mice) (msg_text b))
+            h)))))
 
 ; A client's request of the name served for k: listen adds its reply
 ; port to those told.
@@ -190,12 +210,10 @@
 
 ; h with reply listening to k's name, if the answer sent as s reached it.
 (def with_listener ((h Hid) (k Kind) (reply int) (s Sending)) Hid
-  (match h
-    ((Hid ps usb pid kls pls bs mods r kept)
-      (match k
-        ((Keyboards) (Hid ps usb pid (listener_add kls reply s) pls bs mods r kept))
-        ((Mice) (Hid ps usb pid kls (listener_add pls reply s) bs mods r kept))
-        ((Tablets) (Hid ps usb pid kls (listener_add pls reply s) bs mods r kept))))))
+  (match k
+    ((Keyboards) (.kls h (ear_add (.kls h) reply s)))
+    ((Mice) (.pls h (listener_add (.pls h) reply s)))
+    ((Tablets) (.pls h (listener_add (.pls h) reply s)))))
 
 ; A notice of the usb server's: a device plugged in, one unplugged, or a
 ; report.
@@ -210,42 +228,70 @@
             ((Some dev) (detached h dev))
             ((None) h)))))))
 
-; The alarm at now: the key repeating told again if it is due; if not
-; yet, as an alarm set for a repeat since replaced may ring, set again
-; for when it is.
+; The alarm at now: what listeners are owed told, if it is time to try,
+; and the key repeating told again, if it is due; if neither is yet, as
+; an alarm set for a repeat since replaced may ring, set again for when
+; one is.
 (def alarm_rang ((h Hid) (now int)) Hid
-  (match (.repeat h)
-    ((NoRepeat) h)
-    ((Repeating code at)
-      (if (repeat_due (.repeat h) now)
-          (key_repeated h now)
-          (let a (alarm_at (hid_port h) at) h)))))
+  (let due (hid_due h)
+    (if (eq due 0) h
+        (lt now due) (let a (alarm_at (hid_port h) due) h)
+        (let h2 (if (and (gt (.retry h) 0) (ge now (.retry h))) (owed_tried h now) h)
+          (if (repeat_due (.repeat h2) now) (key_repeated h2 now) h2)))))
+
+; What keyboard's listeners are owed told as far as they have room, at
+; now, and the rest tried again later.
+(def owed_tried ((h Hid) (now int)) Hid
+  (retry_kept (.retry (.kls h (ears_paid (.kls h) (.mods h) (nil Ear))) 0) now))
+
+; h with a time to try again if a listener is owed anything at now and
+; none is set.
+(def retry_kept ((h Hid) (now int)) Hid
+  (if (not (ears_owed (.kls h))) (.retry h 0)
+      (eq (.retry h) 0) (.retry h (add now (retry_ns)))
+      h))
 
 ; ----------------------------------------------------------------- asking
 
-; The usb server's answer to body, and the driver with whatever came
-; before it kept.
+; The usb server's answer to body, and the driver after whatever came
+; before it.
 (data Answered (Answered Hid (list int)))
 
 ; body asked of the usb server, its answer to the driver's own port.
 (def asked ((h Hid) (body (list int))) Answered
-  (match h
-    ((Hid ps usb pid kls pls bs mods r kept)
-      (match (port_send usb (request (hid_port h) body))
-        ((Sent) (answer_awaited h))
-        ((SendNoPort) (Answered h (error_reply "usb is gone")))
-        ((SendFull) (Answered h (error_reply "usb is busy")))
-        ((SendTooBig) (Answered h (error_reply "too big")))))))
+  (match (port_send (.usb h) (request (hid_port h) body))
+    ((Sent) (answer_awaited h))
+    ((SendNoPort) (Answered h (error_reply "usb is gone")))
+    ((SendFull) (Answered h (error_reply "usb is busy")))
+    ((SendTooBig) (Answered h (error_reply "too big")))))
 
-; The next message from the usb server on its own port that is no
-; notice, others there kept; clients' requests wait on their ports.
+; The answer, once it comes, each message before it seen to. The usb
+; server answers every request, a device that does not within its time
+; with an error.
 (def answer_awaited ((h Hid)) Answered
-  (match (port_receive (hid_port h))
-    ((RecvFailed) (Answered h (error_reply "lost its port")))
+  (match (port_receive_set)
+    ((SetRecvFailed) (Answered h (error_reply "lost its ports")))
+    ((SetMessage port m)
+      (match (awaited_on h port m)
+        ((Answer t) (Answered h t))
+        ((NotAnswer h2) (answer_awaited h2))))))
+
+; What a message was to a driver waiting for an answer: it, or not, and
+; the driver after it.
+(data Awaited (Answer (list int)) (NotAnswer Hid))
+
+; The message m, come on port while h waits: on its own port from the usb
+; server, the answer, or a notice of a device, kept, as taking a device
+; asks more; any other handled now.
+(def awaited_on ((h Hid) (port int) (m Message)) Awaited
+  (match m
+    ((RecvFailed) (NotAnswer h))
     ((Message from b)
-      (if (and (eq from (.pid h)) (not (is_notice b)))
-          (Answered h (msg_text b))
-          (answer_awaited (.kept h (append (.kept h) (cons (Message from b) (nil Message)))))))))
+      (if (not (and (eq port (hid_port h)) (eq from (.pid h))))
+          (NotAnswer (stepped h (handled_on h port m)))
+          (is_notice b)
+          (NotAnswer (.kept h (append (.kept h) (cons m (nil Message)))))
+          (Answer (msg_text b))))))
 
 ; Whether a message's bytes b are one of the usb server's notices.
 (def is_notice ((b bytes)) bool
@@ -275,12 +321,12 @@
 ; An interface taken, if it is a boot keyboard or mouse, a keyboard that
 ; is not a boot interface, or QEMU's tablet, with an interrupt endpoint.
 ; A boot one is put in the boot protocol. A report keyboard is read from
-; its descriptor and left in the report protocol, as its setting 0 is,
-; the one a device starts in; its other settings are passed over.
+; its descriptor and left in the report protocol. Its settings other
+; than 0 are passed over.
 (def interface_taken ((h Hid) (dev int) (vid int) (i UsbInterface) (cfg (list int))) Hid
   (match i
     ((UsbInterface n alt class sub protocol es)
-      (match (kind_of_interface vid class sub protocol)
+      (match (kind_at_setting alt (kind_of_interface vid class sub protocol))
         ((None) h)
         ((Some k)
           (if (not (hid_drives h k))
@@ -288,25 +334,34 @@
               (match (usb_endpoint_in es (usb_ep_interrupt))
                 ((None) h)
                 ((Some e)
-                  (if (or (eq sub 1) (not (eq k (Keyboards)))) (claimed h k dev n (.addr e))
-                      (eq alt 0) (report_offered h dev n (.addr e) (.m e) cfg)
-                      h)))))))))
+                  (if (or (eq sub 1) (not (eq k (Keyboards))))
+                      (claimed h k dev n (.addr e) ((None HidKeys)))
+                      (report_offered h dev n (.addr e) (.m e) cfg))))))))))
 
-; Interface n of dev, a k, claimed, set up, and its endpoint ep opened;
-; or, if any of that is refused, left alone.
-(def claimed ((h Hid) (k Kind) (dev int) (n int) (ep int)) Hid
-  (match (asked h (usb_request "claim" (cons dev (cons n (nil int)))))
+; A request op of device dev and n, an interface or an endpoint of it,
+; for the reports' port: the claim is its, and the reports come to it,
+; while the answer comes to the driver's own.
+(def for_reports ((h Hid) (op (list int)) (dev int) (n int)) (list int)
+  (usb_request op (cons dev (cons n (cons (.reports (.ps h)) (nil int))))))
+
+; Interface n of dev, a k, claimed, set up, and its endpoint ep opened; or,
+; if it is taken, left alone, and if its endpoint is refused, given back.
+; keys is a report keyboard's descriptor, none for a boot device, which
+; is put in the boot protocol.
+(def claimed ((h Hid) (k Kind) (dev int) (n int) (ep int) (keys (Option HidKeys))) Hid
+  (match (asked h (for_reports h "claim" dev n))
     ((Answered h2 r)
       (if (not (eq r "ok"))
           h2
-          (let (h3 (if (eq k (Tablets)) h2 (control_out h2 dev (usb_hid_set_protocol) n))
+          (let (boot (and (eq keys ((None HidKeys))) (not (eq k (Tablets))))
+                h3 (if boot (control_out h2 dev (usb_hid_set_protocol) n) h2)
                 h4 (if (eq k (Keyboards)) (control_out h3 dev (usb_hid_set_idle) n) h3))
-            (match (asked h4 (usb_request "open" (cons dev (cons ep (nil int)))))
+            (match (asked h4 (for_reports h4 "open" dev ep))
               ((Answered h5 r2)
                 (if (eq r2 "ok")
                     (let w (info_as "usb-hid" (claim_line k dev n))
-                      (with_board h5 (Board k dev ep (held_none) ((None HidKeys)))))
-                    h5))))))))
+                      (with_board h5 (Board k dev ep (held_none) keys)))
+                    (match (asked h5 (for_reports h5 "release" dev n)) ((Answered h6 r3) h6))))))))))
 
 ; Why a report keyboard's interface n of dev was left alone.
 (def refused_line ((dev int) (n int) (why (list int))) (list int)
@@ -337,23 +392,7 @@
                 ((Ok bs)
                   (match (hid_fetched bs len packet)
                     ((Err why) (let w (warn_as "usb-hid" (refused_line dev n why)) h2))
-                    ((Ok m) (claimed_report h2 dev n ep (HidKeys m (nil HidDown)))))))))))))
-
-; Interface n of dev claimed as a report keyboard, set idle, and its
-; endpoint opened, keys the descriptor. Refused at any step, it is left
-; without the endpoint open.
-(def claimed_report ((h Hid) (dev int) (n int) (ep int) (keys HidKeys)) Hid
-  (match (asked h (usb_request "claim" (cons dev (cons n (nil int)))))
-    ((Answered h2 r)
-      (if (not (eq r "ok"))
-          h2
-          (let h3 (control_out h2 dev (usb_hid_set_idle) n)
-            (match (asked h3 (usb_request "open" (cons dev (cons ep (nil int)))))
-              ((Answered h4 r2)
-                (if (eq r2 "ok")
-                    (let w (info_as "usb-hid" (claim_line (Keyboards) dev n))
-                      (with_board h4 (Board (Keyboards) dev ep (held_none) (Some keys))))
-                    h4))))))))
+                    ((Ok m) (claimed h2 (Keyboards) dev n ep (Some (HidKeys m (nil HidDown))))))))))))))
 
 ; A class request with value 0 to interface n, its answer passed over:
 ; a device that stalls SET_IDLE still reports.
@@ -366,24 +405,42 @@
   (.bs h (cons b (.bs h))))
 
 ; A device unplugged: every board of it forgotten, a keyboard's keys let
-; go first.
+; go, but for those another keyboard holds.
 (def detached ((h Hid) (dev int)) Hid
   (match (board_of h dev)
     ((None) h)
-    ((Some b)
-      (match b
-        ((Board k d ep held keys)
-          (let h2 (keys_changed_by h (append (changes held (held_none)) (hid_let_opt keys)) (clock_ns))
-            (match h2 ((Hid ps usb pid kls pls bs mods r kept) (detached (.bs h2 (boards_without bs dev ep)) dev)))))))))
+    ((Some b) (detached (board_said h b ((None Board)) (board_let_go b)) dev))))
 
-; The keys a report keyboard held, released, or none for a boot one.
-(def hid_let_opt ((keys (Option HidKeys))) (list KeyChange)
-  (match keys ((None) (nil KeyChange)) ((Some k) (hid_let_go k))))
+; The keys board b holds, each let go.
+(def board_let_go ((b Board)) (list KeyChange)
+  (append (changes (.held b) (held_none))
+          (match (.keys b) ((None) (nil KeyChange)) ((Some k) (hid_let_go k)))))
+
+; h with board b now b2, or gone, for which its own keys changed by cs:
+; those another board holds are passed over, as they stay held, and the
+; rest told.
+(def board_said ((h Hid) (b Board) (b2 (Option Board)) (cs (list KeyChange))) Hid
+  (let (others (boards_without (.bs h) (.dev b) (.ep b))
+        told (if (is_empty cs) cs (changes_apart cs (boards_codes others (nil int)) (nil KeyChange)))
+        bs (match b2 ((None) others) ((Some n) (cons n others))))
+    (keys_changed_by (.bs h bs) told (clock_ns))))
+
+; The codes of the keys the boards of bs hold, after acc.
+(def boards_codes ((bs (list Board)) (acc (list int))) (list int)
+  (if (is_empty bs) acc (boards_codes (tail bs) (changes_codes (board_let_go (head bs)) acc))))
+(def changes_codes ((cs (list KeyChange)) (acc (list int))) (list int)
+  (if (is_empty cs) acc (changes_codes (tail cs) (match (head cs) ((KeyChange code value) (cons code acc))))))
+
+; The changes of cs of keys not among codes, after the reversed acc.
+(def changes_apart ((cs (list KeyChange)) (codes (list int)) (acc (list KeyChange))) (list KeyChange)
+  (if (is_empty cs)
+      (rev acc)
+      (changes_apart (tail cs) codes
+        (match (head cs) ((KeyChange code value) (if (any_eq code codes) acc (cons (head cs) acc)))))))
 
 ; The first board of device dev driven, or none; among bs; and bs
 ; without dev's board at endpoint ep.
-(def board_of ((h Hid) (dev int)) (Option Board)
-  (match h ((Hid ps usb pid kls pls bs mods r kept) (board_among bs dev -1))))
+(def board_of ((h Hid) (dev int)) (Option Board) (board_among (.bs h) dev -1))
 (def board_among ((bs (list Board)) (dev int) (ep int)) (Option Board)
   (if (is_empty bs)
       ((None Board))
@@ -402,7 +459,7 @@
 (def reported ((h Hid) (rp UsbReport)) Hid
   (match rp
     ((UsbReport dev ep bytes)
-      (match (match h ((Hid ps usb pid kls pls bs mods r kept) (board_among bs dev ep)))
+      (match (board_among (.bs h) dev ep)
         ((None) h)
         ((Some b)
           (match b
@@ -416,50 +473,35 @@
 ; keyboard from its descriptor. What changed is told, and what it holds
 ; kept. A report that says nothing leaves it as it was.
 (def keys_reported ((h Hid) (b Board) (bytes (list int))) Hid
-  (match b
-    ((Board k dev ep held keys)
-      (match keys
-        ((Some ks) (report_keys h dev ep held ks bytes))
-        ((None)
-          (match (held_of bytes)
-            ((None) h)
-            ((Some now)
-              (let h2 (keys_changed_by h (changes held now) (clock_ns))
-                (match h2 ((Hid ps usb pid kls pls bs mods r kept) (.bs h2 (cons (Board k dev ep now ((None HidKeys))) (boards_without bs dev ep)))))))))))))
-
-; A report keyboard's report, read with ks. None from the reader leaves
-; the previous keys held.
-(def report_keys ((h Hid) (dev int) (ep int) (held Held) (ks HidKeys) (bytes (list int))) Hid
-  (match (hid_step ks bytes)
-    ((None) h)
-    ((Some step)
-      (match step
-        ((HidStep cs ks2)
-          (let h2 (keys_changed_by h cs (clock_ns))
-            (match h2 ((Hid ps usb pid kls pls bs mods r kept) (.bs h2 (cons (Board (Keyboards) dev ep held (Some ks2)) (boards_without bs dev ep)))))))))))
+  (match (.keys b)
+    ((Some ks)
+      (match (hid_step ks bytes)
+        ((None) h)
+        ((Some step) (match step ((HidStep cs ks2) (board_said h b (Some (.keys b (Some ks2))) cs))))))
+    ((None)
+      (match (held_of bytes)
+        ((None) h)
+        ((Some now) (board_said h b (Some (.held b now)) (changes (.held b) now)))))))
 
 ; Each change told as a key event to keyboard's listeners, the
 ; modifiers and the repeat after it.
 (def keys_changed_by ((h Hid) (cs (list KeyChange)) (now int)) Hid
   (if (is_empty cs)
       h
-      (match h
-        ((Hid ps usb pid kls pls bs mods r kept)
-          (match (head cs)
-            ((KeyChange code value)
-              (keys_changed_by
-                (Hid ps usb pid (listeners_tell kls (key_notice (keymap_event mods code value))) pls
-                     bs (mods_after mods code value) (repeat_after r (cons (head cs) (nil KeyChange)) now) kept)
-                (tail cs) now)))))))
+      (match (head cs)
+        ((KeyChange code value)
+          (let (mods (.mods h)
+                h2 (.kls h (ears_tell (.kls h) mods code value))
+                h3 (.repeat (.mods h2 (mods_after mods code value)) (repeat_after (.repeat h2) (cons (head cs) (nil KeyChange)) now)))
+            (keys_changed_by (retry_kept h3 now) (tail cs) now))))))
 
 ; The key repeating told again, as value 2, with what it types now.
 (def key_repeated ((h Hid) (now int)) Hid
-  (match h
-    ((Hid ps usb pid kls pls bs mods r kept)
-      (match r
-        ((NoRepeat) h)
-        ((Repeating code at)
-          (Hid ps usb pid (listeners_tell kls (key_notice (keymap_event mods code 2))) pls bs mods (repeated r now) kept))))))
+  (match (.repeat h)
+    ((NoRepeat) h)
+    ((Repeating code at)
+      (let h2 (.kls h (ears_tell (.kls h) (.mods h) code 2))
+        (retry_kept (.repeat h2 (repeated (.repeat h2) now)) now)))))
 
 ; A mouse's report, told as it is to pointer's listeners.
 (def mouse_reported ((h Hid) (bytes (list int))) Hid

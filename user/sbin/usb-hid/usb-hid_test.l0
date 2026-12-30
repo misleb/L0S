@@ -1,8 +1,8 @@
 ; usb-hid_test.l0 -- the driver's state, handled without a usb server.
 
-; The driver's ports: its own 10, keyboard's 12 and pointer's 13; both
-; kinds driven.
-(def ports () HidPorts (HidPorts 10 12 13 (cons (Keyboards) (cons (Mice) (nil Kind)))))
+; The driver's ports: its own 10, the reports' 11, keyboard's 12 and
+; pointer's 13; both kinds driven.
+(def ports () HidPorts (HidPorts 10 11 12 13 (cons (Keyboards) (cons (Mice) (nil Kind)))))
 
 ; The kinds the arguments name, as text.
 (def kinds_text ((o (Option (list Kind)))) (list int)
@@ -18,21 +18,24 @@
             (add (check_str "mouse" (kinds_text (kinds_of (split_spaces "mouse"))) "pointer ")
                  (check_str "other" (kinds_text (kinds_of (split_spaces "tablet"))) "none")))))
 
-; A driver of the keyboard alone does not drive a mouse.
+; A driver of the keyboard alone, with nothing plugged in.
+(def keyboard_alone () Hid
+  (.ps (.bs (kbd) (nil Board)) (HidPorts 10 11 12 13 (cons (Keyboards) (nil Kind)))))
+
+; It does not drive a mouse.
 (def test_drives () int
-  (let h (Hid (HidPorts 10 12 13 (cons (Keyboards) (nil Kind))) 11 3 (nil int) (nil int) (nil Board) 0 (NoRepeat) (nil Message))
-    (add (check_bool "keyboard" (hid_drives h (Keyboards)) true)
-         (check_bool "no mouse" (hid_drives h (Mice)) false))))
+  (add (check_bool "keyboard" (hid_drives (keyboard_alone) (Keyboards)) true)
+       (check_bool "no mouse" (hid_drives (keyboard_alone) (Mice)) false)))
 
 ; A driver whose usb server is pid 3, with device 7's keyboard at
 ; endpoint 0x81 and its mouse at 0x82, holding nothing, and port 20
 ; listening to keyboard and 21 to pointer.
 (def kbd () Hid
-  (Hid (ports) 11 3 (cons 20 (nil int)) (cons 21 (nil int))
+  (Hid (ports) 9 3 (cons (Ear 20 (nil int)) (nil Ear)) (cons 21 (nil int))
        (cons (Board (Keyboards) 7 129 (held_none) ((None HidKeys))) (cons (Board (Mice) 7 130 (held_none) ((None HidKeys))) (nil Board)))
-       0 (NoRepeat) (nil Message)))
+       0 (NoRepeat) (nil Message) 0))
 
-; A report of device 7's endpoint ep, from the usb server, on its own port.
+; A report of device 7's endpoint ep, from the usb server.
 (def report_at ((ep int) (bytes (list int))) Message (message_new 3 (usb_report_notice (UsbReport 7 ep bytes))))
 (def report_msg ((bytes (list int))) Message (report_at 129 bytes))
 
@@ -44,8 +47,7 @@
 (def repeat_code ((h Hid)) int (match (.repeat h) ((Repeating c at) c) ((NoRepeat) 0)))
 
 ; The boards driven, as "dev:ep" each.
-(def boards_text ((h Hid)) (list int)
-  (match h ((Hid ps usb pid kls pls bs mods r kept) (boards_line bs))))
+(def boards_text ((h Hid)) (list int) (boards_line (.bs h)))
 (def boards_line ((bs (list Board))) (list int)
   (if (is_empty bs) "" (match (head bs) ((Board k d e held keys) (append (digits d) (append ":" (append (digits e) (append " " (boards_line (tail bs))))))))))
 
@@ -108,10 +110,15 @@
 ; so reply port 30 joins keyboard's listeners and 31 pointer's.
 (def test_requests_by_port () int
   (let h (handled_on (handled_on (kbd) 12 (message_new 5 (request 30 "listen"))) 13 (message_new 6 (request 31 "listen")))
-    (match h
-      ((Hid ps usb pid kls pls bs mods r kept)
-        (add (check_str "keyboard's" (ports_text kls) "20 30 ")
-             (check_str "pointer's" (ports_text pls) "21 31 "))))))
+    (add (check_str "keyboard's" (ears_line (.kls h)) "20: 30: ")
+         (check_str "pointer's" (ports_text (.pls h)) "21 31 "))))
+
+; Each of es as its port, a colon, the codes it is owed, and a space.
+(def ears_line ((es (list Ear))) (list int)
+  (if (is_empty es)
+      ""
+      (append (digits (.port (head es)))
+              (append ":" (append (unwords (numbers_words (.owed (head es)))) (append " " (ears_line (tail es))))))))
 
 ; Ports, each followed by a space.
 (def ports_text ((ns (list int))) (list int)
@@ -201,15 +208,98 @@
 
 ; A tablet is driven by a driver of mice, served as pointer.
 (def test_tablet_driven () int
-  (let h (Hid (HidPorts 10 12 13 (cons (Keyboards) (nil Kind))) 11 3 (nil int) (nil int) (nil Board) 0 (NoRepeat) (nil Message))
-    (add (check_bool "keyboard's alone" (hid_drives h (Tablets)) false)
-         (add (check_bool "mice" (hid_drives (kbd) (Tablets)) true)
-              (check_str "line" (claim_line (Tablets) 3 0) "device 3, interface 0: a tablet, serving pointer")))))
+  (add (check_bool "keyboard's alone" (hid_drives (keyboard_alone) (Tablets)) false)
+       (add (check_bool "mice" (hid_drives (kbd) (Tablets)) true)
+            (check_str "line" (claim_line (Tablets) 3 0) "device 3, interface 0: a tablet, serving pointer"))))
 
 ; A tablet's report keeps its listeners: under no kernel a send is -3,
 ; a full queue, which listeners_tell keeps.
 (def test_tablet_report () int
-  (let (h (Hid (ports) 11 3 (nil int) (cons 21 (nil int)) (cons (Board (Tablets) 3 129 (held_none) ((None HidKeys))) (nil Board)) 0 (NoRepeat) (nil Message))
+  (let (h (.bs (kbd) (cons (Board (Tablets) 3 129 (held_none) ((None HidKeys))) (nil Board)))
         report (cons 0 (cons 0 (cons 64 (cons 0 (cons 64 (cons 1 (nil int)))))))
         m (message_new 3 (usb_report_notice (UsbReport 3 129 report))))
     (check_str "pointer's" (ports_text (.pls (handled_on h 10 m))) "21 ")))
+
+; ------------------------------------------------- waiting for an answer
+
+; kbd after message m on port, while it waits for an answer; or itself, if
+; m is the answer.
+(def waited_on ((h Hid) (port int) (m Message)) Hid
+  (match (awaited_on h port m) ((Answer t) h) ((NotAnswer h2) h2)))
+
+; h after n reports of the mouse, then one of a held on the keyboard, all
+; on the reports' port.
+(def flooded ((h Hid) (n int)) Hid
+  (if (le n 0)
+      (waited_on h 11 (report_msg (keys 4 0)))
+      (flooded (waited_on h 11 (report_at 130 (keys 0 0))) (sub n 1))))
+
+; The claim and the endpoint are the reports' port's, 11, not the port
+; answers come to, 10: so reports past its 32 messages, 200 here, are
+; handled as they come, and the answer is still told from them.
+(def test_flooded () int
+  (let h (flooded (kbd) 200)
+    (add (check_str "asked for 11" (for_reports h "open" 7 129) "open 7 129 11")
+         (add (check_int "a repeats, unanswered" (repeat_code h) 30)
+              (check_str "the answer" (match (awaited_on h 10 (message_new 3 "ok")) ((Answer t) t) ((NotAnswer h2) "none")) "ok")))))
+
+; A device's notice that comes meanwhile is kept, and handled after; an
+; answer is no one's but the usb server's.
+(def test_awaited () int
+  (let h (waited_on (kbd) 10 (message_new 3 (usb_detach_notice 7)))
+    (add (check_str "still driven" (boards_text h) "7:129 7:130 ")
+         (add (check_int "kept" (length (.kept h)) 1)
+              (check_int "not an answer" (length (.kept (waited_on h 10 (message_new 4 "ok")))) 1)))))
+
+; Only an interface's setting 0 is one to drive.
+(def test_other_setting () int
+  (add (check_bool "setting 0" (eq (kind_at_setting 0 (Some (Keyboards))) (Some (Keyboards))) true)
+       (check_bool "setting 1" (eq (kind_at_setting 1 (Some (Keyboards))) ((None Kind))) true)))
+
+; --------------------------------------------------------- two keyboards
+
+; kbd with a second boot keyboard, device 8; and a report of it.
+(def two_kbds () Hid
+  (.bs (kbd) (cons (Board (Keyboards) 8 129 (held_none) ((None HidKeys))) (.bs (kbd)))))
+(def said8 ((h Hid) (bytes (list int))) Hid
+  (handled_on h 11 (message_new 3 (usb_report_notice (UsbReport 8 129 bytes)))))
+(def said7 ((h Hid) (bytes (list int))) Hid (handled_on h 11 (report_msg bytes)))
+
+; Shift held on both: let go on one, it is held; on the other too, not.
+(def test_shift_on_two () int
+  (let (both (said8 (said7 (two_kbds) (keys 0 2)) (keys 0 2))
+        one (said7 both (keys 0 0)))
+    (add (check_int "one lets go" (.mods one) 1)
+         (check_int "both" (.mods (said8 one (keys 0 0))) 0))))
+
+; a held on both: let go on one, it goes on repeating.
+(def test_key_on_two () int
+  (let (both (said8 (said7 (two_kbds) (keys 4 0)) (keys 4 0))
+        one (said7 both (keys 0 0)))
+    (add (check_int "one lets go" (repeat_code one) 30)
+         (check_int "both" (repeat_code (said8 one (keys 0 0))) 0))))
+
+; One unplugged with shift held, which the other holds too.
+(def test_unplugged_of_two () int
+  (let both (said8 (said7 (two_kbds) (keys 0 2)) (keys 0 2))
+    (let h (on_own both (message_new 3 (usb_detach_notice 7)))
+      (add (check_int "held" (.mods h) 1)
+           (check_str "the other's" (boards_text h) "8:129 ")))))
+
+; ------------------------------------------------------- full listeners
+
+; Under no kernel every port is full. a pressed and let go, its listener
+; is owed the release, and the driver has a time to try again; tried, and
+; full still, another.
+(def test_release_owed () int
+  (let h (said7 (said7 (kbd) (keys 4 0)) (keys 0 0))
+    (add (check_str "owed" (ears_line (.kls h)) "20:30 ")
+         (add (check_bool "tried again" (gt (.retry h) 0) true)
+              (check_int "and again" (.retry (alarm_rang h (.retry h))) (add (.retry h) (retry_ns)))))))
+
+; The alarm is for the sooner of the key repeating and what is owed.
+(def test_due () int
+  (let h (.repeat (kbd) (Repeating 30 900))
+    (add (check_int "repeat" (hid_due h) 900)
+         (add (check_int "owed sooner" (hid_due (.retry h 500)) 500)
+              (check_int "neither" (hid_due (kbd)) 0)))))

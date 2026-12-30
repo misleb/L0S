@@ -39,9 +39,24 @@
 ; Controller k, its count of devices the bus's, before a step of it.
 (def bus_hc_now ((b Bus) (k int)) Hc (.next (bus_hc b k) (.next b)))
 
-; What a step d of controller k came to on b.
+; What a step d of controller k came to on b. If it lost a device, the
+; claims of its interfaces go with it: its number is never given again.
 (def bus_did ((b Bus) (k int) (d Did)) BusDid
-  (match d ((Did h acts) (BusDid (bus_with_hc b k h) (cons (HcActs k acts) (nil HcActs))))))
+  (match d
+    ((Did h acts)
+      (let (lost (lt (length (.devs h)) (length (.devs (bus_hc b k))))
+            b2 (bus_with_hc b k h))
+        (BusDid (if lost (.claims b2 (claims_present b2 (.claims b2) (nil Claim))) b2)
+                (cons (HcActs k acts) (nil HcActs)))))))
+
+; The claims of cs whose device b still has, after the reversed acc.
+(def claims_present ((b Bus) (cs (list Claim)) (acc (list Claim))) (list Claim)
+  (if (is_empty cs)
+      (rev acc)
+      (match (head cs)
+        ((Claim dev i p)
+          (claims_present b (tail cs)
+            (match (bus_owner b dev) ((NoOwner) acc) ((Owner k d) (cons (head cs) acc))))))))
 
 ; b unchanged, and acts for no controller.
 (def bus_told ((b Bus) (acts (list Act))) BusDid (BusDid b (cons (HcActs -1 acts) (nil HcActs))))
@@ -58,6 +73,11 @@
 ; An event of controller k, and what was read for it.
 (def bus_event ((b Bus) (k int) (t Trb) (got Got)) BusDid
   (bus_did b k (hc_event (bus_hc_now b k) t got)))
+
+; Controller k's device dev's control transfer sent as its turn-th has
+; had its time (hc_overdue).
+(def bus_overdue ((b Bus) (k int) (dev int) (turn int)) BusDid
+  (bus_did b k (hc_overdue (bus_hc_now b k) dev turn)))
 
 ; b with controller k's next event read.
 (def bus_event_read ((b Bus) (k int)) Bus (bus_with_hc b k (hc_event_read (bus_hc_now b k))))
@@ -136,25 +156,51 @@
   (if (eq op "descriptor") (bus_answer b reply (usb_hex (.desc d)))
       (eq op "config") (bus_answer b reply (usb_hex (.config d)))
       (eq op "claim") (bus_claim b reply d ns)
+      (eq op "release") (bus_release b reply d ns)
       (eq op "control") (bus_control b reply k d ns)
       (eq op "open") (bus_open b reply k d ns)
       (eq op "feed") (bus_feed b reply k d ns)
       (eq op "close") (bus_close b reply k d ns)
       (bus_answer b reply (error_reply (append "no request " op)))))
 
-; claim DEV IFACE: the interface reply's, if d has it and no other port
-; holds it.
+; The port a request holds, or opens, for: the one its second number
+; names, if it has one, else the asker's reply port. -1 for numbers ns
+; that are not one or two, or name no port.
+(def holder_asked ((ns (list int)) (reply int)) int
+  (if (eq (length ns) 1) reply
+      (and (eq (length ns) 2) (gt (nth ns 1) 0)) (nth ns 1)
+      -1))
+
+; claim DEV IFACE [PORT]: the interface PORT's, or reply's, if d has it
+; and no other port holds it.
 (def bus_claim ((b Bus) (reply int) (d Dev) (ns (list int))) BusDid
-  (if (not (eq (length ns) 1))
-      (bus_answer b reply (error_reply "claim DEV IFACE"))
-      (not (has_interface d (head ns)))
-      (bus_answer b reply (error_reply "no such interface"))
-      (match (claim_holder (.claims b) (.num d) (head ns))
-        ((Some p)
-          (if (eq p reply) (bus_answer b reply "ok") (bus_answer b reply (error_reply "taken"))))
-        ((None)
-          (match b
-            ((Bus hs next cs) (bus_answer (Bus hs next (cons (Claim (.num d) (head ns) reply) cs)) reply "ok")))))))
+  (let o (holder_asked ns reply)
+    (if (lt o 0)
+        (bus_answer b reply (error_reply "claim DEV IFACE [PORT]"))
+        (not (has_interface d (head ns)))
+        (bus_answer b reply (error_reply "no such interface"))
+        (match (claim_holder (.claims b) (.num d) (head ns))
+          ((Some p)
+            (if (eq p o) (bus_answer b reply "ok") (bus_answer b reply (error_reply "taken"))))
+          ((None)
+            (bus_answer (.claims b (cons (Claim (.num d) (head ns) o) (.claims b))) reply "ok"))))))
+
+; release DEV IFACE [PORT]: the interface PORT's, or reply's, no longer.
+(def bus_release ((b Bus) (reply int) (d Dev) (ns (list int))) BusDid
+  (let o (holder_asked ns reply)
+    (if (lt o 0)
+        (bus_answer b reply (error_reply "release DEV IFACE [PORT]"))
+        (eq (claim_holder (.claims b) (.num d) (head ns)) (Some o))
+        (bus_answer (.claims b (claims_without (.claims b) (.num d) (head ns))) reply "ok")
+        (bus_answer b reply (error_reply "not claimed")))))
+
+; cs without that of interface i of device dev.
+(def claims_without ((cs (list Claim)) (dev int) (i int)) (list Claim)
+  (if (is_empty cs)
+      cs
+      (match (head cs)
+        ((Claim cd ci p)
+          (if (and (eq cd dev) (eq ci i)) (tail cs) (cons (head cs) (claims_without (tail cs) dev i)))))))
 
 ; The port holding interface i of device dev, or none.
 (def claim_holder ((cs (list Claim)) (dev int) (i int)) (Option int)
@@ -197,17 +243,19 @@
             (bus_did b k (hc_control (bus_hc_now b k) (.num d) setup out 0 reply))
             (bus_answer b reply (error_reply "LEN bytes, each 0 to 255"))))))
 
-; open DEV EP: routed to d's controller, if reply holds the interface
-; whose endpoint EP is.
+; open DEV EP [PORT]: routed to d's controller, if PORT, or reply, holds
+; the interface whose endpoint EP is; its reports go to that port, the
+; answer to reply.
 (def bus_open ((b Bus) (reply int) (k int) (d Dev) (ns (list int))) BusDid
-  (if (not (eq (length ns) 1))
-      (bus_answer b reply (error_reply "open DEV EP"))
+  (let o (holder_asked ns reply)
+    (if (lt o 0)
+      (bus_answer b reply (error_reply "open DEV EP [PORT]"))
       (let i (interface_of_endpoint (dev_interfaces d) (head ns))
         (if (lt i 0)
             (bus_answer b reply (error_reply "no such endpoint"))
-            (eq (claim_holder (.claims b) (.num d) i) (Some reply))
-            (bus_did b k (hc_open (bus_hc_now b k) (.num d) (head ns) reply))
-            (bus_answer b reply (error_reply "its interface is not claimed"))))))
+            (eq (claim_holder (.claims b) (.num d) i) (Some o))
+            (bus_did b k (hc_open (bus_hc_now b k) (.num d) (head ns) o reply))
+            (bus_answer b reply (error_reply "its interface is not claimed")))))))
 
 ; feed DEV EP VA PAGES RATE FB: routed to d's controller, if reply holds
 ; the interface whose endpoint EP is.

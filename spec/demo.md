@@ -86,7 +86,7 @@ booted with `root=UUID`, or else from the initramfs.
 | 10 | `pcie virt` | the PCIe bus's server. It puts each device's registers in the bus's window, and serves `pci`, telling `sdhci` and `xhci` where the SD host controller and the USB one are, and the interrupt each raises |
 | 11 | `sdhci pci` | the SD card's driver. It serves `disk1`, reading and writing the sectors of `build/sd.img`, blank until Disks formats it, waiting on its controller's INTx line, interrupt 37 |
 | 12 | `xhci pci` | the USB host controller's driver, QEMU's `qemu-xhci`. It brings up the keyboard, the mouse and the tablet on its ports, and serves `usb`, telling `usb-hid` of its devices' reports. It takes the controller's interrupt, MSI 80, which `pcie` sets up for it (see [USB](devices.md#usb)) |
-| 13 | `usb-hid` | the keyboard's, the mouse's and the tablet's driver, one process waiting on three ports. It serves `keyboard`, telling `wm`, and `run keys`, of each key typed in the window, and `pointer`, telling `wm` where the tablet is, or how far the mouse moved, and what their buttons and wheels do |
+| 13 | `usb-hid` | the keyboard's, the mouse's and the tablet's driver, one process waiting on four ports. It serves `keyboard`, telling `wm`, and `run keys`, of each key typed in the window, and `pointer`, telling `wm` where the tablet is, or how far the mouse moved, and what their buttons and wheels do |
 | 14 | `sh` | the serial line's shell, `/etc/system`'s first program, which `boot` starts |
 | 15 | `font` | the font service. It owns the fonts in `/etc/fonts`, and serves `font`, giving every program with a window, `wm` first, its text's glyphs: each face at each line height a strike in an arena of pages it shares with each asker, the desktop's made at the build, any other rasterized on its first ask and let go once no process that asked for it is left, which it learns from the kernel's exit notices |
 | 16 | `wm` | the compositor. It owns the screen and keeps the windows on it, and serves `compositor`; its status menu asks `audio` for the default output's volume and sets it, and its screenshot button starts `snip`, which asks it to `capture` the area |
@@ -279,7 +279,7 @@ Things to try:
      10       0    2   0.0  pcie          pci           waiting for a message on port 1
      11       0    1   0.0  sdhci         -             waiting for a message on port 17
      12       0    0   0.0  xhci          usb           waiting for a message on port 20
-     13       0    0   0.0  usb-hid       keyboard,pointer  waiting for a message on 3 ports
+     13       0    0   0.0  usb-hid       keyboard,pointer  waiting for a message on 4 ports
      14       1    1   2.0  sh            -             running
      15       1    0   0.0  font          font          waiting for a message on port 19
      16       1    0   1.9  wm            compositor    waiting for a message on 4 ports
@@ -292,8 +292,8 @@ Things to try:
   meanwhile; the shell's own is over its life. SERVES is the names its
   ports are registered as, `-` for none. Ports are numbered as the
   drivers make them, which on four CPUs differs from boot to boot. A
-  process waiting on a set of ports, as `usb-hid` waits on its own and
-  `keyboard`'s and `pointer`'s, says how many: `fs` waits on a set of
+  process waiting on a set of ports, as `usb-hid` waits on its own, its
+  reports' and `keyboard`'s and `pointer`'s, says how many: `fs` waits on a set of
   one, `fs`'s, which `fs ram` makes two with `tmpfs`'s.
 
   It lists the processes that have not exited: `agentd`, pid 17, only

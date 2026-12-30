@@ -129,7 +129,7 @@
         (if (not (is_empty r))
             (complain r)
             (let (is (bound_all cs (place_irqs ps) port 0 ra)
-                  s (ports_checked (Srv b cs (nil int) port is ra (nil Feeding)) 0))
+                  s (ports_checked (Srv b cs (nil int) port is ra (nil Feeding) (nil CtlWatch)) 0))
               (if (all_bound is) (waits s) (serve s))))))))
 
 ; Each controller at ps brought up, numbered on from cs's, onto b.
@@ -292,9 +292,15 @@
 ; --------------------------------------------------------------- serving
 
 ; The driver: the bus, the controllers, the ports listening, its port,
-; and each controller's interrupt bound to it, 0 for one polled; and who
-; acknowledges the controllers' interrupts where they are raised.
-(data Srv (Srv (bus Bus) (cs (list Ctrl)) (listeners (list int)) (port int) (irqs (list int)) (acker Acker) (feeds (list Feeding))))
+; and each controller's interrupt bound to it, 0 for one polled; who
+; acknowledges the controllers' interrupts where they are raised; the
+; rings endpoints are fed from; and the control transfers watched.
+(data Srv (Srv (bus Bus) (cs (list Ctrl)) (listeners (list int)) (port int) (irqs (list int)) (acker Acker) (feeds (list Feeding)) (watches (list CtlWatch))))
+
+; A control transfer sent, which the core is told of if it is not done by
+; then (ActWatch): its controller, its device, its turn, and when it has
+; had its time. A device has one at most, its latest.
+(data CtlWatch (CtlWatch (k int) (dev int) (turn int) (at int)))
 
 ; A ring an isochronous OUT endpoint is fed from (core.l0's Feed), as
 ; the shell holds it: the device and endpoint, the region over the
@@ -302,8 +308,8 @@
 (data Feeding (Feeding (dev int) (ep int) (r IoRegion) (bytes int)))
 
 ; Controller k, and how many controllers there are.
-(def srv_ctrl ((s Srv) (k int)) Ctrl (match s ((Srv b cs ls port is ra fs) (nth cs k))))
-(def srv_count ((s Srv)) int (match s ((Srv b cs ls port is ra fs) (length cs))))
+(def srv_ctrl ((s Srv) (k int)) Ctrl (nth (.cs s) k))
+(def srv_count ((s Srv)) int (length (.cs s)))
 
 ; How long to sleep with nothing to do, polling.
 (def poll_ns () int 1000000)
@@ -315,7 +321,9 @@
     ((Message from b) (serve (handled s from (msg_text b))))
     ((RecvFailed)
       (match (drained s 0 false)
-        ((Drained s2 any) (if any (serve s2) (let z (sleep_ns (poll_ns)) (serve s2))))))))
+        ((Drained s2 any)
+          (let s3 (overdue_checked s2 (clock_ns))
+            (if any (serve s3) (let z (sleep_ns (poll_ns)) (serve s3)))))))))
 
 ; With every controller's interrupt bound: the events that came before
 ; the interrupts were on read, then each message waited for and handled.
@@ -326,13 +334,47 @@
     ((RecvFailed) (complain "lost its port"))
     ((Message from b) (waiting (handled s from (msg_text b))))))
 
-; A message handled: a controller's interrupt, or a request answered and
-; then every event read, so requests coming fast keep no event waiting.
+; A message handled: a controller's interrupt; the alarm, which only
+; wakes the driver; or a request answered and then every event read, so
+; requests coming fast keep no event waiting. Then the control transfers
+; that have had their time given up: after any message, as an alarm that
+; finds the port full is lost, and what filled it wakes the driver.
 (def handled ((s Srv) (from int) (payload (list int))) Srv
   (let k (noticed (.irqs s) from payload 0)
-    (if (ge k 0)
-        (interrupted s k)
-        (match (drained (requested s payload) 0 false) ((Drained s2 any) s2)))))
+    (overdue_checked
+      (if (ge k 0) (interrupted s k)
+          (and (eq from 0) (eq payload (alarm_notice))) s
+          (match (drained (requested s payload) 0 false) ((Drained s2 any) s2)))
+      (clock_ns))))
+
+; ---------------------------------------------------- overdue transfers
+
+; s with w watched in place of its device's transfer before, the alarm
+; set for the first of all it watches.
+(def watched ((s Srv) (w CtlWatch)) Srv
+  (let ws (append (watches_without (.watches s) (.dev w)) (cons w (nil CtlWatch)))
+    (let a (alarm_at (.port s) (.at (head ws))) (.watches s ws))))
+
+; ws without device dev's.
+(def watches_without ((ws (list CtlWatch)) (dev int)) (list CtlWatch)
+  (if (is_empty ws) ws
+      (eq (.dev (head ws)) dev) (tail ws)
+      (cons (head ws) (watches_without (tail ws) dev))))
+
+; Each transfer watched whose time has come by now told to the core,
+; which gives it up unless it is done; the alarm set again for the first
+; of any others. They are in the order of their times, each having as
+; long.
+(def overdue_checked ((s Srv) (now int)) Srv
+  (let ws (.watches s)
+    (if (or (is_empty ws) (lt now (.at (head ws))))
+        s
+        (match (head ws)
+          ((CtlWatch k dev turn at)
+            (let (rest (tail ws)
+                  a (if (is_empty rest) 0 (alarm_at (.port s) (.at (head rest))))
+                  s2 (.watches s rest))
+              (overdue_checked (run_did s2 (bus_overdue (.bus s2) k dev turn)) now)))))))
 
 ; Which controller, from k, a message from from says interrupted: the
 ; one whose bound interrupt the kernel's notice names; -1 for none.
@@ -516,7 +558,8 @@
     ((ActLog t) (let w (logged t) s))
     ((ActFeed dev ep va pages) (fed s dev ep va pages))
     ((ActUnfeed dev ep) (unfed s dev ep))
-    ((ActFill p off dev ep n) (filled s k p off dev ep n))))
+    ((ActFill p off dev ep n) (filled s k p off dev ep n))
+    ((ActWatch dev turn) (watched s (CtlWatch k dev turn (add (clock_ns) (mul (control_ms) 1000000)))))))
 
 ; ------------------------------------------------------------------ feeds
 

@@ -84,9 +84,10 @@ twice, and numbers are decimal:
 | `listen` | `ok`; then to the reply port a notice `uat` of each device there and each plugged in later (DEV, vendor, product, speed), and `udt` of each unplugged |
 | `devices` | a line `DEV VID PID SPEED` for each device |
 | `descriptor DEV`, `config DEV` | its device descriptor's bytes, or its first configuration's, all of them, in hex |
-| `claim DEV IFACE` | `ok`, the interface the asker's reply port's until it is gone; or `error: taken` |
-| `control DEV TYPE REQ VALUE INDEX LEN [BYTE...]` | a control transfer: for IN, the bytes the device gave, in hex; for OUT, `ok` once the BYTEs, LEN of them, are sent; `error: stall` if the device refused it |
-| `open DEV EP` | `ok`, and IN endpoint EP of an interface the asker claimed polled: each report a notice `uin` (DEV, EP, the bytes) to the reply port. An isochronous endpoint, IN or OUT, of the setting the asker chose (`SET_INTERFACE`, a `control`) streams instead: a packet each interval, and a `uin` for each 10 packets, or as many of the endpoint's largest as fit a message, an IN one's bytes joined, an OUT one's empty, its packets having gone as silence ([Isochronous endpoints](#isochronous-endpoints)) |
+| `claim DEV IFACE [PORT]` | `ok`, the interface PORT's, or the asker's reply port's if it names none, until it is released or that port or the device is gone; or `error: taken` |
+| `release DEV IFACE [PORT]` | `ok`, the interface no longer that port's; or `error: not claimed` |
+| `control DEV TYPE REQ VALUE INDEX LEN [BYTE...]` | a control transfer: for IN, the bytes the device gave, in hex; for OUT, `ok` once the BYTEs, LEN of them, are sent; `error: stall` if the device refused it, and `error: no answer` if it has not answered in 5 s |
+| `open DEV EP [PORT]` | `ok`, and IN endpoint EP of an interface PORT, or the reply port, holds polled: each report a notice `uin` (DEV, EP, the bytes) to that port. An isochronous endpoint, IN or OUT, of the setting the asker chose (`SET_INTERFACE`, a `control`) streams instead: a packet each interval, and a `uin` for each 10 packets, or as many of the endpoint's largest as fit a message, an IN one's bytes joined, an OUT one's empty, its packets having gone as silence ([Isochronous endpoints](#isochronous-endpoints)) |
 | `close DEV EP` | `ok` |
 
 **The pci protocol** ([user/lib/proto/pci.l0](../user/lib/proto/pci.l0)),
@@ -115,7 +116,12 @@ GET_DESCRIPTOR reads 8 bytes, whose packet size Evaluate Context gives the
 default endpoint if it differs, then all 18, then 9 of the configuration
 and all wTotalLength (2 KB at most), and SET_CONFIGURATION chooses the
 first. Commands go one at a time, and a stalled default endpoint is
-reset and sent past the transfer. Each ring is a DMA page, 127 TRBs a
+reset and sent past the transfer. A control transfer not done in 5 s
+(`control_ms`, Linux's limit) is given up: the endpoint is stopped, or
+reset if it had just stalled, and sent past it, so a device that never
+answers holds up neither its client nor the ports waiting to be brought
+up. Until the endpoint is sent past a transfer, no other is put on its
+ring. The time is kept by the kernel's alarm (`ActWatch`). Each ring is a DMA page, 127 TRBs a
 pass and its buffer in the second half, and a TD never straddles the
 Link TRB. A device costs 3 pages, an endpoint opened 1, from each
 controller's 64. After each interrupt `xhci` writes ERDP with Event
@@ -133,12 +139,22 @@ One `usb-hid` serves both names, started with no argument: it claims
 every boot keyboard and every boot mouse the usb server tells it of,
 every HID keyboard that is not a boot interface (class 3, subclass 0,
 protocol 1), and QEMU's tablet,
-and waits on three ports at once, a set (`port_set`): its own, where
-the usb server's answers and notices come, every endpoint's reports
-among them, each naming its device and endpoint, and the kernel's
-alarms, which time a held key's repeats; and one each for `keyboard`
-and `pointer`, where their clients ask to `listen`, told apart by the
-port they came on.
+and waits on four ports at once, a set (`port_set`): its own, where
+the usb server's answers come and its notices of devices, and the
+kernel's alarms, which time a held key's repeats; one for every
+endpoint's reports, each naming its device and endpoint; and one each
+for `keyboard` and `pointer`, where their clients ask to `listen`, told
+apart by the port they came on. The reports have a port of their own so
+that no number of them takes the room of an answer, and while it waits
+for one it goes on with reports, alarms and requests. It takes an
+interface at its setting 0 only, and releases one whose endpoint does
+not open.
+
+The keys held are those any of its keyboards holds: a key pressed on a
+second is not told again, and is let go, and stops repeating, once none
+holds it. A listener whose port is full misses a press, but is owed a
+release (`ears.l0`): it is told as soon as there is room, tried again
+every 50 ms, before any later key.
 
 A boot keyboard is put in the boot protocol and SET_IDLE(0). Its
 8-byte reports are compared with the last to find what was pressed and

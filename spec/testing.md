@@ -234,7 +234,12 @@ mixed, a last usage repeated, arrays of listed usages, signed and
 shifted logical ranges, values that mean nothing, a bit a key, and a key
 in two reports. Each reason to refuse a descriptor has a case. And
 `usb-hid_test.l0` hands such a keyboard's reports to the driver beside a
-boot keyboard's and mouse's, and unplugs it with keys held.
+boot keyboard's and mouse's, and unplugs it with keys held. It also
+gives the driver 200 reports while it waits for an answer, and keys held
+on two keyboards let go on one and then the other; `ears_test.l0` lets
+go of more keys than a listener's port holds. `core_test.l0`, `xhci`'s,
+has a device that answers nothing: its transfer given up, one asked for
+meanwhile sent after, and the next port brought up.
 
 Each case of `tests/e2e/` is a directory:
 - `etc/`, with its `inittab` and any other files;
@@ -756,7 +761,8 @@ cases are cuts, a frame in columns shown whole, cut by the screen's edge
 and in a stack, and what it is refused, two buffers over the same pages, a list not taken, the
 firmware's lists written over and not seen taken, and a client gone; a
 fade, a push, a caption, a pan and a zoom as stacks, a zoom cut by the
-screen's edge and two fading, by whole pixels and by 64ths, and the numbered ones' tickets, told at the end of the right frame; and 500 runs of 20 to 59
+screen's edge and two fading, by whole pixels and by 64ths, a 1080p show's
+packed screen, caption and fullest fade made larger at 4K, and the numbered ones' tickets, told at the end of the right frame; and 500 runs of 20 to 59
 random steps, cuts and stacks, check that no two lists the channel may
 read share line memory, by a rule written apart from the planner's, but
 for the one case [display.md's Limits](display.md#limits) names. The
