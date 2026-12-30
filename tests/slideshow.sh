@@ -156,15 +156,15 @@ until [ $SECONDS -ge $end ]; do
   [ -s "$before" ] && alike "$before" "$dump" && break
 done
 
-# The launcher's twelve apps, About, Agent, Disks, Files, Fonts,
-# Installer, System Monitor, Settings, Slideshow, Terminal, To Do and
-# Widgets, are in one row here, cells 136 wide from (1920 - 12 * 136) / 2
-# = 144, so the ninth is from 1232, its icon, 48 square, 44 in and 12
-# down (launcher.sh), from 1276, 108. Its ground is e01b24, left of its
+# The launcher's thirteen apps, About, Agent, Disks, Files, Fonts,
+# Installer, System Monitor, Scroller, Settings, Slideshow, Terminal, To Do
+# and Widgets, are in one row here, cells 136 wide from (1920 - 13 * 136) / 2
+# = 76, so the tenth is from 1300, its icon, 48 square, 44 in and 12
+# down (launcher.sh), from 1344, 108. Its ground is e01b24, left of its
 # picture.
 click 60 16
-shows "Slideshow in the launcher" "1280 132 224 27 36"
-click 1300 132
+shows "Slideshow in the launcher" "1348 132 224 27 36"
+click 1368 132
 shows "a click plays the show over the whole screen" "${slide1[@]}"
 lists "$full"
 ok "run windows lists it, in front"

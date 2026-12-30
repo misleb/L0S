@@ -47,12 +47,13 @@ move independently, so several can be active at once.
 | [0070](0070-screenshots.md) Screenshots as GNOME takes them: the screen, a window, Print Screen, a notice | Desktop | idea | – | – | desktop.md, display.md, programs.md, testing.md |
 | [0071](0071-ssh-client.md) An SSH client: a shell, a command and a file on another machine | Network | active | 8/10 | 0048 (met), 0047 (met) | network.md, programs.md, testing.md |
 | [0075](0075-hid-report-descriptors.md) Keyboards that describe their reports: remotes and media keys | Pi 5 | active | 2/3 | – | devices.md, pi5.md, programs.md, testing.md |
-| [0076](0076-usb-input-holds-up.md) USB input that holds up: a lost answer, and keys on two keyboards | Pi 5 | idea | – | – | devices.md |
 | [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | active | 3/4 | – | sound.md, display.md, pi5.md |
 | [0080](0080-card-of-several-systems.md) A Pi 5 card of several systems, and the way back between them | Pi 5 | ready | 0/4 | – | pi5.md, slideshow.md, programs.md, testing.md |
 | [0087](0087-ssh-server.md) An SSH server: a shell on the board from another machine | Network | active | 6/7 | 0071's libraries (met) | network.md, programs.md, pi5.md, testing.md |
 | [0088](0088-shows-over-the-network.md) Shows sent to a Pi 5 over the network | Pi 5 | active | 1/5 | 0087 (its server is in) | slideshow.md, network.md, programs.md, pi5.md, testing.md |
-| [0090](0090-hvs-scales-packed-pixels.md) The HVS scales packed pixels, and a 1080p show plays at 4K | Display | idea | – | 0079 (met) | display.md, slideshow.md |
+| [0090](0090-hvs-scales-packed-pixels.md) The HVS scales packed pixels, and a 1080p show plays at 4K | Display | active | 4/5 | 0079 (met) | display.md, slideshow.md, programs.md, testing.md |
+| [0091](0091-side-scroller.md) A side-scroller, a small demo game | Display | active | 8/9 | 0079 (met) | programs.md, boot.md, display.md, testing.md |
+| [0092](0092-key-releases-not-lost.md) No key release is lost between the keyboard and a program | Desktop | idea | – | 0076 (met) | devices.md, desktop.md, sound.md |
 
 ## Ready
 
@@ -121,6 +122,12 @@ desktop.
 [0009](0009-alpha-layers.md) (shadows and smooth corners) waits for its
 first three steps, but for its own first, smooth corners on the Pi 5,
 which can be done now.
+[0090](0090-hvs-scales-packed-pixels.md), packed pixels scaled, is
+active: `hvs` enlarges every kind of buffer and `showoff` plays a 1080p
+show at 4K by it, on the host's bench alone; a Pi 5 at 3840×2160 is next.
+[0091](0091-side-scroller.md), a side-scroller, is active: it plays on
+QEMU and, by the display's layers, on a Pi 5; what is left is a person
+playing it on the Pi 5, at 1920×1080 and enlarged at 4K, and filming it.
 Every other goal left is an `idea`, without steps. On the display,
 [0050](0050-hvs-crowded-lines.md) (crowded lines and the whole-screen
 flash at 4K) follows from 0038's runs.
@@ -170,6 +177,8 @@ graph LR
   0079 --> 0009[0009 alpha layers]
   0007 --> 0009
   0079 --> 0090[0090 HVS scales packed pixels]
+  0079 --> 0091[0091 side-scroller]
+  0076[0076 USB input holds up] --> 0092[0092 key releases]
   0074 --> 0081[0081 finer zooms]
   0078 --> 0081
   0073 --> 0083[0083 H.265 decoder]
@@ -238,6 +247,7 @@ graph LR
 | [0072](0072-hvs-bring-up.md) `hvs`'s display lists pinned by tests, and its bring-up in a file of its own | Display | 2026-12-23 |
 | [0073](0073-display-stacks.md) The display protocol says what a driver can do, and places, fades and scales | Display | 2026-12-23 |
 | [0074](0074-slideshow-player.md) A slideshow player, with a sample show, on QEMU | Display | 2026-12-23 |
+| [0076](0076-usb-input-holds-up.md) USB input that holds up: a lost answer, and keys on two keyboards | Pi 5 | 2026-12-29 |
 | [0078](0078-hvs-stacks.md) The Pi 5 places, fades and scales: `showoff` as it is meant to look | Display | 2026-12-23 |
 | [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | 2026-12-29 |
 | [0081](0081-finer-zooms.md) A zoom moves by parts of a pixel | Display | 2026-12-23 |

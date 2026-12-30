@@ -377,8 +377,8 @@ make pi5-card PI5_ETC=pi5/show PI5_ARGS=hdmi=boot
 tools/mkshow build/pi5-show
 ```
 
-`hdmi=boot` is there for a 4K monitor ([below](#on-a-4k-monitor)), and does
-no harm on another.
+`hdmi=boot` is there for a 4K monitor, on which L0S's own enlarging has yet
+to be seen ([below](#on-a-4k-monitor)), and does no harm on another.
 
 1. **Format a card** with a Master Boot Record and one FAT32 partition
    named `SHOW`, in capitals. This erases the card.
@@ -406,7 +406,8 @@ no harm on another.
 folder `showoff` on a volume named `SHOW`, `startup use slideshow` at its
 shell plays it from the next boot on, and `startup revert` brings the
 desktop back ([boot.md](boot.md#changing-what-starts)). On a 4K
-monitor it needs `hdmi=boot` too ([below](#on-a-4k-monitor)).
+monitor `hdmi=boot` leaves the enlarging to the monitor
+([below](#on-a-4k-monitor)).
 
 If the screen stays black, the serial line has the shell, and `dmesg`
 there says what each driver found. Fades, captions, pans, zooms, clips and
@@ -417,13 +418,21 @@ starts.
 
 ### On a 4K monitor
 
-A show plays only on a screen of the size it was made for, and the driver
-sets the monitor's preferred size ([display.md](display.md)). So on a 4K
-monitor a show for 1920×1080, as the sample is, is refused, and nothing
+The driver sets the monitor's preferred size ([display.md](display.md)),
+and a show plays on a screen of the size it was made for, or on one twice
+as large each way where the display lists `enlarge`, as `hvs` does on D0.
+So a show for 1920×1080, as the sample is, plays on a 4K monitor at
+3840×2160, every pixel of it two each way, made larger by the display's
+filter: its photographs, captions and clips, the slideshows screen and the
+menu. The player works in the show's pixels throughout, and only what it
+asks of the display is twice as large (`showoff.l0`'s `show_scale`). This
+has not been seen on a board ([Limits](#limits)).
+
+On any other size of screen, or a display without `enlarge`, nothing
 plays; the player's line says `the show is for 1920x1080, the screen is
 3840x2160`.
 
-- **To play it**, boot with `hdmi=boot`, which keeps the firmware's
+- **To leave the enlarging to the monitor**, boot with `hdmi=boot`, which keeps the firmware's
   1920×1080 and leaves the monitor to scale it up. `PI5_ARGS=hdmi=boot`
   builds a card so. On one already made, `cmdline.txt` on its boot
   partition is to say
@@ -434,10 +443,9 @@ plays; the player's line says `the show is for 1920x1080, the screen is
 
   with any other arguments it had after it. The desktop booted from that
   partition is then 1920×1080 too, until the word is taken out.
-- **To play at 4K**, leave `hdmi=boot` out, and make the show for
-  3840×2160: `screen` in `catalog.json`, and every photograph fitted to it.
-  `mkshow` makes only 1920×1080. This has not been tried on a board
-  ([Limits](#limits)).
+- **To play with 4K's own detail**, leave `hdmi=boot` out, and make the
+  show for 3840×2160: `screen` in `catalog.json`, and every photograph
+  fitted to it. `mkshow` makes only 1920×1080.
 
 ### From the desktop
 
@@ -515,8 +523,12 @@ a change to the player with no board, not for seeing a show.
   slide is up.
 - **A clip on a card too slow for it** passes frames over, and the clip
   after it is not read ahead meanwhile.
-- **One size of screen.** A show for another size than the display's mode
-  is refused, not scaled ([On a 4K monitor](#on-a-4k-monitor)).
+- **Two sizes of screen.** A show for another size than the display's mode,
+  or than half of it each way, is refused
+  ([On a 4K monitor](#on-a-4k-monitor)).
+- **No show has been enlarged on a board.** What the driver writes for
+  one, and that the fullest of its screens fit the display's memories, is
+  checked on the host alone; no emulator enlarges.
 - **No show has been played with `hdmi=boot` on a 4K monitor**, and all
   of this has been seen on one Pi 5 alone.
 - **Nothing tells of a volume mounted**, so the folder is looked for every

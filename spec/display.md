@@ -65,6 +65,7 @@ the hardware it runs on:
 | `stack` | `stack` |
 | `alpha` | an opacity in a stack other than 0 and 4095, and `premult` |
 | `resize` | a layer of a stack whose part of its buffer is not the size it is shown at |
+| `enlarge` | `resize` of any buffer's layer, packed, `premult` or in columns too, up to four times its part's size each way |
 | `fine` | `stackfine` |
 | `zoom` | `stackzoom` |
 | `stackdone` | `stackdone`, and with `fine`, `stackfinedone`, and with `zoom`, `stackzoomdone` |
@@ -562,10 +563,10 @@ request:
 
 | Request | In `hvs` |
 |---|---|
-| `info` | `display W H cursor scale S hz 0 can stack alpha fine resize zoom stackdone yuv columns background clip` on D0: the mode's rate not known, `stackdone` only where the driver has ends of frame to tell a ticket at, and `clip` only there too, where the board's H.265 decoder came up ([pi5.md](pi5.md#the-hevc-decoder)). On C0 no `can`, and none of them is served |
+| `info` | `display W H cursor scale S hz 0 can stack alpha fine resize zoom stackdone yuv columns background enlarge clip` on D0: the mode's rate not known, `stackdone` only where the driver has ends of frame to tell a ticket at, and `clip` only there too, where the board's H.265 decoder came up ([pi5.md](pi5.md#the-hevc-decoder)). On C0 no `can`, and none of them is served |
 | `nv12` | a photograph's planes fetched as they are, on D0 |
-| `nv12col` | the same, on D0, in `layers` and `stack`. A stack's layer of one that is another size than its part, or starts at an FX and FY but -1 -1, is refused: `this display does not scale an nv12col buffer`, or `does not filter` one |
-| `stack`, `stackfine`, `stackzoom` | on D0. Only an `nv12` buffer's layer can be another size than its part, from 2/3 to twice it each way, or start or end within a pixel: any other scale is refused, as is any other buffer's at an FX and FY but -1 -1 |
+| `nv12col` | the same, on D0, in `layers` and `stack`. A stack's layer of one that starts at an FX and FY but -1 -1 is refused: `this display does not filter an nv12col buffer` |
+| `stack`, `stackfine`, `stackzoom` | on D0. Any buffer's layer can be another size than its part, from 2/3 to four times it each way; any other scale is refused. Only an `nv12` buffer's can start or end within a pixel: any other's at an FX and FY but -1 -1 is refused |
 | `premult` | on D0; shown by `layers`, such a buffer is as any other, its alpha not read |
 | `stackdone`, `stackfinedone`, `stackzoomdone` | on D0, one client at a time: while one waits for a ticket, another's screen is refused, `another numbered stack is on its way`, and so is its own to be told on another port. Its own `layers` or `stack` finishes its tickets |
 | `background` | written at the next end of frame, the latest asked by then, and told as a frame |
@@ -578,8 +579,9 @@ How it plans them, and what a client can see of it:
 
 - **A stack is shown whole or refused**, with why: too many layers for
   the 32 handles of line memory (UPM), rows too wide for its 1,024 units,
-  or photographs too wide for the line buffer (LBM), 1,024 units of which
-  1,920 pixels of NV12 take 120. Of `layers` what does not fit is left
+  or photographs and scaled layers too wide for the line buffer (LBM),
+  1,024 units of which 1,920 pixels of NV12 take 120, and as many packed
+  ones made larger 180, or 240 with alpha. Of `layers` what does not fit is left
   out ([Limits](#limits)), the pointer never; where nothing would be left
   the request is refused and the screen before stays.
 - **A stack leaves the pointer room to move**: while there is a pointer, a
@@ -634,7 +636,7 @@ who holds each picture is `hevc_clip.l0`'s and the libraries' under it;
   tables again, the pages are kept for good, and every later clip is
   refused.
 - **A picture is a layer of a stack** (`clip_shown.l0`), as an `nv12col`
-  buffer is, at its own size and by whole pixels. Its pixels are those of
+  buffer is, scaled as one and by whole pixels. Its pixels are those of
   the clip's shown window: a part is counted from the window's corner and
   refused past its edges. `layers` does not show one.
 - **A picture is the HVS's** from when a screen that names it is accepted
@@ -661,8 +663,11 @@ luma going through the HVS's filter too. A scaled one is 24 words too,
 filtered both ways even if scaled one way, so a zoom whose frame at the
 photograph's own size is asked from 0 and 0 has planes of one shape
 throughout; and every plane of 24 words takes the line buffer of the most
-it could fetch, half as many pixels again as it is wide, whatever it does,
-so a zoom or a pan keeps its place there at each step. Each scaling word's
+it could fetch, half as many pixels again as it is wide or the whole
+photograph's width if that is less, whatever it does, so a zoom or a pan
+keeps its place there at each step. A packed plane is 9 words, and scaled
+18 (`scaled.l0`), the same filter's both ways, its UPM and its line buffer
+sized by the pixels it fetches and not by those it shows. Each scaling word's
 phase is where the middle of the first pixel shown falls between two
 samples, worked out from the sizes. The screen's edge may cut a scaled
 layer between two of the photograph's pixels: the whole ones go in the
@@ -678,10 +683,15 @@ and the matrix's factors are worked out here.
 
 ## Limits
 
-- **Only `hvs` places, fades and scales**, on D0 alone, and it scales
-  `nv12` buffers alone: `virtio-gpu` lists none of the abilities. One
-  program, `showoff`, asks for them, and without them cuts from slide to
-  slide ([slideshow.md](slideshow.md#limits)).
+- **Only `hvs` places, fades and scales**, on D0 alone: `virtio-gpu` lists
+  none of the abilities. Two
+  programs ask for them: `showoff`, which without them cuts from slide to
+  slide ([slideshow.md](slideshow.md#limits)), and the game `scroller`
+  ([programs.md](programs.md)), which without them paints its screens.
+- **Many small layers have run in one game**: `scroller`'s level at
+  3840×2160, a stack of the sky, the hills, the level's strip and up to 20
+  sprites of one buffer, was shown at every refresh for 22.6 s, none
+  refused, its picture seen by no one. `enlarge` was not in that `hvs`.
 - **`hvs` has run the desktop on one Pi 5**, a D0, at 1920×1080 and
   3840×2160, for some minutes each: five windows dragged and
   resized by hand for about a minute at each size, and moved by a program
@@ -695,6 +705,12 @@ and the matrix's factors are worked out here.
   no desktop; and at 3840×2160, from the desktop, NV12 in fades, a push,
   a pan and a zoom, with captions. No board has been seen to take its
   fallback, the firmware's lists written over, as it now is, or C0.
+- **No board has been seen to scale packed pixels, or a picture in
+  columns**: those planes' words are as Linux's `vc4` driver orders them,
+  and are checked on the host alone. Nor is it known whether the HVS keeps
+  up with a whole 4K screen of such layers at 60 Hz.
+- **A rounded buffer's layer, scaled, hides nothing**, so what is beneath
+  it is fetched too.
 - **An `nv12col` buffer has not been shown on a board**: its
   planes' words are checked on the host alone. Nothing here asks for one.
 - **Clips have been shown on one Pi 5**, a D0, at 1920×1080:

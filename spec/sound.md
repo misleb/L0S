@@ -44,7 +44,7 @@ microphone is passed through.
 | `watch` | `ok`; then a notice to the reply port, `adv`, the device's id and 1 as a device is attached, 0 as one is detached, 2 as `default` makes one the default of its kind, or 3 as `volume` changes one's, but not to the port that changed it |
 | `open RATE CHANS [ID]` | `stream N`: a stream of 16-bit frames at RATE, 8000 to 192000, of CHANS channels, 1 or 2, to play on output ID, or on the default output; the client then shares pages with the server (`shm_share`, to the pid that answered) |
 | `write N VA FRAMES` | `taken K`: up to FRAMES frames of stream N from the client's pages at VA there, as many as the stream's queue has room for, a quarter second at the output's rate; K may be 0, and the client offers the rest again later |
-| `drain N` | `queued K`: the frames of stream N not yet played, 0 once all have |
+| `drain N` | `queued K`: the frames of stream N not yet played, here and at the driver, counted at RATE as `write`'s are, 0 once all have |
 | `close N` | `ok`: stream N gone; so is every stream of a client that exits |
 | `listen RATE CHANS [ID]` | `format RATE CHANS 2`: input ID, or the default input, heard by the reply port, which from then on gets a notice `pcm` and the samples, 16-bit frames at RATE of CHANS, every 10 ms or so, whatever the device's own format; any number of listeners may hear one input |
 | `stop` | `ok`: the reply port's listening stopped; a listener gone stops it too |

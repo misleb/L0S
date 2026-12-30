@@ -54,7 +54,24 @@
 (def acts_text ((acts (list Act))) (list int) (join_with "; " (acts_words acts (nil (list int)))))
 
 (def acts_words ((acts (list Act)) (acc (list (list int)))) (list (list int))
-  (if (is_empty acts) (rev acc) (acts_words (tail acts) (cons (act_text (head acts)) acc))))
+  (if (is_empty acts)
+      (rev acc)
+      (acts_words (tail acts) (match (act_turn (head acts)) ((Some turn) acc) ((None) (cons (act_text (head acts)) acc))))))
+
+; The turn an ActWatch names; none for any other act. Every control
+; transfer sent has one, so acts_text leaves it out, and watch_turn finds
+; it where it is what is checked.
+(def act_turn ((a Act)) (Option int)
+  (match a
+    ((ActWatch dev turn) (Some turn))
+    ((ActWait m) ((None int))) ((ActPut p w) ((None int))) ((ActZero p) ((None int))) ((ActBell s x) ((None int)))
+    ((ActPort p v) ((None int))) ((ActRecheck p) ((None int))) ((ActAnswer p t) ((None int))) ((ActTell p t) ((None int)))
+    ((ActNotify t) ((None int))) ((ActListen p) ((None int))) ((ActLog t) ((None int))) ((ActFeed d e va p) ((None int)))
+    ((ActUnfeed d e) ((None int))) ((ActFill p off d e n) ((None int)))))
+
+; The turn of the transfer acts sent, or -1 if they sent none.
+(def watch_turn ((acts (list Act))) int
+  (if (is_empty acts) -1 (match (act_turn (head acts)) ((Some turn) turn) ((None) (watch_turn (tail acts))))))
 
 (def act_text ((a Act)) (list int)
   (match a
@@ -71,6 +88,7 @@
     ((ActLog t) (append "log " t))
     ((ActFeed d e va p) (unwords (cons "feed" (numbers_words (cons d (cons e (cons va (cons p (nil int)))))))))
     ((ActUnfeed d e) (unwords (cons "unfeed" (numbers_words (cons d (cons e (nil int)))))))
+    ((ActWatch d t) (append "watch " (digits t)))
     ((ActFill p off d e n) (unwords (cons "fill" (numbers_words (cons p (cons off (cons d (cons e (cons n (nil int))))))))))))
 
 (def did_text ((d Did)) (list int) (match d ((Did h acts) (acts_text acts))))
@@ -189,11 +207,71 @@
 (def test_control_no_device () int
   (check_str "refused" (did_text (hc_control (ready) 9 (usb_get_descriptor 1 0 18) (nil int) 18 40)) "answer 40 error: no such device"))
 
+; --------------------------------------------------- devices that do not answer
+
+; A transfer sent to the ready device: how it ends if nothing answers.
+(def s_unanswered () Did (hc_control (ready) 1 (usb_get_descriptor 3 0 4) (nil int) 4 40))
+(def s_overdue () Did (hc_overdue (.hc (s_unanswered)) 1 (watch_turn (.acts (s_unanswered)))))
+
+; Its time over: whom it was for told, the endpoint stopped, then sent
+; past the transfer.
+(def test_overdue () int
+  (add (check_str "told, stopped" (did_text (s_overdue)) "answer 40 error: no answer; put 1 4; bell 0 0")
+       (check_str "then dequeue" (did_text (told (.hc (s_overdue)) (cmd_done 1 1) (nil int))) "put 1 4; bell 0 0")))
+
+; Answered in time, or a later one sent since, it is passed over.
+(def test_not_overdue () int
+  (let (turn (watch_turn (.acts (s_unanswered)))
+        done (.hc (told (.hc (s_unanswered)) (xfer 1 1 1 0) (cons 4 (nil int))))
+        next (.hc (hc_control done 1 (usb_get_descriptor 3 0 4) (nil int) 4 41)))
+    (add (check_str "done" (did_text (hc_overdue done 1 turn)) "")
+         (check_str "a later one" (did_text (hc_overdue next 1 turn)) ""))))
+
+; Asked again before the endpoint is mended, after no answer or a stall:
+; nothing is sent until Set TR Dequeue is done, which would pass it over
+; and leave it unanswered; then it is.
+(def test_mending () int
+  (add (mending_checked "overdue" (.hc (s_overdue)))
+       (mending_checked "stalled" (.hc (told (.hc (s_unanswered)) (xfer 1 1 6 0) (nil int))))))
+
+; Of h, its device's endpoint being mended by two commands: a request
+; waits for both.
+(def mending_checked ((name (list int)) (h Hc)) int
+  (let (asked (hc_control h 1 (usb_get_descriptor 3 1 4) (nil int) 4 41)
+        one (told (.hc asked) (cmd_done 1 1) (nil int))
+        two (told (.hc one) (cmd_done 1 1) (nil int)))
+    (add (check_str (append name " waits") (did_text asked) "")
+         (check_str (append name " then sent") (did_text two) "put 6 12; bell 1 1"))))
+
+; An endpoint that cannot be stopped, code 19, had stalled as its time
+; ran out: it is reset first, then sent past the transfer, and the next
+; request goes.
+(def test_overdue_stalled () int
+  (let (reset (told (.hc (s_overdue)) (cmd_done 19 1) (nil int))
+        deq (told (.hc reset) (cmd_done 1 1) (nil int))
+        done (told (.hc deq) (cmd_done 1 1) (nil int)))
+    (add (check_str "reset, then dequeue" (append (did_text reset) (append " | " (did_text deq))) "put 1 4; bell 0 0 | put 1 4; bell 0 0")
+         (check_str "sent" (did_text (hc_control (.hc done) 1 (usb_get_descriptor 3 1 4) (nil int) 4 41)) "put 6 12; bell 1 1"))))
+
+; A device that says nothing as it is brought up is given up, and a port
+; that waited for it asked about.
+(def test_overdue_bringing_up () int
+  (let h (.hc (hc_port (.hc (s_addressed)) 2 (plugged)))
+    (check_str "given up" (did_text (hc_overdue h 1 (watch_turn (.acts (s_addressed)))))
+      "log xhci 0: port 1: no device descriptor: no answer; put 1 4; bell 0 0; recheck 2")))
+
+; A second transfer queued between the first's short data stage and its
+; end leaves the bytes the first moved counted.
+(def test_short_then_queued () int
+  (let (d1 (told (.hc (s_unanswered)) (xfer 1 1 13 2) (nil int))
+        d2 (hc_control (.hc d1) 1 (usb_get_descriptor 3 1 4) (nil int) 4 41))
+    (check_str "want 2" (want_text (hc_wants (.hc d2) (xfer 1 1 1 0))) "bytes 6 2048 2")))
+
 ; ---------------------------------------------------------------- pipes
 
 ; Endpoint 0x81 opened: a page for its ring, Configure Endpoint; once
 ; done, the opener told ok, and a transfer queued at DCI 3.
-(def s_open () Did (hc_open (ready) 1 129 77))
+(def s_open () Did (hc_open (ready) 1 129 77 77))
 (def s_opened () Did (told (.hc (s_open)) (cmd_done 1 1) (nil int)))
 
 (def test_open () int
@@ -211,10 +289,10 @@
                     "tell 77 uin; put 7 4; bell 1 3"))))
 
 (def test_open_twice () int
-  (check_str "refused" (did_text (hc_open (.hc (s_opened)) 1 129 78)) "answer 78 error: open already"))
+  (check_str "refused" (did_text (hc_open (.hc (s_opened)) 1 129 78 78)) "answer 78 error: open already"))
 
 (def test_open_out () int
-  (check_str "refused" (did_text (hc_open (ready) 1 1 77)) "answer 77 error: no such endpoint"))
+  (check_str "refused" (did_text (hc_open (ready) 1 1 77 77)) "answer 77 error: no such endpoint"))
 
 ; Its opener gone: the endpoint dropped, its page given back once done.
 (def test_opener_gone () int
@@ -336,6 +414,29 @@
   (let b (.bus (bus_gone (.bus (asked (one) 40 "claim 1 0")) 40))
     (check_str "free" (bus_text (asked b 50 "claim 1 0")) "-1: answer 50 ok")))
 
+; Claimed and opened for port 78, asked from 40: the answers to 40, the
+; reports to 78, which alone holds it.
+(def test_bus_for_port () int
+  (let (b (.bus (asked (one) 40 "claim 1 0 78"))
+        o (asked b 40 "open 1 129 78")
+        on (bus_event (.bus o) 0 (cmd_done 1 1) (GotNothing)))
+    (add (check_str "not 40's" (bus_text (asked b 40 "open 1 129")) "-1: answer 40 error: its interface is not claimed")
+         (add (check_str "answered" (bus_text on) "0: answer 40 ok; put 7 4; bell 1 3")
+              (check_str "report" (bus_text (bus_event (.bus on) 0 (xfer 1 3 1 0) (GotBytes (zeros 8)))) "0: tell 78 uin; put 7 4; bell 1 3")))))
+
+; Given back, another may take it; only its holder gives it back.
+(def test_bus_release () int
+  (let b (.bus (asked (one) 40 "claim 1 0"))
+    (add (check_str "another's" (bus_text (asked b 50 "release 1 0")) "-1: answer 50 error: not claimed")
+         (add (check_str "released" (bus_text (asked b 40 "release 1 0")) "-1: answer 40 ok")
+              (check_str "free" (bus_text (asked (.bus (asked b 40 "release 1 0")) 50 "claim 1 0")) "-1: answer 50 ok")))))
+
+; Unplugged, a device's claims are gone with it.
+(def test_bus_unplugged_claims () int
+  (let b (.bus (asked (one) 40 "claim 1 0"))
+    (add (check_int "claimed" (length (.claims b)) 1)
+         (check_int "gone" (length (.claims (.bus (bus_port b 0 1 (unplugged))))) 0))))
+
 ; Two controllers: a device brought up on the second after one on the
 ; first is device 2.
 (def test_bus_two_controllers () int
@@ -377,7 +478,7 @@
 ; two, and Configure Endpoint; once done, the opener told ok and a packet
 ; queued in each of its 42 slots, 21 of 192 bytes a page, 168 u32s, at
 ; DCI 5, endpoint 2 IN.
-(def s_iso () Did (hc_open (audio_ready) 1 130 77))
+(def s_iso () Did (hc_open (audio_ready) 1 130 77 77))
 (def s_iso_on () Did (told (.hc (s_iso)) (cmd_done 1 1) (nil int)))
 
 (def test_iso_open () int
@@ -405,7 +506,7 @@
         ten (told (.hc nine) (xfer 1 5 1 0) (many_bytes 7 192 (nil int))))
     (add (check_str "ninth" (did_text nine) "put 7 4; bell 1 5")
          (add (check_str "tenth" (did_text ten) "tell 77 uin; put 7 4; bell 1 5")
-              (check_int "told" (match ten ((Did h acts) (match (head acts) ((ActTell p t) (length t)) ((ActWait m) 0) ((ActPut p w) 0) ((ActZero p) 0) ((ActBell s x) 0) ((ActPort p v) 0) ((ActRecheck p) 0) ((ActAnswer p t) 0) ((ActNotify t) 0) ((ActListen p) 0) ((ActLog t) 0) ((ActFeed d e va p) 0) ((ActUnfeed d e) 0) ((ActFill p off d e n) 0)))) 1931)))))
+              (check_int "told" (match ten ((Did h acts) (match (head acts) ((ActTell p t) (length t)) ((ActWait m) 0) ((ActPut p w) 0) ((ActZero p) 0) ((ActBell s x) 0) ((ActPort p v) 0) ((ActRecheck p) 0) ((ActAnswer p t) 0) ((ActNotify t) 0) ((ActListen p) 0) ((ActLog t) 0) ((ActFeed d e va p) 0) ((ActUnfeed d e) 0) ((ActFill p off d e n) 0) ((ActWatch d t) 0)))) 1931)))))
 
 ; A ring found empty is no packet: none is taken from the slots, and
 ; with every slot still queued, nothing is queued again.
@@ -423,7 +524,7 @@
 ; An isochronous OUT endpoint opens too, at DCI 2; an interrupt or bulk
 ; OUT one would not.
 (def test_iso_out () int
-  (check_str "open" (did_text (hc_open (audio_ready) 1 1 77)) "zero 7; zero 8; zero 9; put 4 11; put 1 4; bell 0 0"))
+  (check_str "open" (did_text (hc_open (audio_ready) 1 1 77 77)) "zero 7; zero 8; zero 9; put 4 11; put 1 4; bell 0 0"))
 
 ; The OUT endpoint, open and queued, fed from a ring at 4096 of 4 pages,
 ; 48 kHz of 4-byte frames: the ring opened and the asker told ok; the
@@ -431,7 +532,7 @@
 ; share, 48 frames, 192 bytes, and its TD is that long; a packet of
 ; 44,100 Hz is 44 or 45 frames, the first two 44 each and ten 441.
 (def test_iso_fed () int
-  (let (o (hc_open (audio_ready) 1 1 77)
+  (let (o (hc_open (audio_ready) 1 1 77 77)
         on (told (.hc o) (cmd_done 1 1) (nil int))
         f (hc_feed (.hc on) 1 1 4096 4 48000 4 78)
         fed (did_text f)
@@ -447,7 +548,7 @@
 
 ; Fed, then closed: the ring let go before the endpoint is dropped.
 (def test_iso_unfed () int
-  (let (on (told (.hc (hc_open (audio_ready) 1 1 77)) (cmd_done 1 1) (nil int))
+  (let (on (told (.hc (hc_open (audio_ready) 1 1 77 77)) (cmd_done 1 1) (nil int))
         f (hc_feed (.hc on) 1 1 4096 4 48000 4 78))
     (check_str "closed" (take (did_text (hc_close (.hc f) 1 1 79)) 10) "unfeed 1 1")))
 

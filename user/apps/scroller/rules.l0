@@ -1,0 +1,235 @@
+; rules.l0 -- the side-scroller's rules: a game as a value, and one step of
+; it, 1/120 s, from the keys held (roadmap 0091). Nothing here reads a
+; clock or a key, so the same keys at the same steps give the same game.
+;
+; Places are whole 64ths of a pixel, from the level's top left; speeds are
+; those a step. A tile is 64 pixels a side. The player and the foes are
+; boxes narrower than a tile, and nothing goes a tile's side in a step, so
+; none passes through ground.
+;
+; The keys run and jump. A jump is one press of its key, from the ground,
+; and let go early it is a lower one. A foe walks until a wall or its
+; ground's end, and turns. The player who touches a foe or falls out of the
+; level starts again from its start, the coins taken kept; there is no
+; other price. At the end the game is done, and steps no more.
+
+; ------------------------------------------------------------- measures
+
+; 64ths of a pixel in a pixel, and in a tile's side.
+(def sub_px () int 64)
+(def tile_side () int 4096)
+
+; Steps a second.
+(def steps_second () int 120)
+
+; The player's box, 40 by 56 pixels, a foe's, 48 by 40, and a coin's, 32
+; by 32.
+(def me_w () int 2560)
+(def me_h () int 3584)
+(def foe_w () int 3072)
+(def foe_h () int 2560)
+(def coin_side () int 2048)
+
+; The player's most speed, 480 pixels a second, and what a step adds to or
+; takes from it: 16 steps from standing to running.
+(def run_most () int 256)
+(def run_gain () int 16)
+
+; A step's pull down; a jump's speed as it starts; what that is cut to if
+; the key is let go; and the most a fall reaches, a quarter of a tile. A
+; jump held rises 14,700, 229 pixels: over three tiles, not four.
+(def fall_gain () int 12)
+(def jump_speed () int 600)
+(def jump_cut () int 200)
+(def fall_most () int 1024)
+
+; A foe's speed, 120 pixels a second.
+(def foe_speed () int 64)
+
+; ---------------------------------------------------------------- state
+
+; The keys held.
+(data Keys (Keys (left bool) (right bool) (jump bool)))
+
+; The player: the box's top left, its speed, whether it stands on ground,
+; and whether it faces right.
+(data Me (Me (x int) (y int) (vx int) (vy int) (on bool) (right bool)))
+
+; A foe: its box's top left, and whether it walks right.
+(data Foe (Foe (x int) (y int) (right bool)))
+
+; A game of level: the player; whether the jump key was held at the last
+; step; the foes; the coins left; how many coins were taken, jumps made
+; and times hurt, which only grow, so that who compares two steps knows
+; what to sound; the steps made; and whether the end is reached.
+(data Game (Game (level Level) (me Me) (held bool) (foes (list Foe)) (coins (list Tile)) (taken int) (jumps int) (hurts int) (steps int) (done bool)))
+
+; Level l's game, not yet stepped.
+(def game_new ((l Level)) Game
+  (Game l (me_at (.start l)) false (foes_at (.foes l)) (.coins l) 0 0 0 0 false))
+
+; The player standing in the middle of tile t, at its foot.
+(def me_at ((t Tile)) Me
+  (Me (add (mul (.col t) (tile_side)) (div (sub (tile_side) (me_w)) 2))
+      (sub (mul (add (.row t) 1) (tile_side)) (me_h)) 0 0 false true))
+
+; A foe in each of ts likewise, walking left, towards the start.
+(def foes_at ((ts (list Tile))) (list Foe)
+  (if (is_empty ts)
+      (nil Foe)
+      (let t (head ts)
+        (cons (Foe (add (mul (.col t) (tile_side)) (div (sub (tile_side) (foe_w)) 2))
+                   (sub (mul (add (.row t) 1) (tile_side)) (foe_h)) false)
+              (foes_at (tail ts))))))
+
+; ---------------------------------------------------------------- boxes
+
+; The column, or the row, that place v is in; those before the level's
+; first are negative.
+(def tile_of ((v int)) int
+  (if (lt v 0) (sub (div (add v 1) (tile_side)) 1) (div v (tile_side))))
+
+; The boxes of the player, a foe, a coin and a whole tile.
+(def me_box ((m Me)) Rect (Rect (.x m) (.y m) (me_w) (me_h)))
+(def foe_box ((f Foe)) Rect (Rect (.x f) (.y f) (foe_w) (foe_h)))
+(def coin_box ((t Tile)) Rect
+  (let in (div (sub (tile_side) (coin_side)) 2)
+    (Rect (add (mul (.col t) (tile_side)) in) (add (mul (.row t) (tile_side)) in) (coin_side) (coin_side))))
+(def tile_box ((t Tile)) Rect
+  (Rect (mul (.col t) (tile_side)) (mul (.row t) (tile_side)) (tile_side) (tile_side)))
+
+; Whether any of box r is in l's ground, or past its sides.
+(def box_blocked ((l Level) (r Rect)) bool
+  (blocked_from l (tile_of (.x r)) (tile_of (.y r)) (tile_of (.x r)) (tile_of (sub (rect_x1 r) 1)) (tile_of (sub (rect_y1 r) 1))))
+
+; box_blocked's loop: from the tile at col, row, along columns c0 to c1
+; and down to row r1.
+(def blocked_from ((l Level) (col int) (row int) (c0 int) (c1 int) (r1 int)) bool
+  (if (gt row r1) false
+      (gt col c1) (blocked_from l c0 (add row 1) c0 c1 r1)
+      (level_solid l col row) true
+      (blocked_from l (add col 1) row c0 c1 r1)))
+
+; ------------------------------------------------------------- the player
+
+; Speed v moved towards want by gain, and not past it.
+(def nearer ((v int) (want int) (gain int)) int
+  (if (lt v want) (min want (add v gain)) (max want (sub v gain))))
+
+; The player's speed across wanted by k: none for neither side or both.
+(def run_wanted ((k Keys)) int
+  (if (eq (.left k) (.right k)) 0
+      (.right k) (run_most)
+      (neg (run_most))))
+
+; Player m a step on in l with keys k, a jump started if jumping: across,
+; then up or down, each stopped at the ground it meets.
+(def me_step ((l Level) (m Me) (k Keys) (jumping bool)) Me
+  (let (want (run_wanted k)
+        vx (nearer (.vx m) want (run_gain))
+        up (if jumping (neg (jump_speed)) (.vy m))
+        cut (if (.jump k) up (max up (neg (jump_cut))))
+        vy (min (fall_most) (add cut (fall_gain)))
+        right (if (eq want 0) (.right m) (gt want 0)))
+    (me_down l (me_across l (Me (.x m) (.y m) vx vy false right)))))
+
+; m moved across by its speed, or to the side of what is in its way, where
+; it stops.
+(def me_across ((l Level) (m Me)) Me
+  (let x (add (.x m) (.vx m))
+    (if (not (box_blocked l (Rect x (.y m) (me_w) (me_h)))) (.x m x)
+        (gt (.vx m) 0) (.vx (.x m (sub (mul (tile_of (sub (add x (me_w)) 1)) (tile_side)) (me_w))) 0)
+        (.vx (.x m (mul (add (tile_of x) 1) (tile_side))) 0))))
+
+; m moved up or down by its speed, or to what is in its way: ground beneath
+; it stands on, ground above stops its rise.
+(def me_down ((l Level) (m Me)) Me
+  (let y (add (.y m) (.vy m))
+    (if (not (box_blocked l (Rect (.x m) y (me_w) (me_h)))) (.y m y)
+        (gt (.vy m) 0) (.on (.vy (.y m (sub (mul (tile_of (sub (add y (me_h)) 1)) (tile_side)) (me_h))) 0) true)
+        (.vy (.y m (mul (add (tile_of y) 1) (tile_side))) 0))))
+
+; ----------------------------------------------------------------- foes
+
+; Foe f a step on in l: it walks, or turns if a wall or no ground is next.
+(def foe_step ((l Level) (f Foe)) Foe
+  (let (x (if (.right f) (add (.x f) (foe_speed)) (sub (.x f) (foe_speed)))
+        col (tile_of (if (.right f) (sub (add x (foe_w)) 1) x))
+        row (tile_of (.y f)))
+    (if (or (level_solid l col row) (not (level_solid l col (add row 1))))
+        (.right f (not (.right f)))
+        (.x f x))))
+
+; Each of fs a step on.
+(def foes_step ((l Level) (fs (list Foe))) (list Foe)
+  (if (is_empty fs) fs (cons (foe_step l (head fs)) (foes_step l (tail fs)))))
+
+; Whether box r touches one of fs.
+(def foes_touch ((r Rect) (fs (list Foe))) bool
+  (if (is_empty fs) false
+      (rect_overlaps r (foe_box (head fs))) true
+      (foes_touch r (tail fs))))
+
+; The coins of cs that box r does not touch.
+(def coins_left ((r Rect) (cs (list Tile))) (list Tile)
+  (if (is_empty cs) cs
+      (rect_overlaps r (coin_box (head cs))) (coins_left r (tail cs))
+      (cons (head cs) (coins_left r (tail cs)))))
+
+; ------------------------------------------------------------- the game
+
+; Game g a step on with keys k; as it is once done.
+(def game_step ((g Game) (k Keys)) Game
+  (if (.done g)
+      g
+      (let (l (.level g)
+            jumping (and (.on (.me g)) (and (.jump k) (not (.held g))))
+            m (me_step l (.me g) k jumping)
+            fs (foes_step l (.foes g))
+            box (me_box m)
+            cs (coins_left box (.coins g))
+            hurt (or (ge (.y m) (mul (.h l) (tile_side))) (foes_touch box fs)))
+        (Game l
+              (if hurt (me_at (.start l)) m)
+              (.jump k)
+              fs
+              cs
+              (add (.taken g) (sub (length (.coins g)) (length cs)))
+              (add (.jumps g) (if jumping 1 0))
+              (add (.hurts g) (if hurt 1 0))
+              (add (.steps g) 1)
+              (and (not hurt) (rect_overlaps box (tile_box (.goal l))))))))
+
+; g n steps on, k held all through them.
+(def game_steps ((g Game) (k Keys) (n int)) Game
+  (if (or (le n 0) (.done g)) g (game_steps (game_step g k) k (sub n 1))))
+
+; ------------------------------------------------------------ the clock
+
+; How far the steps have followed the clock: its reading at the last look,
+; in ns, and the part of a step owed since, in 120ths of a ns, less than
+; 1,000,000,000, which is a step.
+(data Pace (Pace (at int) (owed int)))
+
+; The time a screen asked at now is for, the last one's being last: period
+; after that, a refresh's ns, while that is within a period of now, so that
+; the steps between screens are even though the asking is not; or now, for
+; the first, after a stall, and for a period of 0, not known.
+(def screen_time ((last int) (now int) (period int)) int
+  (let t (add last period) (if (le (abs_of (sub now t)) period) t now)))
+
+; The steps due, and the pace once they are made.
+(data Due (Due (steps int) (pace Pace)))
+
+; The most steps made at once, a tenth of a second's: a longer stall slows
+; the game, and what was owed past them is forgotten.
+(def steps_most () int 12)
+
+; The steps due at now, p the pace before. A clock that did not move owes
+; none.
+(def steps_due ((p Pace) (now int)) Due
+  (let (owed (add (.owed p) (mul (max 0 (sub now (.at p))) (steps_second)))
+        n (div owed 1000000000))
+    (if (gt n (steps_most))
+        (Due (steps_most) (Pace now 0))
+        (Due n (Pace now (mod owed 1000000000))))))

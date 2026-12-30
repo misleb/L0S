@@ -162,14 +162,14 @@ shows() {
 }
 
 # Applications is at 60, 16 on the top bar. The launcher's apps, About,
-# Agent, Disks, Files, Fonts, Installer, System Monitor, Settings,
+# Agent, Disks, Files, Fonts, Installer, System Monitor, Scroller, Settings,
 # Slideshow, Terminal, To Do and Widgets, are cells 136 wide, eight a row, from
 # (1280 - 8 * 136) / 2 = 96, their icons 48 square 44 in and 12 down from
 # 96, a row 104 below the last (launcher.sh): Disks's icon is at 412 to
 # 460, Files's at 548 to 596, each clicked at its middle, 150 down;
-# Terminal's, the tenth, the second of the second row, at 276 to 324 and
-# 212 down, clicked at 300, 254.
-apps_x=60; disks_x=436; files_x=572; terminal_x=300; terminal_y=254; icon_y=150
+# Terminal's, the eleventh, the third of the second row, at 412 to 460 and
+# 212 down, clicked at 436, 254.
+apps_x=60; disks_x=436; files_x=572; terminal_x=436; terminal_y=254; icon_y=150
 
 # Files's windows are 880 by 560, its content at the x, y run windows
 # gives: its sidebar's rows from 52, 48 each, Computer's middle 76 down
