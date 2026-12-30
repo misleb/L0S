@@ -25,8 +25,8 @@ move independently, so several can be active at once.
 
 | Goal | Track | Status | Progress | Needs | Spec |
 |---|---|---|---|---|---|
-| [0007](0007-viewports-subsurfaces.md) Source viewports and subsurfaces | Display | idea | – | – | display.md, desktop.md |
-| [0009](0009-alpha-layers.md) Alpha layers: shadows and smooth corners | Display | idea | – | – | display.md, desktop.md |
+| [0007](0007-viewports-subsurfaces.md) Source viewports and subsurfaces | Display | ready | 0/7 | 0079 (step 6: met) | display.md, desktop.md, toolkit.md, slideshow.md, testing.md |
+| [0009](0009-alpha-layers.md) Alpha layers: shadows and smooth corners | Display | blocked | 0/6 | 0079 (step 6: met), 0007 (step 1: none) | display.md, desktop.md, toolkit.md, testing.md |
 | [0010](0010-output-events.md) Output events for mode changes | Display | idea | – | – | display.md, desktop.md |
 | [0013](0013-entry-editing.md) Entries that scroll, select, copy and paste | Toolkit | idea | – | 0012 | toolkit.md |
 | [0029](0029-settings-app.md) Settings, an app for the system's configuration (its Startup panel is 0086's) | Desktop | idea | – | 0028, 0008 (met), 0020 | programs.md, desktop.md, toolkit.md, network.md, boot.md, pi5.md, testing.md |
@@ -49,10 +49,11 @@ move independently, so several can be active at once.
 | [0075](0075-hid-report-descriptors.md) Keyboards that describe their reports: remotes and media keys | Pi 5 | active | 2/3 | – | devices.md, pi5.md, programs.md, testing.md |
 | [0076](0076-usb-input-holds-up.md) USB input that holds up: a lost answer, and keys on two keyboards | Pi 5 | idea | – | – | devices.md |
 | [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | active | 3/4 | – | sound.md, display.md, pi5.md |
-| [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | idea | – | 0078 (met) | display.md, slideshow.md, programs.md, pi5.md |
+| [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | active | 9/9 | 0078 (met) | display.md, slideshow.md, desktop.md, programs.md, pi5.md, boot.md, testing.md |
 | [0080](0080-card-of-several-systems.md) A Pi 5 card of several systems, and the way back between them | Pi 5 | ready | 0/4 | – | pi5.md, slideshow.md, programs.md, testing.md |
 | [0087](0087-ssh-server.md) An SSH server: a shell on the board from another machine | Network | active | 6/7 | 0071's libraries (met) | network.md, programs.md, pi5.md, testing.md |
 | [0088](0088-shows-over-the-network.md) Shows sent to a Pi 5 over the network | Pi 5 | active | 1/5 | 0087 (its server is in) | slideshow.md, network.md, programs.md, pi5.md, testing.md |
+| [0090](0090-hvs-scales-packed-pixels.md) The HVS scales packed pixels, and a 1080p show plays at 4K | Display | idea | – | 0079 | display.md, slideshow.md |
 
 ## Ready
 
@@ -114,6 +115,17 @@ slideshow card reached from a laptop.
 network, is active: `sshd` serves SFTP, and OpenSSH's `scp` and `sftp`
 copy files both ways on QEMU (the `sftp` e2e case); the sender,
 `tools/showpush`, is next.
+[0079](0079-one-pi5-display-driver.md), one display driver for the
+Pi 5, is active: there is one, `hvs`, which was `hvs-show`, and `wm` gives
+an app the whole screen. All its steps are done: a Pi 5 has played shows
+from its desktop at 4K, with fades, pans, clips and the menu, as smoothly
+as with no desktop. Before it is done, a card that boots into a slideshow
+is to be seen with this build.
+[0007](0007-viewports-subsurfaces.md) (child surfaces and scrolling by
+pixels) is ready, now that the one driver serves `stack` to the desktop.
+[0009](0009-alpha-layers.md) (shadows and smooth corners) waits for its
+first three steps, but for its own first, smooth corners on the Pi 5,
+which can be done now.
 Every other goal left is an `idea`, without steps. On the display,
 [0050](0050-hvs-crowded-lines.md) (crowded lines and the whole-screen
 flash at 4K) follows from 0038's runs.
@@ -159,6 +171,10 @@ graph LR
   0073 --> 0078[0078 Pi 5 stacks]
   0074 --> 0078
   0078 --> 0079[0079 one Pi 5 driver]
+  0079 --> 0007[0007 viewports and subsurfaces]
+  0079 --> 0009[0009 alpha layers]
+  0007 --> 0009
+  0079 --> 0090[0090 HVS scales packed pixels]
   0074 --> 0081[0081 finer zooms]
   0078 --> 0081
   0073 --> 0083[0083 H.265 decoder]

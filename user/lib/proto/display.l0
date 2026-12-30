@@ -39,7 +39,8 @@
 ;                           pixels the first time it is named and keeps
 ;                           them, a cursor set, so naming it again is
 ;                           cheap; such a buffer is not given again
-;                           until it is forgotten
+;                           until it is forgotten. ID -1 is no pointer,
+;                           until a cursor is named again
 ;   move X Y                the pointer's hot spot at X, Y
 ;   frames PORT             PORT told, from now on, frame N after each
 ;                           frame that showed a change, N from 1, and
@@ -60,8 +61,9 @@
 ; scale: hz MHZ, the mode's rate in millihertz, 0 if it does not know it,
 ; then can and a word for each thing it can do: stack, alpha, resize,
 ; fine, zoom, stackdone, background, yuv, columns, clip. A driver that says
-; nothing of them refuses their requests, as any it does not know. hvs-show
-; says all but clip on a Pi 5 of stepping D0; no other driver here says any.
+; nothing of them refuses their requests, as any it does not know. hvs
+; says all of them on a Pi 5 of stepping D0, clip only if its decoder came
+; up; no other driver here says any.
 ; spec/display.md has what each must refuse.
 ;
 ;   stack ID X Y W H A SX SY SW SH ...
@@ -154,8 +156,10 @@
 ; its own pixels, as it was made.
 
 ; The display, as a client holds it: its port, a port for its replies,
-; the driver's pid, for sharing buffers with it, and the scale.
-(data Display (Display int int int int) (NoDisplay (list int)))
+; the driver's pid, for sharing buffers with it, and the scale; or the
+; same muted, while something else has the screen: what would change the
+; screen is then not asked (muted_reply), and all else is.
+(data Display (Display int int int int) (MutedDisplay int int int int) (NoDisplay (list int)))
 
 ; What info says: the screen's width and height, whether the driver has
 ; a cursor of its own, and the scale.
@@ -172,6 +176,25 @@
     ((Found d) (Display d (port_new) 0 1))
     ((NotFound) (NoDisplay "no display; is a display driver running?"))))
 
+; The display served at port d, as the compositor serves it to a
+; full-screen window (wm.l0's window_fullscreen).
+(def display_at_port ((d int)) Display (Display d (port_new) 0 1))
+
+; d muted, and d as it was before it was muted.
+(def display_muted ((d Display)) Display
+  (match d ((Display port rp pid s) (MutedDisplay port rp pid s)) ((MutedDisplay port rp pid s) d) ((NoDisplay why) d)))
+(def display_unmuted ((d Display)) Display
+  (match d ((Display port rp pid s) d) ((MutedDisplay port rp pid s) (Display port rp pid s)) ((NoDisplay why) d)))
+
+; What a muted display answers body itself: ok to what would change the
+; screen, which its client does again once it is not muted; a refusal to
+; a capture, since the screen is not its client's; none for a request the
+; driver is asked, as those that give a buffer or forget one are.
+(def muted_reply ((body (list int))) (Option (list int))
+  (if (starts_with body "capture ") (Some "error: another program has the screen")
+      (or (or (eq body "layers") (starts_with body "layers ")) (or (starts_with body "damage ") (or (starts_with body "cursor ") (starts_with body "move ")))) (Some "ok")
+      ((None (list int)))))
+
 ; The reply to body, and the display with the driver's pid, which the
 ; reply comes from.
 (data Reply (Reply Display (list int)))
@@ -181,6 +204,10 @@
 (def display_ask ((d Display) (body (list int))) Reply
   (match d
     ((NoDisplay why) (Reply d (append "error: " why)))
+    ((MutedDisplay port rp pid s)
+      (match (muted_reply body)
+        ((Some r) (Reply d r))
+        ((None) (match (display_ask (Display port rp pid s) body) ((Reply d2 r) (Reply (display_muted d2) r))))))
     ((Display port rp pid s)
       (match (port_ask port rp body "the display")
         ((Asked from b) (Reply (Display port rp from s) (msg_text b)))
@@ -207,11 +234,11 @@
 
 ; d with its scale s.
 (def display_at_scale ((d Display) (s int)) Display
-  (match d ((Display port rp pid old) (Display port rp pid s)) ((NoDisplay why) d)))
+  (match d ((Display port rp pid old) (Display port rp pid s)) ((MutedDisplay port rp pid old) (MutedDisplay port rp pid s)) ((NoDisplay why) d)))
 
 ; How many of the screen's pixels each way one of the desktop's is.
 (def display_scale ((d Display)) int
-  (match d ((Display port rp pid s) s) ((NoDisplay why) 1)))
+  (match d ((Display port rp pid s) s) ((MutedDisplay port rp pid s) s) ((NoDisplay why) 1)))
 
 ; info's reply read, or none if it is not one.
 (def info_of ((r (list int))) (Option DisplayInfo)
@@ -256,7 +283,7 @@
 
 ; The pid the driver runs as, 0 before its first reply.
 (def display_pid ((d Display)) int
-  (match d ((Display port rp pid s) pid) ((NoDisplay why) 0)))
+  (match d ((Display port rp pid s) pid) ((MutedDisplay port rp pid s) pid) ((NoDisplay why) 0)))
 
 ; Buffer id, w by h of its own pixels, this process's n pages from va,
 ; shared with the driver and given to it: empty, or why not.
@@ -362,6 +389,9 @@
 ; scale, and its hot spot in them.
 (def display_cursor ((d Display) (id int) (hx int) (hy int)) (list int)
   (match (display_ask d (request_of "cursor" (cons id (cons hx (cons hy (nil int)))))) ((Reply d2 r) (reply_error r))))
+
+; No pointer shown, until display_cursor names one again.
+(def display_no_cursor ((d Display)) (list int) (display_cursor d -1 0 0))
 
 ; port, this process's, told the display's frame and release notices
 ; from now on: empty, or why not.

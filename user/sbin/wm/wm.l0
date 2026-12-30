@@ -456,9 +456,10 @@
 ; for none: with no clock running, the bar shows no time; and the zone
 ; the clock said the time is shown in. Then the apps there are, which
 ; the launcher shows, the launcher, the status menu, with the volume and
-; a screenshot's area, the launches wm waits on (launching.l0), and the
-; keys clients have grabbed.
-(data Bar (Bar (c Canvas) (clock int) (t int) (zone ClockZone) (apps (list App)) (launcher Launcher) (status Status) (launches (list Launch)) (grabs (list Grab))))
+; a screenshot's area, the launches wm waits on (launching.l0), the
+; keys clients have grabbed, and the full-screen window, if there is one
+; (fullscreen.l0).
+(data Bar (Bar (c Canvas) (clock int) (t int) (zone ClockZone) (apps (list App)) (launcher Launcher) (status Status) (launches (list Launch)) (grabs (list Grab)) (full Full)))
 
 ; A key grabbed: its Linux code, the port its presses and releases go
 ; to, and the pid of the client that grabbed it, whose exit lets it go.
@@ -511,11 +512,11 @@
   (match v
     ((Wm d cl w h desk font bg ws n ptr drag kp pp bar)
       (match bar
-        ((Bar c cp t z apps l m ls gs)
+        ((Bar c cp t z apps l m ls gs fu)
           (let (shown (launcher_shown l)
                 p (ui_paint c font (Rect 0 0 w (bar_h)) (bar_ops w shown m (bar_title ws shown) (bar_clock_text t z)))
                 e (display_damage d (bar_id) (Rect 0 0 w (bar_h))))
-            (Wm d cl w h desk font bg ws n ptr drag kp pp (Bar p cp t z apps l m ls gs))))))))
+            (Wm d cl w h desk font bg ws n ptr drag kp pp (Bar p cp t z apps l m ls gs fu))))))))
 
 ; The clock's notice that a minute has begun: the bar shows it. Once the
 ; zone no longer holds, the clock is asked on port for the new one,
@@ -711,11 +712,12 @@
         (if (not (is_empty e2))
             (complain e2)
             (listening (Wm d (nil Closing) w h desk face bg (nil Win) 0 (Ptr 0 0 0 -1 -1 ((MapEmpty int (list int))) "" (TitleClick -1 0)) (NoDrag) 0 0
-                           (Bar c -1 -1 (zone_utc) (app_bundles) (NoLauncher) (status_new 0) (nil Launch) (nil Grab)))))))))
+                           (Bar c -1 -1 (zone_utc) (app_bundles) (NoLauncher) (status_new 0) (nil Launch) (nil Grab) (full_none -1)))))))))
 
 ; Listens to the keyboard and the pointer on a port of its own, input,
 ; and to the clock on another, port, then serves compositor on port,
-; and hears the audio server on a third, sound, waiting on all as a set.
+; hears the audio server on a third, sound, and serves a full-screen
+; window the display on a fourth, waiting on all as a set.
 ; Its oldest message comes first, so input passes no request that came
 ; before it, and a key typed after a window was raised goes to the
 ; window raised; but a flood of requests that fills port's queue crowds
@@ -725,16 +727,17 @@
   (let (input (port_new)
         port (port_new)
         sound (port_new)
+        screen (port_new)
         k (listen_pid_of (input_listen "keyboard" input))
         p (listen_pid_of (input_listen "pointer" input))
         c (clock_listen port)
         r (name_register_or_why port "compositor"))
     (if (not (is_empty r))
         (complain r)
-        (match (port_set (cons input (cons port (cons sound (nil int)))))
+        (match (port_set (cons input (cons port (cons sound (cons screen (nil int))))))
           ((PortSetMade)
             (let (fr (frames_listened v port)
-                  v2 (audio_looked (with_status (with_launcher (with_drivers v k p c)) sound))
+                  v2 (audio_looked (with_status (with_launcher (with_full (with_drivers v k p c) (full_none screen))) sound))
                   n (desktop_said v2 c))
               (serve (draw_bar v2) port)))
           ((PortSetNotYours) (complain (port_setting_why (PortSetNotYours))))
@@ -801,8 +804,8 @@
   (match v
     ((Wm d cl w h desk font bg ws n ptr drag ok op bar)
       (match bar
-        ((Bar bc ocp secs oz apps l m ls gs)
-          (match c ((Clocked cp t z) (Wm d cl w h desk font bg ws n ptr drag k p (Bar bc cp t z apps l m ls gs)))))))))
+        ((Bar bc ocp secs oz apps l m ls gs fu)
+          (match c ((Clocked cp t z) (Wm d cl w h desk font bg ws n ptr drag k p (Bar bc cp t z apps l m ls gs fu)))))))))
 
 ; --------------------------------------------------------------- serving
 
@@ -817,14 +820,15 @@
         ((Message from b) (took v port on from b))))))
 
 ; A message, its bytes b, from from, on port on, handled, then the next
-; waited for: the audio server's on its own port. A mouse's motion is
+; waited for: the audio server's on its own port, and what a full-screen
+; window asks of the display on its. A mouse's motion is
 ; first joined by every motion queued behind it, so the pointer moves
 ; once for them all: each move waits for the display, a frame on the
 ; Pi 5's HVS, while a mouse reports every 8 ms or less, and moved one by
 ; one the pointer fell further and further behind.
 (def took ((v Wm) (port int) (on int) (from int) (b bytes)) int
-  (if (eq on (.reply (.status (.bar v))))
-      (serve (audio_heard v (Message from b)) port)
+  (if (eq on (.reply (.status (.bar v)))) (serve (audio_heard v (Message from b)) port)
+      (eq on (.port (.full (.bar v)))) (serve (full_requested v port from (msg_text b)) port)
       (match (motion_from v from b)
         ((Some ev) (if (motion_joins ev) (gathered v port ev) (serve (received v port from b) port)))
         ((None) (serve (received v port from b) port)))))
@@ -938,11 +942,13 @@
 
 ; A key, its message's bytes b, to the window in front, passed on as it
 ; came; or the launcher's, while it is shown; or, if a client grabbed
-; it, to that client's port, as it came, whatever is shown.
+; it, to that client's port, as it came, whatever is shown. With a window
+; full screen, every key not grabbed is that window's.
 (def keyed ((v Wm) (b bytes)) Wm
   (match v
     ((Wm d cl w h desk font bg ws n ptr drag kp pp bar)
       (if (grab_kept (.grabs bar) (key_event_of (Message kp b)) b) v
+          (full_shown (.full bar)) (full_keyed v b (key_event_of (Message kp b)))
           (snipping (.snip (.status bar))) (snip_keyed v (key_event_of (Message kp b)))
           (.shown (.status bar)) (status_keyed v (key_event_of (Message kp b)))
           (launcher_shown (.launcher bar)) (launcher_keyed v (key_event_of (Message kp b)))
@@ -990,6 +996,7 @@
             (eq op "end") (ended v from)
             (eq op "launch") (launch_requested v args)
             (eq op "cursor") (requested_cursor v from args)
+            (eq op "fullscreen") (requested_full v from args)
             (match (word_numbers (take args 4))
               ((None) (refused v (append op "'s numbers are not numbers")))
               ((Some ns) (requested_window v from op ns args)))))))
@@ -1058,7 +1065,7 @@
       (and (eq op "frame") (eq (length args) 1)) (frame_asked v from (nth ns 0))
       (and (eq op "attach") (eq (length args) 4)) (attach_asked v from (nth ns 0) (nth ns 1) (nth ns 2) (nth ns 3))
       (and (eq op "detach") (eq (length args) 2)) (detach_asked v from (nth ns 0) (nth ns 1))
-      (and (eq op "close") (eq (length args) 1)) (closed v (nth ns 0))
+      (and (eq op "close") (eq (length args) 1)) (if (full_is (.full (.bar v)) (nth ns 0)) (okay (full_ended v)) (closed v (nth ns 0)))
       (and (eq op "move") (eq (length args) 1)) (move_started v from (nth ns 0))
       (and (eq op "maximize") (eq (length args) 1)) (maximize_asked v from (nth ns 0))
       (and (eq op "edges") (eq (length args) 2)) (edges_started v from (nth ns 0) (nth ns 1))
@@ -1088,7 +1095,7 @@
 ; asks, and closed by force if it is still open close_wait_ns later.
 (def dismiss_asked ((v Wm) (id int)) (Served Wm)
   (match (find_win (.wins v) id)
-    ((None) (refused v (append "no window " (digits id))))
+    ((None) (if (full_is (.full (.bar v)) id) (okay (full_dismissed v)) (refused v (append "no window " (digits id)))))
     ((Some win) (okay (close_pressed v win)))))
 
 ; place ID X Y W H: window ID's content made W by H, at X, Y, below the
@@ -1612,15 +1619,25 @@
 
 ; After a damage: each window whose other buffer was attached shows it
 ; in place of the one it showed, which becomes its other buffer, and the
-; screen is shown with them, as a commit after wl_surface.attach is.
+; screen is shown with them, as a commit after wl_surface.attach is. With
+; a window full screen the display reads none of them, so it will tell no
+; release of those given up: wm does, at once.
 (def committed ((v Wm)) (Served Wm)
   (match v
     ((Wm d cl w h desk font bg ws n ptr drag kp pp bar)
       (if (any_pending ws)
-          (let (v2 (Wm d cl w h desk font bg (swapped_all ws (nil Win)) n ptr drag kp pp bar)
+          (let (t (if (full_shown (.full bar)) (pending_released ws) 0)
+                v2 (Wm d cl w h desk font bg (swapped_all ws (nil Win)) n ptr drag kp pp bar)
                 e (restack v2))
             (if (is_empty e) (okay v2) (refused v2 e)))
           (okay v)))))
+
+; Each of ws with a buffer attached told that the one it takes the place
+; of is read no more: 0.
+(def pending_released ((ws (list Win))) int
+  (if (is_empty ws) 0
+      (let t (if (win_pending (head ws)) (win_tell (head ws) (release_notice 0)) 0)
+        (pending_released (tail ws)))))
 
 ; Whether any of ws has its other buffer attached.
 (def any_pending ((ws (list Win))) bool
@@ -1800,13 +1817,15 @@
 
 ; A notice from the display, m: a frame shown, told to the windows that
 ; asked; a buffer released, told to the client whose window's other
-; buffer it is; anything else is nothing to wm.
+; buffer it is; anything else is nothing to wm. With a window full
+; screen, a frame is of its screens, and told to it alone.
 (def display_noticed ((v Wm) (m Message)) Wm
   (match v
     ((Wm d cl w h desk font bg ws n ptr drag kp pp bar)
       (let f (shown_notice_at m 0)
         (if (lt f 0)
-            (let (r (release_notice_at m 0) t (if (lt r 0) 0 (releases_told ws r))) v)
+            (let (r (release_notice_at m 0) t (if (lt r 0) 0 (releases_told ws r))) (full_noticed v m))
+            (full_shown (.full bar)) (full_noticed v m)
             (Wm d cl w h desk font bg (frames_told ws f (nil Win)) n ptr drag kp pp bar))))))
 
 (def retitled ((v Wm) (id int) (title (list int))) (Served Wm)
@@ -1854,12 +1873,13 @@
                     b (if (has_chrome dc) (ui_buffer_free tva tn tc) 0))
                 (give_up (tail ws) s))))))))
 
-; Every window of pid, which has exited, closed, and what wm waited on it
-; for, an answer or its first window, given up.
+; Every window of pid, which has exited, closed, the full-screen one too,
+; and what wm waited on it for, an answer or its first window, given up.
 (def gone ((v Wm) (pid int)) Wm
-  (match v
+  (match (if (full_of (.full (.bar v)) pid) (full_ended v) v)
     ((Wm d cl w h desk font bg ws n ptr drag kp pp bar)
-      (close_all (with_grabs (with_launches v (launches_gone (.launches bar) pid)) (grabs_gone (.grabs bar) pid)) (of_pid ws pid)))))
+      (let v2 (Wm d cl w h desk font bg ws n ptr drag kp pp bar)
+        (close_all (with_grabs (with_launches v2 (launches_gone (.launches bar) pid)) (grabs_gone (.grabs bar) pid)) (of_pid ws pid))))))
 
 ; ------------------------------------------------------------ grabbed keys
 
@@ -1923,7 +1943,7 @@
     ((Wm d cl w h desk font bg ws n ptr drag kp pp bar)
       (match ptr
         ((Ptr px py b over grab asks shape tc)
-          (append (win_lines ws true) (append "pointer " (append (digits px) (append " " (append (digits py) (if (is_empty shape) "" (append " " shape))))))))))))
+          (append (append (full_line (.full bar) w h) (win_lines ws (not (full_shown (.full bar))))) (append "pointer " (append (digits px) (append " " (append (digits py) (if (is_empty shape) "" (append " " shape))))))))))))
 
 ; A line of each of ws, the first in front if front: its id, title, top
 ; left, content's width and height, front or -, and its client's pid,
@@ -2082,16 +2102,19 @@
 
 ; The pointer at x, y on the screen with buttons down: shown there, what
 ; it is over or dragging told, and its shape as what it is over says.
+; With a window full screen only its place is kept: a button let go
+; meanwhile is told once that has ended, with the pointer's next report.
 (def pointer_at ((v Wm) (x int) (y int) (buttons int)) Wm
   (match v
     ((Wm d cl w h desk font bg ws n ptr drag kp pp bar)
+      (if (full_shown (.full bar)) (Wm d cl w h desk font bg ws n (.y (.x ptr x) y) drag kp pp bar)
       (let m (display_move d x y)
         (match ptr
           ((Ptr ox oy was over grab asks shape tc)
             (pointer_shaped
               (forwarded (moved (Wm d cl w h desk font bg ws n (Ptr x y buttons over grab asks shape tc) drag kp pp bar)
                                 x y (bit_and was 1) (bit_and buttons 1))
-                         was))))))))
+                         was)))))))))
 
 ; The pointer shown as what it is over says, as GNOME's is: a resize
 ; pointer over a window's edge, or while one is dragged, what a window's
@@ -2106,8 +2129,13 @@
           (let want (pointer_wanted v x y)
             (if (eq want shape)
                 v
-                (let e (display_cursor d (pointer_id want) (ui_cursor_hot_x want (display_scale d)) (ui_cursor_hot_y want (display_scale d)))
+                (let e (pointer_drawn d want)
                   (Wm d cl w h desk font bg ws n (Ptr x y b over grab asks want tc) drag kp pp bar)))))))))
+
+; The display asked to show the pointer called name, its hot spot where
+; its image has it: empty, or why not.
+(def pointer_drawn ((d Display) (name (list int))) (list int)
+  (display_cursor d (pointer_id name) (ui_cursor_hot_x name (display_scale d)) (ui_cursor_hot_y name (display_scale d))))
 
 ; Which pointer x, y wants: the resize pointer of the edges being
 ; dragged, or of those it is over, as edges_at says; over a window's
@@ -2192,11 +2220,11 @@
         ((WheelEvent px py dx dy) (wheel_at v (scaled px w) (scaled py h) dx dy))))))
 
 ; The wheel turned dx across and dy down with the pointer at x, y on the
-; screen.
+; screen: told to no window while one is full screen.
 (def wheel_at ((v Wm) (x int) (y int) (dx int) (dy int)) Wm
   (match v
     ((Wm d cl w h desk font bg ws n ptr drag kp pp bar)
-      (match (if (pointer_held v) ((None Win)) (pointer_target ws drag x y (.grab ptr)))
+      (match (if (or (full_shown (.full bar)) (pointer_held v)) ((None Win)) (pointer_target ws drag x y (.grab ptr)))
         ((None) v)
         ((Some t) (let s (win_tell t (wheel_notice (wheel_relative t x y (WheelEvent x y dx dy)))) v))))))
 
@@ -2390,13 +2418,14 @@
             a (close_alarm v2))
         v2))))
 
-; wm's alarm set for the first close asked, or launch waited on
-; (launching.l0), that is due, if one is: on the port it serves, so the
+; wm's alarm set for the first close asked, launch waited on
+; (launching.l0), or frame told while a window is full screen
+; (fullscreen.l0), that is due, if one is: on the port it serves, so the
 ; alarm notice comes with its requests.
 (def close_alarm ((v Wm)) int
   (match v
     ((Wm d cl w h desk font bg ws n ptr drag kp pp bar)
-      (let t (launch_next (.launches bar) (close_next cl -1))
+      (let t (launch_next (.launches bar) (close_next cl (full_tick_at (.full bar))))
         (if (lt t 0)
             0
             (match (wm_port v) ((Found port) (alarm_at port t)) ((NotFound) 0)))))))
@@ -2425,13 +2454,14 @@
 
 ; wm's alarm at now: each close asked that is due ended, the client killed
 ; if the window is still open and still its; each launch due given up
-; (launches_late); the alarm set again for the rest. port is wm's own.
+; (launches_late); the windows told a frame, if one is full screen and it
+; is time (full_ticked); the alarm set again for the rest. port is wm's own.
 (def closes_due ((v Wm) (port int) (now int)) Wm
   (match v
     ((Wm d cl w h desk font bg ws n ptr drag kp pp bar)
       (match (closes_split cl now (nil Closing) (nil Closing))
         ((Closes due later)
-          (let (v2 (launches_late (closes_forced (Wm d later w h desk font bg ws n ptr drag kp pp bar) due) now)
+          (let (v2 (full_ticked (launches_late (closes_forced (Wm d later w h desk font bg ws n ptr drag kp pp bar) due) now) now)
                 a (close_alarm v2))
             v2))))))
 
@@ -2443,7 +2473,7 @@
       v
       (match (head due)
         ((Closing id pid t)
-          (closes_forced (match (still_open (.wins v) id pid) ((None) v) ((Some win) (close_forced v win))) (tail due))))))
+          (closes_forced (match (still_open (.wins v) id pid) ((None) (full_forced v id pid)) ((Some win) (close_forced v win))) (tail due))))))
 
 ; Window id, if it is open and still pid's.
 (def still_open ((ws (list Win)) (id int) (pid int)) (Option Win)
@@ -2531,6 +2561,194 @@
               (let (ask (and (not asking) (not (and (eq nw cw) (eq nh ch))))
                     t (if ask (port_tell port (win_notice id (size_notice nw nh))) 0))
                 (Wm d cl w h desk font bg (replaced ws (win_asked win e nw nh (or asking ask))) n ptr drag kp pp bar)))))))))
+
+; --------------------------------------------------- a full-screen window
+
+; v with f its full-screen window's state.
+(def with_full ((v Wm) (f Full)) Wm (let bar (.bar v) (.bar v (.full bar f))))
+
+; fullscreen PORT TITLE, from from: the whole screen its own, its keys and
+; its close notice to PORT. One at a time.
+(def requested_full ((v Wm) (from int) (args (list (list int)))) (Served Wm)
+  (match (if (is_empty args) ((None int)) (word_number (head args)))
+    ((None) (refused v "fullscreen takes a port and a title"))
+    ((Some keys)
+      (if (or (lt keys 0) (is_empty (tail args))) (refused v "fullscreen takes a port and a title")
+          (full_shown (.full (.bar v))) (refused v "another window is full screen")
+          (match (watch_client v from)
+            ((Watched) (full_opened v from keys (unwords (tail args))))
+            ((WatchNoProc) (refused v "the client has gone"))
+            ((WatchFull) (refused v "too many ports watch the client")))))))
+
+; The screen given to from, whose exit is watched: emptied, so that the
+; display reads nothing of the desktop's from now on, on black, if it
+; can, whatever the background was; and the pointer
+; hidden, if the display can; then muted for all else wm asks. The window
+; that was in front, and the one the pointer was in, are told so.
+(def full_opened ((v Wm) (from int) (keys int) (title (list int))) (Served Wm)
+  (match v
+    ((Wm d cl w h desk font bg ws n ptr drag kp pp bar)
+      (let (g (display_background d 0 0 0)
+            e (display_layers d (nil Placed)))
+        (if (not (is_empty e))
+            (refused v e)
+            (let (c (display_no_cursor d)
+                  f (.full bar)
+                  t (front_told ws false)
+                  l (if (lt (.over ptr) 0) 0 (told_left ws (.over ptr)))
+                  win (FullWin n from keys title 0 (add (clock_ns) (full_tick_ns)))
+                  v2 (Wm (display_muted d) cl w h desk font bg ws (add n 1) (.over ptr -1) drag kp pp (.full bar (.win f (Some win))))
+                  a (close_alarm v2))
+              (Served (launch_full_came v2 from) (full_reply n (.port f)))))))))
+
+; from's full-screen window opened: a launch waiting on from's start is
+; done, and one on its parent's, an app whose window is a program's it
+; starts, as Slideshow's is showoff's.
+(def launch_full_came ((v Wm) (from int)) Wm
+  (launch_window_came (launch_window_came v from)
+    (match (proc_info from) ((None) -1) ((Some i) (match i ((ProcInfo st parent m detail own shared) parent))))))
+
+; The front window of ws, if there is one, told that it is in front, or
+; is not: 0.
+(def front_told ((ws (list Win)) (front bool)) int
+  (match (key_window ws) ((None) 0) ((Some win) (win_tell win (focus_notice front)))))
+
+; The full-screen window gone, by its client's word or its exit: the
+; desktop's screen asked again, on the desktop's own color; what the client left in the
+; display taken away, now that nothing of it is shown; and the pointer
+; back. The display is first told that every buffer of the desktop's
+; changed, since what was painted meanwhile was not told it.
+(def full_ended ((v Wm)) Wm
+  (let f (.full (.bar v))
+    (match (relay_ended (.relay f))
+      ((RelayEnd next asks gone)
+        (let (d (display_unmuted (.d v))
+              v2 (.d (with_full v (Full (.port f) next ((None FullWin)))) d)
+              b (ground_asked d (.desk v))
+              dm (all_damaged v2)
+              e (restack v2)
+              s (if (is_empty e) 0 (wm_says (append "the desktop is not shown: " e)))
+              a (full_all_asked d asks)
+              g (full_given_up gone)
+              m (display_move d (.x (.ptr v2)) (.y (.ptr v2)))
+              c (pointer_drawn d (.shape (.ptr v2)))
+              t (front_told (.wins v2) true))
+          v2)))))
+
+; The display's background made desk's bottom left pixel, the wallpaper's
+; corner, which a driver that leaves out what does not fit shows there
+; (hvs). A display that serves no background refuses it, and is black.
+(def ground_asked ((d Display) (desk Canvas)) (list int)
+  (let px (canvas_pixel desk 0 (sub (canvas_h desk) 1))
+    (display_background d (rgb_red px) (rgb_green px) (rgb_blue px))))
+
+; Every buffer of the desktop's told changed, whole: wm's own, and each
+; window's. Each is a request of its own, as one the display does not
+; have, a launcher that could not be made, would have the rest refused: 0.
+(def all_damaged ((v Wm)) int
+  (match v
+    ((Wm d cl w h desk font bg ws n ptr drag kp pp bar)
+      (let (vol (.vol (.status bar))
+            d1 (display_damage d (desktop_id) (Rect 0 0 w h))
+            d2 (display_damage d (bar_id) (Rect 0 0 w (bar_h)))
+            d3 (display_damage d (launcher_id) (Rect 0 0 w (sub h (bar_h))))
+            d4 (display_damage d (status_id) (Rect 0 0 (status_w) (status_h false vol)))
+            d5 (display_damage d (status_open_id) (Rect 0 0 (status_w) (status_h true vol))))
+        (wins_damaged d ws)))))
+
+; Each of ws's buffers told changed, whole: 0.
+(def wins_damaged ((d Display) (ws (list Win))) int
+  (if (is_empty ws) 0
+      (let (a (display_damage_many d (win_dirty (head ws))))
+        (wins_damaged d (tail ws)))))
+
+; All of w's buffers, whole: its content, its chrome, if wm drew it one,
+; and its other buffers.
+(def win_dirty ((w Win)) (list Dirty)
+  (let (rest (spares_dirty w (.spares (.bufs w)))
+        chromed (if (has_chrome (.deco w))
+                    (cons (Dirty (chrome_id (.id w) (win_bank w)) (Rect 0 0 (outer_w (.deco w) (.cw w)) (chrome_h (.deco w) (.ch w)))) rest)
+                    rest))
+    (cons (Dirty (win_content_id w) (Rect 0 0 (.cw w) (.ch w))) chromed)))
+
+; w's other buffers sps, each whole.
+(def spares_dirty ((w Win) (sps (list Spare))) (list Dirty)
+  (if (is_empty sps) (nil Dirty)
+      (let sp (head sps) (cons (Dirty (spare_id w sp) (Rect 0 0 (.sw sp) (.sh sp))) (spares_dirty w (tail sps))))))
+
+; What came on the full-screen window's port, payload, from from: a
+; display request, asked of the display for its client, and answered.
+(def full_requested ((v Wm) (port int) (from int) (payload (list int))) Wm
+  (let f (.full (.bar v))
+    (if (not (full_of f from))
+        (let s (request_answer payload "error: not the full-screen window's client") v)
+        (match f
+          ((Full screen relay win)
+            (match (full_asked (display_unmuted (.d v)) relay (request_body payload) port)
+              ((FullServed r reply)
+                (let s (request_answer payload reply)
+                  (with_full v (Full screen r win))))))))))
+
+; A notice of the display's, m, with a window full screen: its client's
+; told it, and a frame's number kept for full_ticked. Without one,
+; nothing.
+(def full_noticed ((v Wm) (m Message)) Wm
+  (let f (.full (.bar v))
+    (match (.win f)
+      ((None) v)
+      ((Some w)
+        (let (n (shown_notice_at m 0)
+              pid (.pid w)
+              screen (.port f)
+              w2 (Some (if (lt n 0) w (.frame w n))))
+          (match (relay_noticed (.relay f) m pid)
+            ((RelayNotTheirs) (with_full v (.win (.full (.bar v)) w2)))
+            ((RelayTell r to notice gone)
+              (let (s (port_tell to notice)
+                    g (full_given_up gone))
+                (with_full v (Full screen r w2))))))))))
+
+; The windows' clients that wait for a frame told one, if it is time at
+; now with a window full screen, and the next time set.
+(def full_ticked ((v Wm) (now int)) Wm
+  (let f (.full (.bar v))
+    (match (if (full_tick_due f now) (.win f) ((None FullWin)))
+      ((None) v)
+      ((Some w)
+        (let ws (frames_told (.wins v) (.frame w) (nil Win))
+          (with_full (.wins v ws) (.win f (Some (.tick w (add now (full_tick_ns)))))))))))
+
+; A key, its message's bytes b and the event k, with a window full screen:
+; its client's, as it came, but for the one that leaves.
+(def full_keyed ((v Wm) (b bytes) (k (Option KeyEvent))) Wm
+  (match (full_key k)
+    ((FullLeave) (full_dismissed v))
+    ((FullKept) v)
+    ((FullPassed)
+      (match (.win (.full (.bar v)))
+        ((None) v)
+        ((Some w) (let s (port_forward_win (.keys w) (.id w) b) v))))))
+
+; The full-screen window's client asked to close it, and killed if it is
+; still there close_wait_ns later, as a window's close button does.
+(def full_dismissed ((v Wm)) Wm
+  (match (.win (.full (.bar v)))
+    ((None) v)
+    ((Some w)
+      (let (s (port_tell (.keys w) (win_notice (.id w) (close_notice)))
+            v2 (.cl v (cons (Closing (.id w) (.pid w) (add (clock_ns) (close_wait_ns))) (.cl v)))
+            a (close_alarm v2))
+        v2))))
+
+; The close asked of window id, pid's, due: if it is the full-screen one
+; and still there, its client killed, whose exit ends it; or, if it cannot
+; be, ended here.
+(def full_forced ((v Wm) (id int) (pid int)) Wm
+  (if (not (and (full_is (.full (.bar v)) id) (full_of (.full (.bar v)) pid))) v
+      (match (proc_kill pid)
+        ((Killed) v)
+        ((KillDenied) (full_ended v))
+        ((KillNoProc) (full_ended v)))))
 
 ; ------------------------------------------------------------ the launcher
 

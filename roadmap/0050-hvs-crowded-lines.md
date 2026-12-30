@@ -41,3 +41,7 @@ HVS behind, by what it shows when each is forced.
 ## Log
 
 - 2026-10-29: written from 0038's step 6 board run.
+- 2026-12-29: [0007](0007-viewports-subsurfaces.md)'s step 6, the
+  toolkit's apps drawing their own header bars, takes away the frame
+  `wm` lays under a window's content, a second plane as large as the
+  window: the crowded lines are worth measuring again after it.

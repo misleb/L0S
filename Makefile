@@ -434,12 +434,9 @@ INFLATE    := user/lib/format/inflate.l0
 PNGREAD    := $(INFLATE) user/lib/format/png_read.l0
 
 LIBS_virtio-gpu := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER)
-LIBS_hvs        := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER) $(MAILBOX)
-# hvs-show's front end over hvs's files: every one but the desktop's front
-# end, hvs.l0 and capture.l0, and main.l0; and the HEVC decoder's, for its
-# clips ($(HEVCHW)'s iommu.l0 is one of hvs's).
-HVS_HW          := $(filter-out %_test.l0 %/hvs.l0 %/capture.l0 %/main.l0,$(sort $(wildcard user/sbin/hvs/*.l0)))
-LIBS_hvs-show   := $(LIBS_hvs) $(HVS_HW) $(HEVC) $(CLIPS) user/lib/media/hevc_hw.l0
+# hvs plays clips on the HEVC decoder: $(HEVCHW), but for its iommu.l0,
+# which is one of hvs's own files.
+LIBS_hvs        := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER) $(MAILBOX) $(HEVC) $(CLIPS) user/lib/media/hevc_hw.l0
 LIBS_hevc-check := $(CRC32) $(MAILBOX) $(HEVC) $(HEVCHW)
 LIBS_virtio-input := $(VIRTIO) $(KEYMAP)
 LIBS_pcie       := $(PCILIB)
@@ -483,14 +480,16 @@ LIBS_boot       := $(PATHS) $(STARTUP)
 LIBS_startup    := $(PATHS) $(STARTUP_SVCS)
 LIBS_install    := $(RELEASE) $(BOOTLOADER)
 LIBS_draw       := $(RENDER) $(WMLIB) $(UI_CORE)
-LIBS_showoff    := $(RECT) $(DISPLAY) $(FSLIB) $(UUIDLIB) $(MAILBOX) $(RAWIMAGE) $(SHOWBUNDLE) $(HEVC) $(CLIPPLAY)
+LIBS_showoff    := $(RECT) $(DISPLAY) $(FSLIB) $(UUIDLIB) $(MAILBOX) $(RAWIMAGE) $(SHOWBUNDLE) $(HEVC) $(CLIPPLAY) $(WMLIB)
 # Its tests alone have the clips a driver keeps, to play whole shows on.
 TEST_LIBS_showoff := $(filter-out $(RECT),$(RENDER)) $(DISPLAY_SERVER) $(CLIPS)
+LIBS_testcard   := $(RENDER) $(DISPLAY) $(WMLIB)
 LIBS_windows    := $(RECT) $(WMLIB)
 LIBS_snip       := $(RECT) $(WMLIB) $(CLOCK) $(PATHS) $(CRC32) $(PNG)
 LIBS_open       := $(RECT) $(WMLIB)
 LIBS_widgets    := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
 LIBS_todo       := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
+LIBS_slideshow  := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(PATHS)
 LIBS_settings   := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(PATHS) $(STARTUP_SVCS)
 LIBS_calc       := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
 LIBS_chat       := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(AGENTLIB) $(SPEECHLIB) $(PATHS) $(PNGREAD)
@@ -628,9 +627,10 @@ $(BUILD)/check/doc.ok: $(BUILD)/l0sdoc $(DOC_GAPS) $(DOC_SRCS) $(PROG_DOC_SRCS)
 	@$(call logged,$(BUILD)/l0sdoc --check $(DOC_GAPS) $(DOC_SRCS) $(PROG_DOC_SRCS),the documentation check)
 CHECKS += $(BUILD)/check/doc.ok
 
-# That every .l0 file git knows is as l0 fmt would leave it: its closers
-# where its indentation says. make fmt writes them so.
-L0_FILES := $(shell git ls-files '*.l0' 2> /dev/null)
+# That every .l0 file here, but those git ignores, is as l0 fmt would leave
+# it: its closers where its indentation says. make fmt writes them so. A
+# file moved or deleted and not yet committed is taken as it now is.
+L0_FILES := $(sort $(wildcard $(shell git ls-files --cached --others --exclude-standard '*.l0' 2> /dev/null)))
 $(BUILD)/check/fmt.ok: $(L0_FILES) $(L0_HOSTRT)
 	@mkdir -p $(@D)
 	@$(call logged,$(L0) fmt --check $(L0_FILES),the format check (make fmt rewrites))
@@ -705,6 +705,7 @@ $(call l0_test,$(ULIB) $(RENDER) user/lib/gfx/render_test.l0)
 $(call l0_test,$(ULIB) $(CLOCK) user/lib/proto/clock_test.l0)
 $(call l0_test,$(ULIB) $(RECT) $(DISPLAY) user/lib/proto/display_test.l0)
 $(call l0_test,$(ULIB) $(RENDER) $(DISPLAY_SERVER) user/lib/proto/display_server_test.l0)
+$(call l0_test,$(ULIB) $(RENDER) $(DISPLAY_SERVER) user/lib/proto/display_stack_test.l0)
 $(call l0_test,$(ULIB) $(RENDER) $(DISPLAY_SERVER) $(HEVC) $(CLIPS) user/lib/proto/display_clip_test.l0)
 $(call l0_test,$(ULIB) $(RECT) $(WMLIB) user/lib/proto/wm_test.l0)
 $(call l0_test,$(ULIB) $(DISKLIB) user/lib/proto/disk_test.l0)
@@ -1338,7 +1339,7 @@ showoff-initramfs: images root
 # is built first, as the tests that make disks would each build it, and
 # the chime, which usbaudio's cases play. The screen tests are listed
 # longest first, so the last to start are short.
-SCREEN_TESTS := vt files launch responsive disks-create resize status-menu screenshot procmon disks launcher launcher-install \
+SCREEN_TESTS := vt files launch slideshow fullscreen responsive disks-create resize status-menu screenshot procmon disks launcher launcher-install \
                 installer agent showoff sdhci fontview partitions big-volume usb fat hidpi widgets keyboard gpu-screen todo
 
 e2e: images root initramfs screen-initramfs screenshot-initramfs usb-initramfs vt-initramfs disks-initramfs launcher-install-initramfs installer-initramfs agent-screen-initramfs showoff-initramfs $(BUILD)/showoff.img $(BUILD)/mkfs $(CHIME) $(PROXY_VENV)/.installed

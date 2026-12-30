@@ -1,0 +1,179 @@
+; stack.l0 -- hvs's stacks, purely: a screen of layers each at its own
+; opacity, as display's stack asks it (asked.l0), as pieces for units.l0
+; to plan. A layer is one piece: the part of its buffer it shows, cut to
+; the screen as pieces.l0 cuts a layer, with its opacity, its pixels' own
+; alpha if its buffer is of premultiplied ones, and how far within a pixel
+; it starts. The screen cuts whole pixels off, so a cut piece starts as far
+; into its first pixel as the layer does; a scaled photograph is cut where
+; the edge falls between its pixels (yuv.l0's edge_cut).
+;
+; A layer hides what is beneath it only where it is wholly opaque: at full
+; opacity, of a buffer without alpha, and in a rounded one's corners not. A
+; layer wholly hidden is not fetched; one partly hidden is fetched whole,
+; or, on a wide screen, cut to what shows (shot_cut). A stack is planned
+; whole or refused, never less a layer.
+
+; A stack's pieces, the topmost first; or why it cannot be shown.
+(data StackPieces (StackPieces (list Shot)) (NoStackPieces (list int)))
+
+; The screen w by h of the stack ls over bufs, of which yuv are photographs
+; and premult of premultiplied pixels, with pointer cur on top, as planes
+; beside shown, the UPM and LBM of every list the channel may still read:
+; cut to what shows on a screen as wide as pieces.l0's cut_for says, or
+; whole, as units.l0's screen_planned. Refused for a layer that can be none
+; (asked.l0's stack_layer_refusal), of a buffer not there or a part not in
+; it, scaled past what it can be, or scaled or filtered and no photograph;
+; for more than the HVS has room for; or, if room, for leaving a pointer no
+; room to move (pointer_room).
+(def stack_planned ((w int) (h int) (ls (list StackLayer)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (premult (Map int bool)) (cur Cursor) (room bool) (shown (list Alloc))) ScreenPlan
+  (match (stack_pieces w h ls bufs yuv premult (nil Shot))
+    ((NoStackPieces why) (NoScreenPlan why))
+    ((StackPieces shots)
+      (let (tops (append (pieces_shots (cursor_pieces w h bufs cur (nil Piece)) (nil Shot)) shots)
+            moves (and room (ge (.id cur) 0))
+            p (stack_roomy (shots_planned (stack_seen tops (nil Rect) (cut_for w) yuv (nil Shot)) bufs yuv shown) moves shown))
+        (if (or (not (cut_for w)) (plan_light p))
+            p
+            (stack_either (stack_roomy (shots_planned (stack_seen tops (nil Rect) false yuv (nil Shot)) bufs yuv shown) moves shown) p))))))
+
+; Plan whole of a stack, or cut, that of its layers cut, if whole is none.
+(def stack_either ((whole ScreenPlan) (cut ScreenPlan)) ScreenPlan
+  (match whole ((ScreenPlan ps as n) whole) ((NoScreenPlan why) cut)))
+
+; Plan p of a stack beside shown, or, if moves, refused if the pointer has
+; no room to move over it.
+(def stack_roomy ((p ScreenPlan) (moves bool) (shown (list Alloc))) ScreenPlan
+  (match p
+    ((NoScreenPlan why) p)
+    ((ScreenPlan ps as n)
+      (if (or (not moves) (pointer_room (allocs_of shown false (nil Alloc)) (allocs_of as false (nil Alloc)) 2)) p (NoScreenPlan (pointer_short))))))
+
+; The pieces of the stack ls, the bottom first, onto acc, so the topmost
+; first; or why the first layer that cannot be shown cannot. One at opacity
+; 0 is checked as any other.
+(def stack_pieces ((w int) (h int) (ls (list StackLayer)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (premult (Map int bool)) (acc (list Shot))) StackPieces
+  (if (is_empty ls)
+      (StackPieces acc)
+      (let (l (head ls)
+            id (.id l)
+            why (stack_layer_refusal l))
+        (if (not (is_empty why))
+            (NoStackPieces why)
+            (match (map_get bufs id)
+              ((None) (NoStackPieces (append "no buffer " (digits id))))
+              ((Some b)
+                (let no (stack_buffer_refusal l b (map_get yuv id))
+                  (if (is_empty no)
+                      (stack_pieces w h (tail ls) bufs yuv premult (stack_layer_onto w h l b (map_has premult id) acc))
+                      (NoStackPieces no)))))))))
+
+; Why layer l cannot show its buffer b, a photograph if y; empty if it can.
+; One in columns is shown at its own size from whole pixels alone, as no
+; board has been seen to filter one. Only a photograph's plane has the
+; filter's words, and it is scaled from 2/3 to twice its size: the filter
+; takes two pixels for each of the screen's, so one made smaller than that
+; would skip some.
+(def stack_buffer_refusal ((l StackLayer) (b Buffer) (y (Option Nv12))) (list int)
+  (let (why (stack_source_refusal l (.bw b) (.bh b))
+        photo (match y ((None) false) ((Some n) true))
+        cols (match y ((None) false) ((Some n) (.cols n))))
+    (if (not (is_empty why)) why
+        (and cols (layer_scaled l)) "this display does not scale an nv12col buffer: its part must be as large as the layer"
+        (and cols (fine_filtered (.fine l))) "this display does not filter an nv12col buffer: it starts at -1 -1"
+        (and (layer_scaled l) (not photo)) "this display scales nv12 buffers alone: any other's part must be as large as the layer"
+        (not (and (scale_shown (part_64ths (.sw l) (.fw (.fine l))) (.w l)) (scale_shown (part_64ths (.sh l) (.fh (.fine l))) (.h l)))) "this display scales from 2/3 to twice a part's size"
+        (and (fine_filtered (.fine l)) (not photo)) "this display filters nv12 buffers alone: any other starts at -1 -1"
+        "")))
+
+; Whether layer l is shown at another size than its part's.
+(def layer_scaled ((l StackLayer)) bool
+  (or (or (not (eq (.sw l) (.w l))) (not (eq (.sh l) (.h l)))) (or (gt (.fw (.fine l)) 0) (gt (.fh (.fine l)) 0))))
+
+; A part's side in 64ths of a pixel: n pixels and more 64ths.
+(def part_64ths ((n int) (more int)) int (add (mul 64 n) more))
+
+; Whether src 64ths of a pixel are shown over dst pixels at 2/3 to twice
+; their size; dst is held to twice src, a buffer's side at most, before it
+; is multiplied.
+(def scale_shown ((src int) (dst int)) bool
+  (and (le dst (div src 32)) (ge (mul 192 dst) (mul 2 src))))
+
+; Layer l of buffer b, whose pixels are premultiplied if pm, onto acc, if
+; it is seen and any of it is on the screen w by h. A rounded buffer's
+; corners are its own, wherever a part of it is shown: its pixels there are
+; clear (corners.l0), and hide nothing.
+(def stack_layer_onto ((w int) (h int) (l StackLayer) (b Buffer) (pm bool) (acc (list Shot))) (list Shot)
+  (if (eq (.a l) 0)
+      acc
+      (let (solid (and (not pm) (eq (.a l) (full_opacity)))
+            all (Rect (.x l) (.y l) (.w l) (.h l))
+            cover (if (not solid) (nil Rect)
+                      (is_square (.cs b)) (cons all (nil Rect))
+                      (rects_within (layer_cover (sub (.x l) (.sx l)) (sub (.y l) (.sy l)) (.bw b) (.bh b) (.cs b)) all))
+            look (Look (if pm (BlendPremult) (is_square (.cs b)) (BlendOpaque) (BlendCoverage)) (.a l)))
+        (if (layer_scaled l) (stack_scaled_onto (rect_clip (Rect (.x l) (.y l) (.w l) (.h l)) (Rect 0 0 w h)) l b look cover acc)
+            (let ps (buffer_pieces w h (stack_part l b) (.x l) (.y l) 0 pm cover (mul 16 (.id l)) (nil Piece))
+              (if (is_empty ps)
+                  acc
+                  (match (head ps)
+                    ((Piece r addr pitch alpha key cov)
+                      (cons (Shot (head ps) look (crop_own (.w r) (.h r) (.fine l))) acc)))))))))
+
+; Layer l of photograph b, scaled, of which r is on the screen, with look
+; and cover, onto acc, unless r is empty: the piece of b's stand-in from
+; the first pixel it fetches.
+(def stack_scaled_onto ((r Rect) (l StackLayer) (b Buffer) (look Look) (cover (list Rect)) (acc (list Shot))) (list Shot)
+  (if (rect_empty r)
+      acc
+      (let (sx (Scale (part_64ths (.sw l) (.fw (.fine l))) (mul 64 (.w l)))
+            sy (Scale (part_64ths (.sh l) (.fh (.fine l))) (mul 64 (.h l)))
+            ex (edge_cut (.sx l) (max 0 (.fx (.fine l))) sx (sub (.x r) (.x l)) (.w r))
+            ey (edge_cut (.sy l) (max 0 (.fy (.fine l))) sy (sub (.y r) (.y l)) (.h r))
+            addr (add (.addr b) (mul 4 (add (mul (.first ey) (.sd b)) (.first ex)))))
+        (cons (Shot (Piece r addr (mul 4 (.sd b)) false (mul 16 (.id l)) cover) look
+                    (Crop (fine_filtered (.fine l)) (.f ex) (.f ey) (.n ex) (.n ey) sx sy))
+              acc))))
+
+; The part of buffer b that layer l shows, as a buffer of its own in the
+; same pages, its rows as far apart. A photograph's stand-in is cut the
+; same way, and where the cut starts says where in the photograph its
+; planes start (yuv.l0's yuv_origin).
+(def stack_part ((l StackLayer) (b Buffer)) Buffer
+  (match b
+    ((Buffer bw bh sd va n addr cs)
+      (Buffer (.sw l) (.sh l) sd va n (add addr (mul 4 (add (mul (.sy l) sd) (.sx l)))) cs))))
+
+; shots, the topmost first, without those wholly under the covers of those
+; above them, covered, the bottom first again onto acc; and if cut, those
+; mostly hidden cut to what shows (shot_cut).
+(def stack_seen ((shots (list Shot)) (covered (list Rect)) (cut bool) (yuv (Map int Nv12)) (acc (list Shot))) (list Shot)
+  (if (is_empty shots)
+      acc
+      (match (.piece (head shots))
+        ((Piece r addr pitch alpha key cover)
+          (let vis (rects_minus (cons r (nil Rect)) covered)
+            (if (is_empty vis)
+                (stack_seen (tail shots) covered cut yuv acc)
+                (stack_seen (tail shots) (append cover covered) cut yuv
+                  (if (and cut (shot_cut (head shots) vis (map_has yuv (piece_buffer key)))) (subshots_onto (head shots) vis 0 acc) (cons (head shots) acc)))))))))
+
+; Whether shot s, of which vis shows, is cut to it, as pieces.l0's
+; shown_pieces cuts a layer: one that hides something, at least half
+; hidden, in at most four rectangles; but none scaled or filtered, whose
+; pixels are made from their neighbours', and a photograph in one
+; rectangle alone, as each takes line buffer of its own, and a stack after
+; it might then have no room.
+(def shot_cut ((s Shot) (vis (list Rect)) (photo bool)) bool
+  (match (.piece s)
+    ((Piece r addr pitch alpha key cover)
+      (and (not (or (.filter (.crop s)) (crop_scaled (.crop s))))
+           (and (not (is_empty cover))
+                (and (le (length vis) (if photo 1 4)) (le (mul 2 (rects_area vis 0)) (rect_size r))))))))
+
+; Each of rs, within shot s, as a shot of its own onto acc, looking as s
+; does (pieces.l0's subpieces_onto).
+(def subshots_onto ((s Shot) (rs (list Rect)) (i int) (acc (list Shot))) (list Shot)
+  (if (is_empty rs)
+      acc
+      (let r (head rs)
+        (subshots_onto s (tail rs) (add i 1) (cons (Shot (subpiece (.piece s) r i) (.look s) (crop_own (.w r) (.h r) (fine_none))) acc)))))

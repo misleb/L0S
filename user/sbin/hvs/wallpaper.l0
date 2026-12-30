@@ -1,0 +1,83 @@
+; wallpaper.l0 -- the driver's first frame: the wallpaper, in pages
+; of the driver's own, shown alone as soon as the channel is the driver's,
+; and its bottom left corner's color as the background until a client asks
+; for one, so that where nothing is shown the desktop is not black. It
+; stays under a client's layers until one covers the screen, or a stack is
+; shown, which has its own ground; and is then given up. With no
+; /etc/wallpaper.qoi, as on a slideshow's card, the screen stays black.
+
+; The wallpaper drawn: its pages, where this process has them and how many,
+; where the IOMMU reaches each, and its bottom left pixel, 0xAARRGGBB.
+(data WallDrawn (WallDrawn (va int) (n int) (addrs (array int)) (px int)))
+
+; The driver with the wallpaper on the screen, or as it was, and that said,
+; if there is none or it cannot be shown.
+(def show_first_frame ((v Show)) Show
+  (let a (step (StageFull) "drawing the wallpaper")
+    (match (wall_drawn (.w v) (.h v) (scale_of (.w v) (.h v) (boot_args)))
+      ((None) v)
+      ((Some d) (show_wall_first v d)))))
+
+; Wallpaper d mapped in the aperture, as buffer wall_id, and shown alone
+; over its corner's color.
+(def show_wall_first ((v Show) (d WallDrawn)) Show
+  (match (show_placed v (.va d) (.n d) (.addrs d))
+    ((NoPlace v2)
+      (let (k (warn_as "hvs" "the wallpaper not shown: no room left in the IOMMU's aperture")
+            u (shm_unmap_count (.va d) (.n d)))
+        v2))
+    ((Placed v2 first)
+      (let (c (show_cleaned v2 (.va d) (.n d))
+            b (Buffer (.w v2) (.h v2) (.w v2) (.va d) (.n d) (aperture_address first) (square))
+            v3 (show_buffer_put v2 (wall_id) b (KindPlain))
+            v4 (show_bg_written (.bg v3 (show_bg_word (rgb_red (.px d)) (rgb_green (.px d)) (rgb_blue (.px d))))))
+        (match (show_screen_tried v4 -1 -1 (ScreenLayers (wall_under (nil Layer) true)))
+          ((Tried v5) v5)
+          ((TriedNo v5 why)
+            (let k (warn_as "hvs" (append "the wallpaper not shown: " why))
+              (show_wall_left v5))))))))
+
+; The wallpaper at scale s drawn into w by h pixels of new shared pages,
+; their region closed once drawn; or none, said once, if there is no file
+; or no memory for it.
+(def wall_drawn ((w int) (h int) (s int)) (Option WallDrawn)
+  (match (wallpaper_load s 100)
+    ((BgBad why) (wall_missing why))
+    ((BgOk bg)
+      (let n (pages_for (mul (mul w h) 4))
+        (match (shm_region n "the wallpaper")
+          ((NoShmRegion why) (wall_missing why))
+          ((ShmRegion va r)
+            (let (f (paint_background (Canvas r w h 0) bg)
+                  px (region_get32 r (mul (mul (sub h 1) w) 4))
+                  k (close_region r))
+              (match (page_addresses va n)
+                ((None) (let u (shm_unmap_count va n) (wall_missing "its pages are not DMA pages")))
+                ((Some addrs) (Some (WallDrawn va n addrs px)))))))))))
+
+; No wallpaper, for why: said once, and no fault, as a card may have none.
+(def wall_missing ((why (list int))) (Option WallDrawn)
+  (let k (info_as "hvs" (append "no wallpaper: " why)) ((None WallDrawn))))
+
+; layers ls from the client from: the wallpaper under them while it is
+; shown and none of them covers the screen.
+(def show_layers_asked ((v Show) (from int) (ls (list Layer))) (Served Show)
+  (let under (and (map_has (.bufs v) (wall_id)) (not (layers_cover ls (.bufs v) (.w v) (.h v))))
+    (show_screen_asked v from -1 (ScreenLayers (wall_under ls under)))))
+
+; Whether one of layers ls, a client's, covers a screen w by h whole,
+; square-cornered, so that nothing under it shows.
+(def layers_cover ((ls (list Layer)) (bufs (Map int Buffer)) (w int) (h int)) bool
+  (if (is_empty ls) false
+      (let l (head ls)
+        (match (if (eq (.id l) (wall_id)) ((None Buffer)) (map_get bufs (.id l)))
+          ((None) false)
+          ((Some b) (layer_covers (.x l) (.y l) (.bw b) (.bh b) (is_square (.cs b)) w h)))) true
+      (layers_cover (tail ls) bufs w h)))
+
+; The driver with the wallpaper dropped if the screen asked leaves it out,
+; and its pages given up once no list reads them.
+(def show_wall_left ((v Show)) Show
+  (match (map_get (.bufs v) (wall_id))
+    ((None) v)
+    ((Some b) (if (in_layers (show_layers v) (wall_id)) v (show_pages_left (show_buffer_out v (wall_id)) (.va b))))))

@@ -503,12 +503,13 @@ runs that the driver builds from the layers, so no guest code copies pixels.
   giving a buffer must be damaged, or GL mode shows the old pixels while
   2D mode, which reads the pages at every restack, hides the omission.
   Same look, same protocol; only copies, no blending.
-- **The Pi 5** (`user/sbin/hvs/`, a draft that has run nowhere): the
+- **The Pi 5** (`user/sbin/hvs/`): the
   same protocol served by the HVS's planes, each layer a plane fetched
   from the client's pages through the IOMMU, so `damage` is only a cache
   clean there. What every display driver reads from requests alike
   (`Layer`, `Corners`, `scale_of`, `info_reply`) is
-  `user/lib/proto/display_server.l0`. A screen is at most 16 planes, so
+  `user/lib/proto/display_server.l0`. A screen has 32
+  handles of line memory for its planes, a window taking one or more, so
   another layer per window costs more there than in 2D mode. A rounded
   layer is a plane with pixel alpha: every pixel a region canvas writes
   is opaque, 0xff in its fourth byte (`render.l0`'s `canvas_opaque`;

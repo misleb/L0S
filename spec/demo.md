@@ -282,7 +282,7 @@ Things to try:
      13       0    0   0.0  usb-hid       keyboard,pointer  waiting for a message on 3 ports
      14       1    1   2.0  sh            -             running
      15       1    0   0.0  font          font          waiting for a message on port 19
-     16       1    0   1.9  wm            compositor    waiting for a message on 3 ports
+     16       1    0   1.9  wm            compositor    waiting for a message on 4 ports
   ```
 
   CPU is the CPU a process is on, or last ran on: drivers passing

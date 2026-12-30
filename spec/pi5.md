@@ -110,8 +110,8 @@ sample show and what [a 4K monitor](slideshow.md#on-a-4k-monitor) needs) makes t
 the console, `rtc clock`, the network as the desktop starts it (`gem`,
 `rng200`, `inet dhcp` and `sshd`, the first two of whose `dev` lines
 the first stage has too),
-[`hvs-show`](display.md#photographs-hvs-show) in
-place of `hvs`, and `showoff` ([slideshow.md](slideshow.md)), which plays
+[`hvs`](display.md#photographs-stacks-and-clips), and `showoff` in place
+of `wm`, straight on it ([slideshow.md](slideshow.md)), which plays
 the show bundle in the folder `showoff` on a volume named `SHOW`, waited
 for up to 20 s. That can be the card's own FAT32 partition, named `SHOW`,
 with the folder beside the boot files; `tools/mkshow DIR` makes a sample
@@ -124,8 +124,8 @@ serves SSH, so a shell can be had from another machine by a key in
 USB keyboard or a remote alone, and once it ends `run showoff DIR` plays
 another. `PI5_ETC` goes with the other `pi5-` targets too, but
 `make release`, whose system volume is the desktop's. Its first stage,
-`pi5/etc`'s, has the same `dev` lines for `hvs-show` and `showoff`
-beside `hvs`'s, so a system volume whose `/etc/system` has
+`pi5/etc`'s, has the same `dev` lines for `hvs` and `showoff`, so a
+system volume whose `/etc/system` has
 [pi5/show/system](../pi5/show/system)'s lines in place of its own plays
 the show after a reboot, on the release's boot partition unchanged.
 Those lines are the system's preset `slideshow`, `/etc/startup/slideshow`
@@ -300,9 +300,9 @@ boot should check these, on the debug UART (`dmesg` repeats them):
 
 ## The HEVC decoder
 
-The BCM2712 has a decoder for H.265, apart from the VideoCore. `hvs-show`
+The BCM2712 has a decoder for H.265, apart from the VideoCore. `hvs`
 starts it as it comes up, on a D0 with ends of frame, and holds it for as
-long as it runs ([display.md](display.md#photographs-hvs-show)): it says
+long as it runs ([display.md](display.md#photographs-stacks-and-clips)): it says
 the decoder's clock's rate, or why it did not start, and on a board
 without one nothing. `/sbin/hevc-check` tries it by itself. What it needs of
 the board (`user/lib/media/hevc_hw.l0`):
@@ -337,7 +337,7 @@ make pi5-card PI5_ETC=pi5/show HEVC_CLIP=user/lib/media/testdata/hevc-pattern
 ```
 
 ```
-ps                                      # which pid hvs-show has
+ps                                      # which pid hvs has
 kill PID                                # ends it, as it holds the decoder
 run hevc-check                          # starts it, and says its clock's rate
 run hevc-check /etc/hevc/hevc-pattern   # decodes the clip, and compares each frame
@@ -350,7 +350,7 @@ share the fullest row wrote in each work buffer; the last lines say the
 most over all the frames, and how many were right.
 
 To see clips on the screen, build the card with no player and play them
-at the shell, `hvs-show` running:
+at the shell, `hvs` running:
 
 ```
 make pi5-card PI5_ETC=pi5/show PI5_NO=/bin/showoff HEVC_CLIP=user/lib/media/testdata/hevc-pattern
@@ -437,7 +437,7 @@ the board flashes it as it boots.
   with its clock at 910 MHz: the pattern clip, 136 by 96, and seven of a
   camera's, 608, 816, 1440 and 1920 by 1080, of 59 to 150 frames and up
   to 38 Mb/s. Every frame came out as `ffmpeg` decodes it, decoded a
-  frame at a time and compared. `hvs-show` has shown the same eight,
+  frame at a time and compared. `hvs` has shown the same eight,
   their samples then not compared.
 - **How large the decoder's work buffers must be is not known.** They are
   some 8 bytes for each pixel of the picture, which every clip tried so

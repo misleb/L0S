@@ -5,7 +5,7 @@ Track: Network · Status: active · Needs: 0071's libraries (met) · Spec: netwo
 ## Why
 
 A board's shell is on its serial line, or in a Terminal window on the
-desktop. A Pi 5 playing a slideshow has no desktop: `hvs-show` holds the
+desktop. A Pi 5 playing a slideshow has no desktop: `hvs` holds the
 screen and `showoff` the keyboard, so the serial line is the only way in.
 Changing what it starts (`startup`, [boot.md](../spec/boot.md#changing-what-starts)),
 reading `dmesg` or playing another show then needs a UART cable. With

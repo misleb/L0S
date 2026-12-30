@@ -45,3 +45,7 @@ To be written with the steps.
   what they leave out of GNOME's.
 - 2026-11-06: `hvs` serves `capture`, from the plan `virtio-gpu` uses,
   moved to `display_server.l0`; untried on a board.
+- 2026-12-29: once `wm` draws by a stack (0007) on the one Pi 5 driver
+  (0079), the dimming outside the area is four layers of a black buffer
+  at half opacity round it, with no second copy of the screen; on QEMU,
+  which blends small strips alone (0009), it is still a darkened copy.

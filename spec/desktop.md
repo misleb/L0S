@@ -32,6 +32,7 @@ The display protocol, and what virtio-gpu does for the compositor, are in [displ
 | `hello` | `compositor scale S`, so the client learns `wm`'s pid, to share with, and the scale to make its buffer at: S times W×H. Every other number, a window's size, place and damage, its top row, and the pointer, is the desktop's pixels |
 | `window W H VA PORT TITLE` | a window of W×H pixels, its buffer at VA in `wm`, shared there with `shm_share`. It opens in front, cascading from 40, 40. Keys typed while it is in front, the pointer in it, and the notices below go to PORT, each a window notice naming ID. A client may open any number of windows, `window` or `csd`, and give each the same PORT, as a GTK app keeps its windows on one connection: the notices tell them apart. The reply is `window ID` |
 | `csd W H VA PORT TITLE` | a window as `window` makes one, but one its client decorates, as GNOME's own apps do: `wm` draws no title bar or frame for it, all of it is the client's content, its four corners rounded to 12, and the border round it, its top's too, resizes it. The reply is `window ID` |
+| `fullscreen PORT TITLE` | the whole screen the client's, until it asks `close` or exits: see "A full-screen window" below. The reply is `fullscreen ID P`, P the port that serves the client the display protocol. Refused while there is one (`another window is full screen`) |
 | `move ID` | the window dragged with the pointer from where it is, held where the pointer holds it, until the button is up: what a client that draws its own header bar asks as it is pressed, xdg_toplevel's move. Only while the left button is down after a press in that window, and nothing else is dragged (`not pressed`); only the window's client may ask |
 | `damage ID X Y W H ...` | each rectangle of the window changed, ID X Y W H again for each, given to the display in one `damage` and shown together |
 | `top ID T` | the window's rows read from its buffer's row T on, as a ring: how a client scrolls |
@@ -55,6 +56,53 @@ The display protocol, and what virtio-gpu does for the compositor, are in [displ
 | `grab CODE PORT` | the key of Linux code CODE (0 to 767), pressed, released and repeated, sent to PORT as the keyboard's driver sent it, before anything else sees it: whatever window is in front, and while the launcher, the status menu or a screenshot's area is shown. Its client keeps it until it exits, which `wm` watches; grabbing it again moves it to another PORT; refused while another client has it. What `speech`'s key to talk is ([speech.md](speech.md#the-speech-service)) |
 | `paste X Y W H VA` | the buffer at VA in `wm`, shared there with `shm_share`, W×H of the desktop's pixels (S times each way in the screen's), ARGB words row after row, not premultiplied, drawn over the desktop at X, Y by each pixel's alpha (`ui_mix`, to a percent), what falls off the screen left out; the desktop damaged where it is, and the buffer given up. W×H must fit the screen |
 | `capture X Y W H VA` | what the screen shows in X Y W H, the desktop's pixels, copied by the display ([display.md](display.md)) into the buffer at VA in `wm`, shared there with `shm_share`, W×H times the scale each way of the screen's pixels, a window's buffer's words row after row: the windows, the bar and the desktop as they show, without the pointer; the buffer given up after. Refused for a rectangle off the screen. What `snip` asks |
+
+**A full-screen window** (`wm`'s `fullscreen.l0` and `relay.l0`) has no
+buffer of `wm`'s and no title bar, and nothing is over it, the top bar
+included. Its client shows what it likes through the port `fullscreen`
+gave, by the display protocol ([display.md](display.md)), as if it had
+the display to itself, in the screen's own pixels (`display_at_port`,
+`display_at_scale d 1`). `wm` passes each request on and each notice
+back:
+
+- a buffer's ID is raised by 500,000 on the way, past `wm`'s own, so one
+  of 500,000 or more is refused, and an error's words name the raised one;
+- pages shared with `wm` are shared on with the driver, and `wm` keeps
+  only the first page of each run;
+- `cursor`, `move`, `shape` and `capture` are refused, and `info` does
+  not say `cursor`; any request from another process is refused;
+- a client reads a request's notices after its reply, where the driver's
+  own client finds them there before it.
+
+The screen is black until the client's first, the display's `background`
+made black where it serves one, and the pointer is hidden.
+Every key no client has grabbed goes to PORT as a window notice, the
+launcher's and the status menu's too if one was open, but F11, which is
+`wm`'s: it asks the client to close, as `dismiss ID` does, and kills it
+2 s later if it is still there. The pointer's place is kept, and nothing
+is told of it.
+
+The desktop goes on beneath. Other clients' requests are answered as
+ever, `capture` refused, and their windows opened, painted and closed,
+but nothing that would change the screen reaches the driver
+(`display.l0`'s muted display): only buffers given, shaped and forgotten
+do. A buffer a window gives up is released to its client at once, and a
+client waiting for a frame is told one once a second. When the window is
+gone every buffer of the desktop's is damaged whole, its layers are asked
+over the wallpaper's corner's color, and then the client's buffers are forgotten, the pointer
+shown where it now is, and the front window told it has the focus again.
+
+On a Pi 5 at 3840×2160 passing a request on costs about 40 us: `info`
+takes 90 us through `wm` and 51 straight, a `damage` of 64×64 188 and
+149, and a `layers` of the whole screen 81 and 42, the medians of 200
+each (`run testcard time`).
+
+`run windows` lists it first, as `front`, at 0 0 with the desktop's size,
+and no `buffer`; every other window is then `-`. `run testcard` is one:
+color bars, Space turning them round, Esc closing it; and `showoff`
+([slideshow.md](slideshow.md#from-the-desktop)) is another. For a launch
+it is the window of its client, and of the app that started its client,
+as Slideshow starts `showoff`.
 
 `wm`'s own buffers are the desktop (the wallpaper, and what `draw`
 draws), buffer 0; the pointers, its cursor set, each made once at start
@@ -555,6 +603,11 @@ than a 1280×800 one's, so the 64-entry control queue has less to spare
   whatever it is doing. The pointer has
   one button that does anything, the left: `wm` passes the others on to
   the window under the pointer, and the toolkit drops them.
+- **A full-screen window is one at a time**, has no pointer, and cannot
+  be switched away from but by ending it: there is no key that leaves it
+  open behind the desktop. Slideshow's is the one an app in the
+  launcher opens ([slideshow.md](slideshow.md#from-the-desktop)). It has run on QEMU's 2D screen and on a Pi 5,
+  not on the GL device.
 - **The status menu has a screenshot button, settings that do nothing
   yet, power, and the default output's volume**, and nothing more of
   GNOME's quick settings: no toggles, no other device's volume, no

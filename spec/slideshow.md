@@ -7,13 +7,14 @@ them. The show is a folder on a volume, a **show bundle**, as ShowOff, an
 app for the Mac, writes one: its photographs are already fitted to the
 screen, and stored as raw pixels, so nothing is decoded or scaled here.
 
-It is a command, not an app of the desktop. It has no window, and is the
-display driver's one client, so it runs in place of `wm`, never beside
-it. A Raspberry Pi 5 is where to see it, over `hvs-show`:
+From the desktop it is played by the app
+[Slideshow](#from-the-desktop), in a full-screen window of `wm`'s. With no
+`wm` running it is the display driver's one client: a board that boots
+into a show has no desktop. That is where to see all it does, on a
+Raspberry Pi 5 over `hvs`:
 [On a Raspberry Pi 5](#on-a-raspberry-pi-5) makes a card that plays the
 sample show. `make showoff` boots the same show on QEMU, which shows its
-photographs alone, by cuts ([On QEMU](#on-qemu)). The desktop's inittabs do
-not start it.
+photographs alone, by cuts ([On QEMU](#on-qemu)).
 
 ## The bundle
 
@@ -286,12 +287,13 @@ notices, and no byte is written to one that is not the player's.
 | Enter | next | play | choose |
 | Space, a remote's OK or Play/Pause | pause, and go on | OK, Play/Pause: play | OK: choose |
 | Esc, a remote's Back | the slideshows screen, if it opened the show (so does a remote's Home), or the menu | the menu | close it |
-| Q | end | end | end |
+| Q, or F11 from the desktop | end | end | end |
 
 The serial line takes the same as words, a line each: `next`, `prev`,
 `pause`, `quit`, `up`, `down`, `left`, `right`, `enter`, `esc`. The menu
 is Back to Raspberry Pi OS, which asks the Pi's firmware to boot its
-other system once and restarts, Restart, and Power off. Where the driver
+other system once and restarts, or, from the desktop, Back to the
+Desktop, which ends the player; Restart; and Power off. Where the driver
 serves no `stack` there is no menu, and Esc ends the player.
 
 What it does it says on standard output, each line beginning `PLAYER `:
@@ -314,7 +316,7 @@ those missed, reckoned at 60 a second, and
 ### Clips played
 
 A clip plays where the driver lists `clip`, `yuv`, `stack`, `alpha` and
-`stackdone`, as `hvs-show` does on a Pi 5 whose decoder came up. Elsewhere
+`stackdone`, as `hvs` does on a Pi 5 whose decoder came up. Elsewhere
 its slide is its still picture. A slide that pans plays none.
 
 - **Read ahead**, as its slide's photograph is: its record whole, then its
@@ -409,7 +411,7 @@ monitor it needs `hdmi=boot` too ([below](#on-a-4k-monitor)).
 If the screen stays black, the serial line has the shell, and `dmesg`
 there says what each driver found. Fades, captions, pans, zooms, clips and
 the slideshows screen need the D0 stepping of the board's chip
-([display.md](display.md#photographs-hvs-show)).
+([display.md](display.md#photographs-stacks-and-clips)).
 [pi5.md](pi5.md#a-card-that-plays-a-slideshow) says what else the card
 starts.
 
@@ -437,6 +439,24 @@ plays; the player's line says `the show is for 1920x1080, the screen is
   `mkshow` makes only 1920×1080. This has not been tried on a board
   ([Limits](#limits)).
 
+### From the desktop
+
+`showoff` looks for `compositor` as it starts, and where it is there asks
+it for a full-screen window ([desktop.md](desktop.md)),
+whose port serves the display protocol; its keys are then the window's,
+and a close asked of it, as F11 does, is Q. Otherwise it waits for the
+display's driver and asks `keyboard` for its keys. `stage.l0` is that
+choice, and all else is the same on either. At its end the window is
+closed, and the desktop is back. With another window full screen it ends
+at once, saying so.
+
+**Slideshow** ([user/apps/slideshow](../user/apps/slideshow/slideshow.l0),
+`run open Slideshow`) is the app that starts it, with no word to type: it
+plays the first show it finds on the mounted volumes, a volume having one
+where `showoff/catalog.json` is a file on it, as `showoff /Volumes/LABEL/showoff serial=no`. It opens a window of its
+own only to say that no volume has a show, that the player could not be
+started, or that it failed, and what to type in Terminal to see why.
+
 ### On QEMU
 
 `make showoff` boots the player on a screen of 1920×1080, in place of the
@@ -451,6 +471,14 @@ a change to the player with no board, not for seeing a show.
 - **On QEMU slides are cut**, with no captions, pans, slideshows screen or
   menu, and on black whatever `background` says: `virtio-gpu` lists none
   of the abilities they need.
+- **From a Pi 5's desktop** a show at 3840×2160 has played whole by the
+  player's own report: fades, a push, a pan, a zoom, and clips of
+  1920×1080 at 30 frames a second, no frame missed, System Monitor open
+  behind it or not, and as smoothly as straight on `hvs` with no `wm`;
+  and its menu's Back to the Desktop was seen to work. No emulator shows
+  any of it, so no test but a board's sees a change break it.
+- **Slideshow plays one volume's show**, the first it finds, and offers no
+  other's. It says that a player failed, not why.
 - **A zoom past 2/3 or twice a photograph's size is left out**: the slide
   shows its fitted photograph, still.
 - **A zoom moves by whole pixels of the photograph** where the driver does
@@ -489,8 +517,7 @@ a change to the player with no board, not for seeing a show.
   after it is not read ahead meanwhile.
 - **One size of screen.** A show for another size than the display's mode
   is refused, not scaled ([On a 4K monitor](#on-a-4k-monitor)).
-- **No show has been played at 3840×2160 on a board**, nor one with
-  `hdmi=boot` on a 4K monitor: `hvs-show` has been seen on one Pi 5 alone,
-  at 1920×1080.
+- **No show has been played with `hdmi=boot` on a 4K monitor**, and all
+  of this has been seen on one Pi 5 alone.
 - **Nothing tells of a volume mounted**, so the folder is looked for every
   100 ms.

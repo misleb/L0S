@@ -193,7 +193,8 @@ These boot with QEMU's monitor and QMP on Unix sockets and check pixels of a
 `screendump`. Each can be run alone from the top of the project once its
 image exists: `make vt-initramfs` for `vt.sh` (the demo, with
 `tests/vt/etc/system`'s two Terminals over its own), and
-`make screen-initramfs` for `gpu-screen.sh`, `keyboard.sh`, `widgets.sh`,
+`make screen-initramfs` for `gpu-screen.sh`, `keyboard.sh`, `fullscreen.sh`
+(a full-screen window, the pointer read from QEMU's trace), `widgets.sh`,
 `resize.sh` (drags the gallery's edges and corner with the tablet),
 `procmon.sh` and `launcher.sh` (the demo without the terminals,
 `tests/screen/etc`; `launcher.sh` clicks Applications, checks the
@@ -201,6 +202,8 @@ launcher's page and Terminal's icon, closes it by Esc and by a click,
 and starts Terminal from it, the top bar then naming it), and
 `make disks-initramfs` for `disks.sh`, `disks-create.sh`, `files.sh`,
 `launch.sh` (apps launched while they run, and `run open`),
+`slideshow.sh` (the sample show, `build/showoff.img`, played by the app
+Slideshow over the desktop at 1920×1080),
 `responsive.sh` (a hover answered at once, timed over QMP and monitor
 connections kept open, as QEMU's sockets take one client at a time) and
 `partitions.sh` (that with the clock and the disk's driver and file

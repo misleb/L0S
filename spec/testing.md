@@ -10,7 +10,7 @@ one, a directory and a missing file, and a path out of the release,
 `..` encoded, refused), and refusing to listen on `0.0.0.0` or to start without `ANTHROPIC_API_KEY`. Last, it says how many tests passed and failed, of how many files |
 | `make preview APP=NAME` | Not a test: an app's scenes, its `preview.l0`, painted on this host as the board paints its window ([toolkit.md](toolkit.md#previewing-on-the-host)), into `build/preview/NAME/SCENE.png`, in seconds. `make test` covers the parts: `png_test.l0` pins PNGs byte for byte against Python's `zlib`, and `preview_test.l0` paints with the build's strikes and icons, which it makes first; `make check` checks each app's `preview.l0` with its sources |
 | `make test-virt` | `l0 test --target virt`, twice, on a board of one CPU and then of `VIRT_CPUS` (4), after `make test-virt-heap`, which runs `test_heap_runs_low` alone on a kernel heap of 96 MB, too small to record the pool, which is refused pages rather than stopping: the kernel booted on the board, once per test, from initramfses built in L0 (`kernel/asm.l0`) holding hand-assembled threads, each an ELF of its code and a bss up to `0xC0400000`. Covers exit, demand paging, faults, bad buffers, files, devices, DMA, shared memory, terminals, IPC, receiving on a set of ports (the oldest message across them first, a waiter woken by a send to any of them, `proc_info`'s state and count, and every refusal: a port not the caller's, none or more than 32, a part of a u32, a bad buffer, no set, too little room), names let go (free again at once, found no more, refused for another's, one not registered, a bad name, and freed by their owner's exit), how the CPUs are used (`cpu_usage`'s records, the system's and a process's, a spinner's time growing, on CPU 0 alone and on a CPU from 1 to 3 when there are several, and refusals) and the names listed (`name_list`'s whole records, from an index, and refusals), spawn and wait, preemption, deadlock, freed memory and spaces, heap pages released, device regions unmapped and their pages given again by unregion, code shared between processes of the same bytes and freed with the last, shared pages given up and taken back, mounts with their UUIDs and the file calls a volume's server answers, its request, its answer, and its going, file windows (the server's notice from pid 0 naming the client and its pages, made once a client, given back by `shm_unmap`, an open refused when the server has no device pages left, a write's bytes found in the window and a read's taken from it, and a window given up early that writes go back to messages for), the boot arguments, a volume made `/` and the initramfs given up, programs started from images, ELF images (`asm.l0`'s `elf_image`) mapped by their segments' flags, a bss past 4 MB, and images refused for another CPU or bad headers, and the fuzz tests |
-| `make e2e` | real L0 processes under the real kernel (`tests/e2e.sh`), then the screen (`tests/gpu-screen.sh`), a 4K screen drawn at scale 2 (`tests/hidpi.sh`), the keyboard (`tests/keyboard.sh`), a USB keyboard typing, a key held there repeating, and a USB mouse clicking the launcher open, then on a second board QEMU's USB tablet doing the same, through `pcie`, `xhci` and one `usb-hid` (`tests/usb.sh`), the windows, their terminals and shells (`tests/vt.sh`), the toolkit's gallery, its changes painted in the buffer not shown and paced by frames (`tests/widgets.sh`), its windows resized by dragging their edges (`tests/resize.sh`), the process monitor (`tests/procmon.sh`), Fonts, proportional and monospaced text read from the screen (`tests/fontview.sh`), Disks (`tests/disks.sh`), the Installer installing from the proxy (`tests/installer.sh`), a partition and a volume made with Disks (`tests/disks-create.sh`), Files, in a window that draws its own header bars and is dragged by them, a long line of a file scrolled across, making, renaming and deleting files and relabelling a volume, and a second window of its own that goes its own way (`tests/files.sh`), apps launched while they run, Files opening a window more and Disks coming forward from behind Terminal, `open files /Volumes`, and Terminal launched again opening a second window of its one `vt`, with no open left unanswered (`tests/launch.sh`), a window answering the pointer at once, Fonts' Back lit under it with a face's page open and Files' menu button as Files lists a folder of 400 files on a volume, each within 250 ms of the move, screendumps and all (`tests/responsive.sh`), and partitions made and volumes made on them, by UUID (`tests/partitions.sh`), a volume of 64 GB made, written and read again after a reboot (`tests/big-volume.sh`), FAT32 checked by the host's own tools both ways, what L0S makes and writes and a volume the host made on an MBR (`tests/fat.sh`), and the launcher, opened and closed, starting Terminal, which the top bar then names (`tests/launcher.sh`), the status menu, opened, closed, its power open, restarting and shutting the board down (`tests/status-menu.sh`), its volume slider setting the USB speaker's volume and a screenshot's area chosen and saved, and `snip` from the shell, both PNGs the screen's pixels as the host reads them off a FAT32 volume (`tests/screenshot.sh`), and an app installed on a system volume showing in it (`tests/launcher-install.sh`), and To Do, a task typed, added, done and cleared (`tests/todo.sh`), and Agent showing a build's preview as the stand-in builds an app (`tests/agent.sh`), the slideshow player in place of the desktop, playing its sample show (`tests/showoff.sh`), and the SD card's driver in each of its modes (`tests/sdhci.sh`). The cases, then the screen tests (`tests/screens.sh`), boot `E2E_JOBS` at once, half this machine's CPUs unless set: about 4 minutes on 8, where one at a time took 15 |
+| `make e2e` | real L0 processes under the real kernel (`tests/e2e.sh`), then the screen (`tests/gpu-screen.sh`), a 4K screen drawn at scale 2 (`tests/hidpi.sh`), the keyboard (`tests/keyboard.sh`), a USB keyboard typing, a key held there repeating, and a USB mouse clicking the launcher open, then on a second board QEMU's USB tablet doing the same, through `pcie`, `xhci` and one `usb-hid` (`tests/usb.sh`), the windows, their terminals and shells (`tests/vt.sh`), the toolkit's gallery, its changes painted in the buffer not shown and paced by frames (`tests/widgets.sh`), a full-screen window opened, closed, ended and killed, the desktop back each time (`tests/fullscreen.sh`), Slideshow playing the sample show over the desktop, left by Esc and F11 and killed (`tests/slideshow.sh`), windows resized by dragging their edges (`tests/resize.sh`), the process monitor (`tests/procmon.sh`), Fonts, proportional and monospaced text read from the screen (`tests/fontview.sh`), Disks (`tests/disks.sh`), the Installer installing from the proxy (`tests/installer.sh`), a partition and a volume made with Disks (`tests/disks-create.sh`), Files, in a window that draws its own header bars and is dragged by them, a long line of a file scrolled across, making, renaming and deleting files and relabelling a volume, and a second window of its own that goes its own way (`tests/files.sh`), apps launched while they run, Files opening a window more and Disks coming forward from behind Terminal, `open files /Volumes`, and Terminal launched again opening a second window of its one `vt`, with no open left unanswered (`tests/launch.sh`), a window answering the pointer at once, Fonts' Back lit under it with a face's page open and Files' menu button as Files lists a folder of 400 files on a volume, each within 250 ms of the move, screendumps and all (`tests/responsive.sh`), and partitions made and volumes made on them, by UUID (`tests/partitions.sh`), a volume of 64 GB made, written and read again after a reboot (`tests/big-volume.sh`), FAT32 checked by the host's own tools both ways, what L0S makes and writes and a volume the host made on an MBR (`tests/fat.sh`), and the launcher, opened and closed, starting Terminal, which the top bar then names (`tests/launcher.sh`), the status menu, opened, closed, its power open, restarting and shutting the board down (`tests/status-menu.sh`), its volume slider setting the USB speaker's volume and a screenshot's area chosen and saved, and `snip` from the shell, both PNGs the screen's pixels as the host reads them off a FAT32 volume (`tests/screenshot.sh`), and an app installed on a system volume showing in it (`tests/launcher-install.sh`), and To Do, a task typed, added, done and cleared (`tests/todo.sh`), and Agent showing a build's preview as the stand-in builds an app (`tests/agent.sh`), the slideshow player in place of the desktop, playing its sample show (`tests/showoff.sh`), and the SD card's driver in each of its modes (`tests/sdhci.sh`). The cases, then the screen tests (`tests/screens.sh`), boot `E2E_JOBS` at once, half this machine's CPUs unless set: about 4 minutes on 8, where one at a time took 15 |
 
 `make check` and `make test` run each check and each test file as a
 target of its own, `build/check/FILE.ok` or `build/test/FILE.ok`, made once
@@ -635,8 +635,8 @@ line, which is refused the device, `virtio-blk_nodisk` the disk's driver
 on a board with no disk, `fs_nodisk` the file server there,
 `virtio-net_nocard` the network's driver on a board with no card, and
 `inet_nocard` the stack with no driver, `virtio-rng_nodev` the
-entropy device's driver on a board with none, `hvs_nohvs` and
-`hvs-show_nohvs` the Pi 5's display drivers on a board with no HVS,
+entropy device's driver on a board with none, `hvs_nohvs` the Pi 5's
+display driver on a board with no HVS,
 `hevc-check_nodev` its HEVC decoder's check on a board with none, and `gem_norp1` its network
 driver on a board with no RP1, none of which is a failure.
 `playclip_noclips` asks `virtio-gpu` for a clip, which it does not play:
@@ -723,6 +723,16 @@ wrong with it; and that after five slides it says `PLAYER result: PASS`
 and the board stops with status 0. `make showoff` is the same in QEMU's
 window, going round until Q, and no test.
 
+[tests/slideshow.sh](../tests/slideshow.sh) plays the same show from the
+desktop, on the disks initramfs at 1920×1080: a click on Slideshow in the
+launcher shows slide 1 over the whole screen, and `run windows` lists the
+show in front; Right goes on to slide 2; Esc ends it, a pass with every
+buffer given back, and every pixel under the top bar is as it was. Three
+times more F11 closes it, the same each time, and `ps` lists nothing it
+left. A player killed gives the desktop back, and Slideshow's window says
+it failed; and with the volume unmounted its window comes with no player
+started. The menu cannot be drawn on this display, so none of it is seen.
+
 virtio-gpu plays no clips, so the player's are tested on the host.
 `films_test.l0` plays whole shows of the player's own state, clock and
 scenes against the clips a driver keeps, the real `hevc_clip.l0`, with a
@@ -737,7 +747,7 @@ no frame before one already shown and none that moves as it is faded from,
 and go on. `clipplay_test.l0` pins
 which frame is due and which picture is shown for it.
 
-The Pi 5's driver that shows photographs and clips, `hvs-show`, which no emulator
+The Pi 5's display driver, `hvs`, which no emulator
 runs, is driven whole on the host by its `bench_test.l0`: a **bench**
 stands in for the hardware, saying whether the channel takes each list and
 when, so requests, ends of frame, alarms and clients' exits go in, and the
@@ -749,7 +759,18 @@ fade, a push, a caption, a pan and a zoom as stacks, a zoom cut by the
 screen's edge and two fading, by whole pixels and by 64ths, and the numbered ones' tickets, told at the end of the right frame; and 500 runs of 20 to 59
 random steps, cuts and stacks, check that no two lists the channel may
 read share line memory, by a rule written apart from the planner's, but
-for the one case [display.md's Limits](display.md#limits) names.
+for the one case [display.md's Limits](display.md#limits) names. The
+desktop's requests go through it too: the pointer over layers, a stack and
+a clip, 600 moves at random over the fullest stack that leaves it room,
+none refused; corners, but not the pixels cut, and `capture`'s refusals,
+but not a copy, as the bench has no pages; and the wallpaper, from its
+first frame until its pages are given up.
+
+`lists_test.l0` pins a handful of everyday screens' whole lists, word for
+word, on both of the HVS's layouts. `fitted_test.l0` pins what is left out
+of a screen that does not fit, and a hash of the plans of 1,800 screens at
+random of 1 to 40 layers, at 1920×1080 and 3840×2160, most with a pointer,
+each planned beside the one before it, 367 of them with pieces left out.
 
 Its clips are driven the same way by `clips_test.l0`, with a second bench
 (`clip_decoder.l0`'s `ClipBench`) in the place of the decoder, of the
@@ -828,6 +849,24 @@ terminal under its header bar. Then:
   started;
 - a click on that one's close button: `run windows` shows no window, and
   `ps` shows neither its `vt` nor its tab's shell, which it ended.
+
+[tests/fullscreen.sh](../tests/fullscreen.sh) boots the screen initramfs
+and runs `testcard`, a full-screen window, from the serial shell. The
+pointer is not in a screendump, so it is read from QEMU's trace of
+`UPDATE_CURSOR` (`tools/qemu-boot.sh`'s `QEMU_TRACE`):
+- the bars over the whole screen, the top bar's rows too; the pointer
+  hidden, and still so after the tablet moves; `run windows` listing the
+  card first, in front; and a second one refused;
+- Space on the keyboard shows its other buffer, and Esc closes it: the
+  card was told frames and a release, every pixel of the screen is as it
+  was before, and the pointer is back;
+- with System Monitor behind it, the monitor's count of frames goes up; a
+  rectangle drawn on the desktop is not on the screen until `q` ends the
+  card, and then is;
+- F11 closes one that heeds a close, and ends `testcard hang`, which does
+  not; and one killed from the shell gives the desktop back too;
+- `testcard time` times requests through `wm` and straight, its numbers
+  shown and not judged.
 
 [tests/widgets.sh](../tests/widgets.sh) boots the screen initramfs, types
 `run widgets &`, and learns where the gallery's window is from

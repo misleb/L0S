@@ -1,9 +1,8 @@
 ; pieces.l0 -- the screen as HVS planes: each layer over its buffer cut
 ; into the pieces the HVS fetches row by row from one run of addresses,
 ; those on the screen, less those hidden whole, and the pointer on top;
-; then each given its UPM, kept from the list shown where the plane is
-; still there and as wide, or the screen refused as more than the UPM can
-; hold beside the list shown. Purely.
+; and what of the HVS's line memory, the UPM, is free beside what is
+; taken, for units.l0, which gives each piece its own. Purely.
 
 ; A buffer a client shared: its width and height in pixels; its stride,
 ; how many pixels apart its rows are; where this process sees its pages,
@@ -33,11 +32,7 @@
 
 ; The pieces of a screen w by h: its layers, bottom first, then the
 ; pointer, each less what lies off the screen, and without those the
-; layers above hide.
-(def screen_pieces ((w int) (h int) (ls (list Layer)) (bufs (Map int Buffer)) (cur Cursor)) (list Piece)
-  (screen_pieces_cut w h ls bufs cur (cut_for w)))
-
-; The same, cut to what shows of them as cut says (shown_pieces).
+; layers above hide, cut to what shows of them as cut says (shown_pieces).
 (def screen_pieces_cut ((w int) (h int) (ls (list Layer)) (bufs (Map int Buffer)) (cur Cursor) (cut bool)) (list Piece)
   (shown_pieces (cursor_pieces w h bufs cur (layers_pieces w h ls bufs (nil Piece))) (nil Rect) cut (nil Piece)))
 
@@ -171,104 +166,14 @@
 ; 2560 or more, where a line's fetching, not the handles, runs out first.
 (def cut_for ((w int)) bool (ge w 2560))
 
-; --------------------------------------------------------------- planes
+; ---------------------------------------------------------- line memory
 
 ; A plane's UPM: the key of the piece it is, its first unit, how many
 ; units, and its handle.
 (data Alloc (Alloc int int int int))
 
-; The screen's planes and their UPM, or why it cannot be one list.
-(data Planned (Planned (list Plane) (list Alloc)) (Unplannable (list int)))
-
 ; The UPM given one plane, or why there is none.
 (data Got (Got Alloc) (NoUnits) (NoHandle))
-
-; Each piece a plane, with UPM that the planes of the list shown, whose
-; UPM is shown, are not fetching with: as vc6_plane_allocate_upm keeps
-; it, a piece still there as wide keeps its plane's units and handle,
-; and any other takes units and a handle that neither the list shown
-; nor the planes before it in this one use, the lowest free, out of all
-; the UPM. So the list shown and the one written may share it whole,
-; where a list once had only half. A piece new to the list may also take
-; over the units and handle of one of the list shown's that this list has
-; none of, if as many: a window's buffer swapped for its other, as each
-; present of a paced window does, whose id, and so key, is new each time,
-; as Linux keeps a plane's UPM over a page flip (roadmap 0038).
-(def pieces_planes ((pieces (list Piece)) (shown (list Alloc))) Planned
-  (planes_from pieces shown (allocs_vacated shown pieces (nil Alloc)) (nil Alloc) (nil Plane)))
-
-; Those of shown that no piece of pieces is keyed as, onto acc.
-(def allocs_vacated ((shown (list Alloc)) (pieces (list Piece)) (acc (list Alloc))) (list Alloc)
-  (if (is_empty shown)
-      acc
-      (match (head shown)
-        ((Alloc k u n hd)
-          (allocs_vacated (tail shown) pieces (if (pieces_keyed pieces k) acc (cons (head shown) acc)))))))
-
-; Whether any of pieces is keyed key.
-(def pieces_keyed ((pieces (list Piece)) (key int)) bool
-  (if (is_empty pieces)
-      false
-      (match (head pieces) ((Piece r addr pitch alpha k cover) (if (eq k key) true (pieces_keyed (tail pieces) key))))))
-
-; The rest of pieces as planes after the reversed acc, taken the UPM
-; given those, vacated the list shown's UPM this list keys none of.
-(def planes_from ((pieces (list Piece)) (shown (list Alloc)) (vacated (list Alloc)) (taken (list Alloc)) (acc (list Plane))) Planned
-  (if (is_empty pieces)
-      (Planned (rev acc) (rev taken))
-      (match (head pieces)
-        ((Piece r addr pitch alpha key cover)
-          (match r
-            ((Rect x y pw ph)
-              (match (upm_got key (upm_for (mul 4 pw)) shown vacated taken)
-                ((NoHandle) (Unplannable "the screen has too many layers for the HVS"))
-                ((NoUnits) (Unplannable "the screen's layers are too wide for the HVS's line memory"))
-                ((Got a)
-                  (match a
-                    ((Alloc k u n hd)
-                      (planes_from (tail pieces) shown vacated (cons a taken)
-                        (cons (Plane x y pw ph addr pitch u hd alpha) acc))))))))))))
-
-; The UPM for the piece keyed key needing need units: what the list shown
-; gave it, if as many and its handle not yet taken again; else the
-; lowest units and handle free of both lists.
-(def upm_got ((key int) (need int) (shown (list Alloc)) (vacated (list Alloc)) (taken (list Alloc))) Got
-  (match (upm_kept key need shown taken)
-    ((Some a) (Got a))
-    ((None)
-      (match (upm_taken_over need vacated taken)
-        ((Some a) (match a ((Alloc k u n hd) (Got (Alloc key u n hd)))))
-        ((None)
-          (let u (upm_free_at 0 need shown taken)
-            (if (gt (add u need) (upm_units))
-                (NoUnits)
-                (let hd (handle_free_at 0 shown taken)
-                  (if (ge hd (upm_handles)) (NoHandle) (Got (Alloc key u need hd)))))))))))
-
-; The first of vacated of need units, exactly, whose handle taken does
-; not use: what a new piece of that width takes over.
-(def upm_taken_over ((need int) (vacated (list Alloc)) (taken (list Alloc))) (Option Alloc)
-  (if (is_empty vacated)
-      ((None Alloc))
-      (match (head vacated)
-        ((Alloc k u n hd)
-          (if (and (eq n need) (not (handle_used hd taken)))
-              (Some (head vacated))
-              (upm_taken_over need (tail vacated) taken))))))
-
-; The first of as keyed key of need units, exactly, whose handle taken
-; does not use. Exactly: on a Pi 5, keeping a handle's units for a plane
-; of another width, wider ones kept for one narrowed, blanked the whole
-; screen now and then (roadmap 0038's Log), as if the HVS held a
-; handle's size from frame to frame.
-(def upm_kept ((key int) (need int) (as (list Alloc)) (taken (list Alloc))) (Option Alloc)
-  (if (is_empty as)
-      ((None Alloc))
-      (match (head as)
-        ((Alloc k u n hd)
-          (if (and (eq k key) (and (eq n need) (not (handle_used hd taken))))
-              (Some (head as))
-              (upm_kept key need (tail as) taken))))))
 
 ; The lowest unit from u on where need units overlap no allocation of
 ; shown or taken; past the UPM's end if none fits.
@@ -302,109 +207,6 @@
   (if (is_empty as)
       false
       (match (head as) ((Alloc k u n h) (if (eq h hd) true (handle_used hd (tail as)))))))
-
-; The screen w by h as planes beside the list shown, whose UPM is
-; shown: its pieces, then their planes. If its pieces cut to what shows
-; (cut_for) take more handles or units than are free, it is planned
-; again with them whole, as on a smaller screen: cut, a window's frame is
-; four planes, so a handful of windows takes the 32 handles (a board
-; run, at five), and whole the HVS fetches more but shows them. A whole
-; frame is keyed as its title band, the first of its parts, and as wide,
-; so it keeps its UPM.
-(def screen_planes ((w int) (h int) (ls (list Layer)) (bufs (Map int Buffer)) (cur Cursor) (shown (list Alloc))) Planned
-  (match (pieces_planes (screen_pieces w h ls bufs cur) shown)
-    ((Planned ps as)
-      (if (and (cut_for w) (not (within_half as)))
-          (pieces_planes (screen_pieces_cut w h ls bufs cur false) shown)
-          (Planned ps as)))
-    ((Unplannable why)
-      (if (cut_for w)
-          (pieces_planes (screen_pieces_cut w h ls bufs cur false) shown)
-          (Unplannable why)))))
-
-; The screen's planes, and how many of its pieces were left out to fit
-; them.
-(data Fit (Fit Planned int))
-
-; The screen as screen_planes plans it, or, if it cannot be one list
-; beside the list shown, as much of it as can, rather than the screen
-; refused for good (roadmap 0038): its pieces, cut as screen_planes cut
-; them first and then whole, less those that need line memory the list
-; shown does not give them, the lowest first, until the rest fit. A
-; piece still there as wide keeps the list shown's units, so leaving it
-; out frees nothing: left out first, the lowest, as step 5 had them,
-; the wallpaper and the windows that had not moved went before the
-; window being dragged, so most of the screen showed the background
-; every other frame. Now what is left out is what moved, and what was
-; there stays. Only if no piece needs new units are the lowest left
-; out, as before (fit_less); Unplannable only if even the topmost piece
-; alone cannot be.
-(def screen_fit ((w int) (h int) (ls (list Layer)) (bufs (Map int Buffer)) (cur Cursor) (shown (list Alloc))) Fit
-  (match (screen_planes w h ls bufs cur shown)
-    ((Planned ps as) (Fit (Planned ps as) 0))
-    ((Unplannable why)
-      (fit_fewer (fit_new_out (screen_pieces_cut w h ls bufs cur false) shown why 0)
-                 (fit_new_out (screen_pieces_cut w h ls bufs cur (cut_for w)) shown why 0)))))
-
-; Of two fits, the one planned, and of two planned the one that left out
-; fewer pieces, a first.
-(def fit_fewer ((a Fit) (b Fit)) Fit
-  (match a
-    ((Fit pa na)
-      (match b
-        ((Fit pb nb)
-          (match pa
-            ((Unplannable w) b)
-            ((Planned ps as) (match pb ((Unplannable w2) a) ((Planned qs bs) (if (le na nb) a b))))))))))
-
-; pieces, the bottom first, as planes beside the list shown, less the
-; lowest of them that need units it does not give them, one at a time,
-; n left out so far; once none needs new units, as many of the topmost
-; as fit (fit_less).
-(def fit_new_out ((pieces (list Piece)) (shown (list Alloc)) (why (list int)) (n int)) Fit
-  (match (pieces_planes pieces shown)
-    ((Planned ps as) (Fit (Planned ps as) n))
-    ((Unplannable w2)
-      (match (without_lowest_new pieces shown (nil Piece))
-        ((None) (fit_less (tail pieces) shown why (add n 1)))
-        ((Some rest) (fit_new_out rest shown why (add n 1)))))))
-
-; pieces without the lowest that needs units the list shown does not
-; give it, the pieces passed over onto acc reversed; none if every piece
-; keeps the list shown's.
-(def without_lowest_new ((pieces (list Piece)) (shown (list Alloc)) (acc (list Piece))) (Option (list Piece))
-  (if (is_empty pieces) ((None (list Piece)))
-      (piece_kept (head pieces) shown) (without_lowest_new (tail pieces) shown (cons (head pieces) acc))
-      (Some (pieces_onto acc (tail pieces)))))
-
-; The pieces acc, reversed, in front of rest.
-(def pieces_onto ((acc (list Piece)) (rest (list Piece))) (list Piece)
-  (if (is_empty acc) rest (pieces_onto (tail acc) (cons (head acc) rest))))
-
-; Whether piece p is still there as wide in the list shown, whose UPM is
-; shown, and so keeps its units: an allocation keyed as it is, of the
-; units its width needs (upm_kept, but for the handle).
-(def piece_kept ((p Piece) (shown (list Alloc))) bool
-  (match p
-    ((Piece r addr pitch alpha key cover)
-      (match r ((Rect x y pw ph) (allocs_have key (upm_for (mul 4 pw)) shown))))))
-
-; Whether as has an allocation keyed key of need units.
-(def allocs_have ((key int) (need int) (as (list Alloc))) bool
-  (if (is_empty as)
-      false
-      (match (head as)
-        ((Alloc k u n hd) (if (and (eq k key) (eq n need)) true (allocs_have key need (tail as)))))))
-
-; pieces, the bottom first, as planes beside the list shown, or as many
-; of the topmost as fit, n left out so far; Unplannable for why if none
-; does.
-(def fit_less ((pieces (list Piece)) (shown (list Alloc)) (why (list int)) (n int)) Fit
-  (if (is_empty pieces)
-      (Fit (Unplannable why) n)
-      (match (pieces_planes pieces shown)
-        ((Planned ps as) (Fit (Planned ps as) n))
-        ((Unplannable w2) (fit_less (tail pieces) shown why (add n 1))))))
 
 ; What is said when a list leaves out now pieces where the one asked
 ; before it left out before: once as the screen stops fitting the line

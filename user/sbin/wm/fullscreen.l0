@@ -1,0 +1,109 @@
+; fullscreen.l0 -- a full-screen window as wm keeps it: one client that has
+; the whole screen, in the screen's own pixels, and shows on it what it
+; likes by the display protocol (display.l0), which wm serves it on a port
+; of its own by relay.l0. It has no buffer of wm's, no title bar and no
+; place among the windows: while it is there the desktop asks the display
+; nothing that shows (display.l0's muted display). wm.l0's section "a
+; full-screen window" opens and ends it; here are its state, and what its
+; client asks sent on.
+
+; The full-screen window: its id, its client's pid, the port its keys and
+; its close notice go to, its title, the display's last frame told to wm
+; since it opened, and when the other windows are next told a frame, on
+; clock_ns.
+(data FullWin (FullWin (id int) (pid int) (keys int) (title (list int)) (frame int) (tick int)))
+
+; What wm keeps for full-screen windows: the port they are served at, the
+; same for each, one at a time; what relay.l0 knows of the client's
+; buffers; and the window, if there is one.
+(data Full (Full (port int) (relay Relay) (win (Option FullWin))))
+
+; No full-screen window, those to come served at port.
+(def full_none ((port int)) Full (Full port (relay_new 0) ((None FullWin))))
+
+; Whether there is one.
+(def full_shown ((f Full)) bool (match (.win f) ((Some w) true) ((None) false)))
+
+; Whether it is window id.
+(def full_is ((f Full) (id int)) bool (match (.win f) ((Some w) (eq (.id w) id)) ((None) false)))
+
+; Whether it is the client pid's.
+(def full_of ((f Full) (pid int)) bool (match (.win f) ((Some w) (eq (.pid w) pid)) ((None) false)))
+
+; How often the other windows' clients are told a frame while none of
+; theirs is shown: once a second, so that one that waits for a frame
+; before it draws goes on, slowly.
+(def full_tick_ns () int 1000000000)
+
+; When the other windows are next told a frame, -1 with no full-screen
+; window: when wm's alarm must come at the latest.
+(def full_tick_at ((f Full)) int (match (.win f) ((Some w) (.tick w)) ((None) -1)))
+
+; Whether they are due one at now.
+(def full_tick_due ((f Full) (now int)) bool (match (.win f) ((Some w) (le (.tick w) now)) ((None) false)))
+
+; The key that is wm's while a window is full screen, KEY_F11: it asks the
+; client to close, as a close button does, and wm ends one that does not.
+(def full_leave_key () int 87)
+
+; What a key does while a window is full screen: asks it to close, for
+; the press of the key that leaves; nothing, for that key's repeats and
+; its release; or goes to the client.
+(data FullKey (FullLeave) (FullKept) (FullPassed))
+
+; What the key k does.
+(def full_key ((k (Option KeyEvent))) FullKey
+  (match k
+    ((None) (FullPassed))
+    ((Some e) (if (not (eq (.code e) (full_leave_key))) (FullPassed) (eq (.value e) 1) (FullLeave) (FullKept)))))
+
+; The full-screen window's line of windows, w by h the desktop's size: as
+; a window's (win_lines), in front, with no buffer of wm's to name.
+(def full_line ((f Full) (w int) (h int)) (list int)
+  (match (.win f)
+    ((None) "")
+    ((Some fw) (append (unwords (cons (digits (.id fw)) (cons (.title fw) (cons "0" (cons "0" (cons (digits w) (cons (digits h) (cons "front" (cons (digits (.pid fw)) (nil (list int)))))))))))
+                       "\n"))))
+
+; fullscreen's reply: window id, served the display protocol at port.
+(def full_reply ((id int) (port int)) (list int)
+  (append "fullscreen " (append (digits id) (append " " (digits port)))))
+
+; ------------------------------------------------------------ passing on
+
+; A client's request answered: what relay.l0 then knows, and the reply.
+(data FullServed (FullServed (relay Relay) (reply (list int))))
+
+; body, asked by the client, asked of the display d as relay.l0 makes it,
+; the pages it names shared with the driver first; port is wm's own, where
+; the driver's notices come. wm keeps only the first page of what it
+; shares, and gives that up once the driver has given up the rest.
+(def full_asked ((d Display) (r Relay) (body (list int)) (port int)) FullServed
+  (match (relay_asked r body port)
+    ((RelayAnswer r2 reply) (FullServed r2 reply))
+    ((RelayShare va pages)
+      (match (full_trimmed (shm_share_to va pages (display_pid d) "the display") va pages)
+        ((Err why) (let u (shm_unmap va pages) (FullServed r (append "error: " why))))
+        ((Ok there) (full_asked d (relay_shared r va pages there) body port))))
+    ((RelayAsk ask sent)
+      (match (display_ask d ask)
+        ((Reply d2 reply)
+          (match (relay_answered r sent reply)
+            ((RelayReply r2 said gone) (let g (full_given_up gone) (FullServed r2 said)))))))))
+
+; Sharing pages at va with the display gave r: if it did, all but the
+; first of them given up by wm, which never reads a client's pixels; the
+; first keeps va the name of the buffer. r as it was.
+(def full_trimmed ((r (Result int (list int))) (va int) (pages int)) (Result int (list int))
+  (match r
+    ((Err why) r)
+    ((Ok there) (if (le pages 1) r (let u (shm_unmap (add va (page_size)) (sub pages 1)) r)))))
+
+; Each of runs given up by wm: the page full_trimmed kept. 0.
+(def full_given_up ((runs (list RelayRun))) int
+  (if (is_empty runs) 0 (let u (shm_unmap (.va (head runs)) 1) (full_given_up (tail runs)))))
+
+; Each of asks asked of d in turn, whatever it answers, as nothing is left
+; to tell of a refusal: 0.
+(def full_all_asked ((d Display) (asks (list (list int)))) int
+  (if (is_empty asks) 0 (let a (display_ask d (head asks)) (full_all_asked d (tail asks)))))

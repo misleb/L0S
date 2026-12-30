@@ -59,6 +59,9 @@
 # QEMU_NO_REBOOT=1 makes a reset of the board, as sh's reboot asks, end
 # QEMU with status 0, as l0 boot's -no-reboot does, rather than boot the
 # board again: the tests that reboot it use it.
+# QEMU_TRACE, unset unless given, is an event of QEMU's to trace, such as
+# virtio_gpu_update_cursor, each a line in the file QEMU_TRACE_LOG names:
+# how tests/fullscreen.sh sees the pointer, which a screendump leaves out.
 #
 # The board has its virtualization extension on, as l0 boot gives it, so
 # that it is entered at EL2 as the Pi 5 is, and PSCI, which reboot's
@@ -88,6 +91,8 @@ if [ -n "${QEMU_NET:-}" ]; then
 fi
 append=()
 if [ -n "${QEMU_APPEND:-}" ]; then append=(-append "$QEMU_APPEND"); fi
+trace=()
+if [ -n "${QEMU_TRACE:-}" ]; then trace=(-trace "$QEMU_TRACE" -D "$QEMU_TRACE_LOG"); fi
 noreboot=()
 if [ "${QEMU_NO_REBOOT:-}" = 1 ]; then noreboot=(-no-reboot); fi
 # The keyboard and pointer: virtio's, or with QEMU_INPUT=usb a USB
@@ -146,4 +151,5 @@ exec "$qemu" -M virt,virtualization=on -cpu cortex-a76 -smp "${QEMU_CPUS:-1}" -m
   -device loader,file="$initramfs",addr=0x50000000,force-raw=on \
   ${append[@]+"${append[@]}"} \
   ${noreboot[@]+"${noreboot[@]}"} \
+  ${trace[@]+"${trace[@]}"} \
   -kernel "$kernel"

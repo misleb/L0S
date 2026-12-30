@@ -19,7 +19,7 @@ pixels, and draw the pointer as a top layer.
 | `layers ID X Y TOP ...` | the screen, bottom first: each buffer at X, Y, its rows read from row TOP on, as a ring. The bottom layer covers the screen. Only the bands of rows whose pixels changed are transferred and flushed; the first `layers` shows the whole screen |
 | `damage ID X Y W H ...` | each rectangle of its buffer changed, one or more groups of five: shown wherever they are visible, all together, with boxes that overlap transferred and flushed as one |
 | `shape ID TL TR BL BR` | the buffer's corners rounded, top left, top right, bottom left, bottom right, each radius from 0 (square) to half its width and height. virtio-gpu cannot blend, so it narrows the layer's rows within a corner, and `hvs` writes the alpha of the pixels there 0; either way the layer beneath shows there. A buffer is square when shared; if it is on the screen, the screen is rebuilt |
-| `cursor ID HX HY` | the pointer's image, a 64×64 buffer, and its hot spot. The driver reads a buffer's pixels the first time `cursor` names it and keeps them, its **cursor set**, so naming it again switches the pointer for the cost of one command; a buffer of the set is not given again by `buffer` until it is forgotten, which gives up what the driver made of it |
+| `cursor ID HX HY` | the pointer's image, a 64×64 buffer, and its hot spot. The driver reads a buffer's pixels the first time `cursor` names it and keeps them, its **cursor set**, so naming it again switches the pointer for the cost of one command; a buffer of the set is not given again by `buffer` until it is forgotten, which gives up what the driver made of it. `cursor -1 0 0` is no pointer, its set and its place kept, until a `cursor` names a buffer again: what `wm` asks for a full-screen window |
 | `move X Y` | the pointer's hot spot at X, Y |
 | `frames PORT` | from now on, PORT told the display's notices: `frame N` after each frame that showed a change, N counting from 1, and `release ID` once buffer ID is no longer read, having left the stack |
 | `capture ID X Y W H` | the screen's pixels in X Y W H, its own, as it shows them, copied into buffer ID, a buffer the driver has, from its top left, rows its stride apart: the layers bottom first, each row less what its corners cut, over black, as the screen composes them, read from their buffers' pages; the pointer, the device's own, left out. Refused for a rectangle off the screen or bigger than the buffer, and for a buffer in the layers. What `wm`'s `capture` and its frozen screen ask ([desktop.md](desktop.md)). `virtio-gpu`, in both modes, and `hvs` serve it alike, by `display_server.l0`'s `captured_into`; on the Pi 5 the HVS only reads the pages, so the CPU's view of them is what it shows, and the pixels a rounded layer's corners cut, whose alpha `hvs` writes 0, are the layer beneath's |
@@ -248,10 +248,11 @@ of `wm`'s, so it costs no layer or region of its own beyond its content.
 ## The display on the Raspberry Pi 5
 
 On the Pi 5 the display protocol is served by `hvs` (`user/sbin/hvs/`),
-or for a slideshow by [`hvs-show`](#photographs-hvs-show), below. `hvs` is a
-first draft that has shown the desktop on HDMI0 at 1920×1080, and at
-3840×2160 and 60 Hz at scale 2 on a 4K monitor, the mode set by `hvs`
-itself, steady with five windows (below). L0 gives the HVS
+to `wm` for the desktop or straight to `showoff` for a slideshow. It has
+shown the desktop on HDMI0 at 1920×1080, and at 3840×2160 and 60 Hz at
+scale 2 on a 4K monitor, the mode set by `hvs` itself, steady with five
+windows (below). What it serves of photographs, stacks and clips is
+[further down](#photographs-stacks-and-clips). L0 gives the HVS
 (0x107C580000), `iommu4` and `iommuc` as regions there (L0 roadmap 0105).
 On QEMU it gets none, and says "no HVS on the board" and exits 0.
 `pi5/etc/inittab` starts it, with `dev /sbin/hvs`. Before the guard,
@@ -282,7 +283,7 @@ exits:
 | `hvs mode` | an experiment beside the others: asks the firmware for the monitor's preferred mode (below) and says what the firmware and channel 0's `CTRL0` say after, then exits |
 | `hvs hdmi` | beside the others, and beside the `hvs` that serves, opening no HVS region: M2MC and PIXEL_BVB turned on if the firmware left them off, then reads only HDMI0's regions: the HDMI core's, DVP's, PHY's, rate manager's and CSC's registers, the HD block's, pixel valve 0's and DDC0's, and says the mode the core and the pixel valve give |
 | `hvs eof` | beside the others, writing no HVS register, so it runs while `hvs` serves (`run hvs eof`): if the firmware brought a display up, opens the display's interrupt controller and binds its interrupt, 129 (below), saying if the board gives neither; masks and clears every line, unmasks channel 0's, counts its ends of frame for two seconds, clearing the line before each `irq_ack`, and puts the mask back. It says the count, the rate and channel 0's `STATUS` frame count before and after |
-| `hvs watch [SECONDS]` | beside the others, reading only, so it runs while `hvs` serves (`run hvs watch 60 &`; 30 s by default): if the firmware brought a display up, samples channel 0's `STATUS` and `DL` as fast as it can (`watch.l0`) and says each frame over 25 ms even less the longest time between two of its samples: when it began, how long it took, the frames `STATUS` counted, the lines its `YLINE` went through, its modes, and the registers before and after; and, while one goes on past 25 ms, what the HVS says of itself (on D0 `CONTROL`, its fetchers' status, `HANDLE_ERROR`, `DL_STATUS` and channel 0's run, QoS and profile words, all in Linux's dump of it). At its end, the frames counted and the longest |
+| `hvs watch [SECONDS]` | beside the others, reading only, so it runs while `hvs` serves (`run hvs watch 60 &`; 30 s by default; where `/` is a volume, only as a line of `/etc/system`, as the kernel then lets a program drive devices only if `boot` starts it): if the firmware brought a display up, samples channel 0's `STATUS` and `DL` as fast as it can (`watch.l0`) and says each frame over 25 ms even less the longest time between two of its samples: when it began, how long it took, the frames `STATUS` counted, the lines its `YLINE` went through, its modes, and the registers before and after; and, while one goes on past 25 ms, what the HVS says of itself (on D0 `CONTROL`, its fetchers' status, `HANDLE_ERROR`, `DL_STATUS` and channel 0's run, QoS and profile words, all in Linux's dump of it). At its end, the frames counted and the longest |
 | `hvs probe` | reads only: the firmware's displays, the monitor's EDID (and its bytes) and both clocks; the HVS's version and channel 0's `CTRL0`, `CTRL1`, `BGND`, `LPTRS`, `STATUS` and `DL`; the firmware's list, from `DL.LACT` to its end; and `iommu4`'s and `iommuc`'s registers; and what the firmware's display tags answer (`FRAMEBUFFER_GET_*`, `GET_DISPLAY_SETTINGS`, `GET_DISPLAY_TIMING`, `GET_DISPLAY_CFG`), raw. Then it releases the display and reads the clocks again, touching the HVS no more |
 | `hvs list` | releases the display, makes sure of the clocks, sets the background to black, and moves channel 0 to an empty list of its own. Then it says the channel's status and list |
 | `hvs iommu` | then sets up `iommu4` as `bcm2712_iommu_init` does, and says its registers |
@@ -364,16 +365,20 @@ Scaler (SCALER6), so no pixel is copied:
    the firmware's two lists, words 32 and 672, between which it flips
    every frame or so, without rewriting them, whether it was told the
    display was the driver's before or after. So once a switch is not
-   taken, `hvs` writes each list over the firmware's two instead, the
-   one the channel is not fetching first, and the other once the
-   firmware has flipped to the first: a list rewritten while the HVS
-   reads it shows half of each, and its planes' UPM garbled, as white
-   columns. Either way the new list's planes take line memory (UPM)
-   beside the list shown's: a plane still there as wide keeps its
-   units and handle, and any other takes free ones, out of all 1,024
-   units and 32 handles (`pieces.l0`). The list beside it is the one
-   the channel will be fetching when the new one is written: the list
-   pointed at, if one is, else the list fetched.
+   taken, `hvs` writes each list over the firmware's two instead
+   (`fallback.l0`), the one the channel is not fetching first, and the
+   other only once the channel is seen on the first: a list rewritten
+   while the HVS reads it shows half of each, and its planes' UPM
+   garbled, as white columns. If it is not seen there, every list, its
+   pages and the screen wanted are kept, nothing is released or given up,
+   and the screen is written again each second until it is. Either way the
+   new list's planes take line memory (UPM) clear of every list that may
+   still be read (`units.l0`), which can be more than one while the
+   channel is not seen to take a list: a plane still there as wide keeps
+   its units and handle, and any other takes free ones, out of all 1,024
+   units and 32 handles. Two such lists may share an allocation only if it
+   is the same one, the same units and handle, and in the line buffer
+   (LBM), which photographs take, the same layer's.
    **Forgotten pages wait for the lists.** As a restack's reply no
    longer means the list before it is no longer read, a `forget` (or a
    buffer given again under its id in other pages, or the wallpaper
@@ -425,11 +430,14 @@ Scaler (SCALER6), so no pixel is copied:
    through a region it closes at once, so that it keeps none of the 64
    open, and maps them in the aperture as a client's buffer is, cleaned
    out of the caches. That buffer is one plane, under every client's
-   layers, over the black background, until a client's layer covers
-   the screen. Then it leaves the stack, and its pages are given up as a
-   forgotten buffer's are (item 3): once the list without it is shown,
-   its place in the aperture cleared and its pages unmapped. Seen on a
-   Pi 5, before the desktop.
+   layers, over its bottom left corner's color, the background until a
+   client asks for one, until a client's layer covers the screen or a
+   stack is shown (`wallpaper.l0`). With no `/etc/wallpaper.qoi`, as on a
+   slideshow's card, that is said once and the screen is black. Then it
+   leaves the screen, and its pages are given up as a forgotten buffer's
+   are (item 3): once the list without it is shown, its place in the
+   aperture cleared and its pages unmapped. Seen on a Pi 5, before the
+   desktop.
 
 **The end of frame.** `hvs` takes channel 0's to point the channel at
 the next list (above, Two lists). What is known of it, from Raspberry Pi's Linux
@@ -466,16 +474,20 @@ where it says so, the board:
 at each end of frame it reads channel 0's `STATUS` and carries its
 count on by the 6-bit frame count's step, so the frames that pass while
 it serves a request, its interrupt taken and not yet acked, count too
-(up to 63 at once). Each change is noted with a number and the frame it
-is shown by: a list switched, once `DL` shows it taken, at the end of
-the frame after the count then (`STATUS`'s, as the request comes, so
-an end of frame not yet taken counts); a `damage`'s clean, a frame later still, as the
-frame being fetched may have read some rows before. At each end of
+(up to 62 at once). That count goes on about 0.1 ms after a frame ends,
+so `STATUS`'s `MODE` is read with it (`dated.l0`): the frame counted has
+ended only while `MODE` is 3, and runs while it is 2, and a list seen
+taken once the next frame runs is noted in the frame that shows it.
+Each change is noted with a number and the frame it is shown by: a list
+switched, once `DL` shows it taken, at the end of the frame after the
+count then (`STATUS`'s, as the request comes, so an end of frame not yet
+taken counts); a `damage`'s clean, a frame later still, as the frame
+being fetched may have read some rows before. At each end of
 frame the changes due are marked shown, and `hvs` keeps the latest
 shown. Every 600th frame it says the count and the changes at the debug
 level (`hvs: frame 1200: changes shown to 189 of 189, 0 pending`),
 and any gap of over 100 ms between ends of frame it took (`hvs: no end
-of frame taken for 714 ms, frames 19310 to 19311`), as more than 63
+of frame taken for 714 ms, frames 19310 to 19311`), as more than 62
 frames in one would go uncounted.
 **Seen** on a Pi 5 at 3840×2160 at 60 Hz: frames 600, 1200 and 1800
 said 10.000 s apart, every change shown, none left pending.
@@ -484,12 +496,14 @@ said 10.000 s apart, every change shown, none left pending.
 each end of frame that shows a change, by the bookkeeping above
 (`shown.l0`'s `changes_shown`), tells them first a `release` of each
 buffer the lists it shows left out, then `frame N`, N counting the
-frames that showed a change from 1. A list seen taken notes the
-buffers the list before it showed and it leaves out
-(`changes_releasing`), so they are released at the end of the frame
-after the one that took it, as the HVS reads every pixel of a buffer
-it shows every frame; a screen asked and coalesced away before it was
-written releases nothing. A `damage` is a
+frames that showed a change from 1. A release is told once nothing reads
+the pages the buffer was shown over, under any ID (`owed.l0`): those a
+list leaves unread are told at the end of the frame that shows it, once
+the list before it is read no more, as the HVS reads every pixel of a
+buffer it shows every frame. Two IDs over the same pages are released
+together; an ID shown again before its release was told is not released
+for the screen it left; and a buffer of a screen coalesced away before it
+was written is released as soon as nothing reads its pages. A `damage` is a
 frame two ends of frame on, as its clean is shown; a pointer's move,
 which writes the list again, is one too. Unlike `virtio-gpu`'s, these
 notices come after the reply, at the end of the frame. Where the board
@@ -537,21 +551,18 @@ of them could be confirmed from Linux's source:
 - the pointer's alpha: not premultiplied, as the toolkit paints it
 - that the 9th word of a plane, which CTL0's NEXT counts, is skipped
 
-### Photographs: `hvs-show`
+### Photographs, stacks and clips
 
-`hvs-show` ([user/sbin/hvs-show](../user/sbin/hvs-show/hvs-show.l0)) is a
-second driver of the same hardware, for a slideshow in place of the
-desktop. It is a front end over `hvs`'s hardware files and its bring-up
-(the Makefile's `HVS_HW`), so it says what `hvs` says as it comes up, and
-"no HVS on the board" and exits 0 on QEMU. It takes no argument and
-registers `display` too, so it runs instead of `hvs`, never beside it:
-[pi5/show](../pi5/show/inittab) starts it, with `showoff`
-([pi5.md](pi5.md#a-card-that-plays-a-slideshow)).
+`hvs` serves everything in [the protocol](#the-display-protocol), and so
+what a slideshow needs: `showoff` asks it through `wm`, or straight, on a
+card that starts it in place of the desktop
+([pi5/show](../pi5/show/inittab),
+[pi5.md](pi5.md#a-card-that-plays-a-slideshow)). What is its own of each
+request:
 
-| Request | In `hvs-show` |
+| Request | In `hvs` |
 |---|---|
-| `info` | `display W H scale S hz 0 can stack alpha fine resize zoom stackdone yuv columns background clip` on D0: no pointer, the mode's rate not known, `stackdone` only where the driver has ends of frame to tell a ticket at, and `clip` only there too, where the board's H.265 decoder came up ([pi5.md](pi5.md#the-hevc-decoder)). On C0 no `can`, and none of them is served |
-| `buffer`, `forget`, `damage`, `layers`, `frames` | as in `hvs` |
+| `info` | `display W H cursor scale S hz 0 can stack alpha fine resize zoom stackdone yuv columns background clip` on D0: the mode's rate not known, `stackdone` only where the driver has ends of frame to tell a ticket at, and `clip` only there too, where the board's H.265 decoder came up ([pi5.md](pi5.md#the-hevc-decoder)). On C0 no `can`, and none of them is served |
 | `nv12` | a photograph's planes fetched as they are, on D0 |
 | `nv12col` | the same, on D0, in `layers` and `stack`. A stack's layer of one that is another size than its part, or starts at an FX and FY but -1 -1, is refused: `this display does not scale an nv12col buffer`, or `does not filter` one |
 | `stack`, `stackfine`, `stackzoom` | on D0. Only an `nv12` buffer's layer can be another size than its part, from 2/3 to twice it each way, or start or end within a pixel: any other scale is refused, as is any other buffer's at an FX and FY but -1 -1 |
@@ -559,23 +570,32 @@ registers `display` too, so it runs instead of `hvs`, never beside it:
 | `stackdone`, `stackfinedone`, `stackzoomdone` | on D0, one client at a time: while one waits for a ticket, another's screen is refused, `another numbered stack is on its way`, and so is its own to be told on another port. Its own `layers` or `stack` finishes its tickets |
 | `background` | written at the next end of frame, the latest asked by then, and told as a frame |
 | `clipopen`, `clipframe`, `clipclose` | where `clip` is listed, one clip open at a time, below. The record's pages are given back with the reply, as are the input area's if the clip is refused, else before the notice that the clip has STATE 1 or 2 |
-| `shape`, `cursor`, `move`, `capture` | refused, `not served by hvs-show` |
+| `cursor`, `move` | over `layers` and stacks alike. The image is a buffer given with `buffer`: a `premult` one is refused, and an `nv12` one |
+| `shape` | of a buffer given with `buffer` alone. In a stack a rounded buffer shows what is beneath its corners |
+| `capture` | while the screen is `layers`; refused over a stack, `a stack cannot be captured`, and over layers with an `nv12` buffer among them, whose pixels the copy cannot make |
 
-It differs from `hvs` in what a client can see, and in how it plans:
+How it plans them, and what a client can see of it:
 
-- **The first frame is black**, not the wallpaper, and what layers leave
-  uncovered is the background.
-- **A screen is shown whole or refused**, with why: too many layers for
+- **A stack is shown whole or refused**, with why: too many layers for
   the 32 handles of line memory (UPM), rows too wide for its 1,024 units,
   or photographs too wide for the line buffer (LBM), 1,024 units of which
-  1,920 pixels of NV12 take 120. `hvs` leaves out what does not fit.
-- **Line memory is planned clear of every list that may still be read**
-  (`units.l0`), which can be more than one while the channel is not seen
-  to take a list. Two such lists may share an allocation only if it is the
-  same one, the same units and handle, and in the LBM the same layer's.
+  1,920 pixels of NV12 take 120. Of `layers` what does not fit is left
+  out ([Limits](#limits)), the pointer never; where nothing would be left
+  the request is refused and the screen before stays.
+- **A stack leaves the pointer room to move**: while there is a pointer, a
+  stack that leaves no line memory for two more planes 64 pixels wide is
+  refused, `the screen's layers leave the pointer no line memory to move
+  in`, and so is a pointer coming over such a stack. A move plans the whole
+  screen again, and has that room, so it is not refused; but over the
+  firmware's lists, not yet seen taken, it can be, and the pointer then
+  stays where it was.
 - **What a stack wholly hides is not fetched**: a layer at opacity 4,095
-  of a buffer that is not premultiplied hides what is beneath it, and a
-  layer partly hidden is fetched whole. A layer at
+  of a buffer neither premultiplied nor rounded hides what is beneath it.
+  A layer partly hidden is fetched whole on a screen less than 2560 wide;
+  on a wider one it is cut to what shows, as `layers`'s are, a
+  photograph to one rectangle and any other to four at most, unless it is
+  scaled or filtered. If the cut screen does not fit, or takes more than
+  half of the UPM, the whole one is shown where it fits. A layer at
   opacity 0 is not fetched either, and both are held as any on the screen
   (`stack.l0`).
 - **A ticket is told at the end of the frame that shows its list**
@@ -584,10 +604,6 @@ It differs from `hvs` in what a client can see, and in how it plans:
   with the next that is shown; a screen planned again as it was, for a
   buffer given again, has the ticket it had. If the client's port is full
   the notice is tried again at the next end of frame.
-- **A release is told once nothing reads the pages** the buffer was shown
-  over, under any ID (`owed.l0`): two IDs over the same pages are released
-  together, and an ID shown again before its release was told is not
-  released for the screen it left.
 - **A client's exit gives up what it shared.** Each client that gives a
   buffer is watched (`proc_watch`). When it exits its layers leave the
   screen, the rest staying as they were, or the background alone if what
@@ -598,10 +614,9 @@ It differs from `hvs` in what a client can see, and in how it plans:
   were given back`: they are no longer mapped in the driver. The tables of
   its IOMMUs and its clips' pages are never given back, though a client
   names them, and are refused as a buffer's. A buffer is
-  refused too if its pages cannot be cleaned out of the caches, which
-  `hvs` does not look at.
+  refused too if its pages cannot be cleaned out of the caches.
 
-**Its clips.** `hvs-show` holds the decoder itself, so one program knows
+**Its clips.** `hvs` holds the decoder itself, so one program knows
 both who writes a picture and who reads it, and the HVS fetches each where
 the decoder wrote it. Which frame may be queued, what is decoded next and
 who holds each picture is `hevc_clip.l0`'s and the libraries' under it;
@@ -631,9 +646,9 @@ who holds each picture is `hevc_clip.l0`'s and the libraries' under it;
   its end again, ends the decoder's use until the board restarts: the clip
   has STATE 2, and every later one is refused.
 
-**Its planes.** A photograph of 4-byte pixels is a plane as `hvs` makes it.
-An NV12 one is `nv12.l0`'s: its luma and its chroma each fetched from where
-the part shown starts (`yuv.l0`), 20 words. One in columns is the same 20
+**Its planes.** A photograph of 4-byte pixels is a plane as a window is.
+An NV12 one is `nv12.l0`'s: its luma and its chroma each fetched from
+where the part shown starts (`yuv.l0`), 20 words. One in columns is the same 20
 words but for CTL0's `ADDR_MODE`, 1, and the last pointer word of each
 plane, which has the rows in a column, bits 15 to 0, and how many fetches
 of 32 bytes a row of the part shown takes, less one, bits 26 to 16. Its
@@ -655,40 +670,34 @@ plane's address and the rest in its phase, at the whole layer's scale
 (`yuv.l0`'s `edge_cut`), so that a zoom pushed off the screen does not
 shake.
 `scaler.l0` has the filter's kernel, a triangle, 11 words of list memory,
-which `hvs-show` writes in its last 11, and the line buffer a plane takes.
+which `hvs` writes in its last 11, and the line buffer a plane takes.
 `matrix.l0` has BT.709's full range matrix, ten registers, which it writes
 as it starts and says as they were and are. The places of all these words
 and fields are as Linux's `vc4` driver gives them; the kernel, the phases
 and the matrix's factors are worked out here.
 
-**When its lists are taken** is `pending.l0`'s, as `hvs`'s are, but two
-files answer in place of five functions of `hvs`'s. `dated.l0` tells
-frames by `STATUS`'s `MODE` as well as its count, which goes on about 0.1
-ms after a frame ends: the frame counted has ended only while `MODE` is 3,
-and runs while it is 2. A list seen taken once the next frame runs is then
-noted in the frame that shows it, where `hvs`, by the count alone, notes
-it a refresh late. Both lose count after about a second with no end of
-frame taken, `dated.l0` after 62 frames and `hvs` after 63. `fallback.l0`
-writes the second of the firmware's two lists only once the channel is
-seen on the first. If it is not, every list, its pages and the screen
-wanted are kept, nothing is released or given up, and the screen is
-written again each second until the channel is seen to take it. `hvs`
-writes the second, and gives up what was shown, either way.
-
 ## Limits
 
-- **Only `hvs-show` places, fades and scales**, on D0 alone, and it
-  scales `nv12` buffers alone: `virtio-gpu` and `hvs` list none of the
-  abilities. One program,
-  `showoff`, asks for them, and without them cuts from slide to slide
-  ([slideshow.md](slideshow.md#limits)).
-- **`hvs-show` has run on one Pi 5**, a D0, at 1920×1080, where it showed
-  photographs, NV12 and packed, in cuts, fades, pushes, pans and zooms, with
-  captions. No board has been seen to take its fallback, the firmware's
-  lists written over, nor a 4K screen, or C0.
-- **An `nv12col` buffer has not been shown on a board by `hvs-show`**: its
+- **Only `hvs` places, fades and scales**, on D0 alone, and it scales
+  `nv12` buffers alone: `virtio-gpu` lists none of the abilities. One
+  program, `showoff`, asks for them, and without them cuts from slide to
+  slide ([slideshow.md](slideshow.md#limits)).
+- **`hvs` has run the desktop on one Pi 5**, a D0, at 1920×1080 and
+  3840×2160, for some minutes each: five windows dragged and
+  resized by hand for about a minute at each size, and moved by a program
+  at each refresh for five, with nothing refused and no frame over 25 ms by
+  `hvs watch`. A window maximized or restored
+  at 4K holds its answers for 100 to 200 ms, while the screen goes on as it
+  was: giving a buffer of the screen's size takes it about 30 ms and
+  forgetting one 15.
+- **`hvs` has shown photographs on one Pi 5**, a D0, at 1920×1080, NV12 and
+  packed, in cuts, fades, pushes, pans and zooms, with captions, and with
+  no desktop; and at 3840×2160, from the desktop, NV12 in fades, a push,
+  a pan and a zoom, with captions. No board has been seen to take its
+  fallback, the firmware's lists written over, as it now is, or C0.
+- **An `nv12col` buffer has not been shown on a board**: its
   planes' words are checked on the host alone. Nothing here asks for one.
-- **`hvs-show`'s clips have been shown on one Pi 5**, a D0, at 1920×1080:
+- **Clips have been shown on one Pi 5**, a D0, at 1920×1080:
   eight of them, 130 by 90 to 1920 by 1080, 14 played in three runs, one
   size after another. Every frame was shown, none late, and they looked
   right. None was larger than the pool first taken, so no board has seen
@@ -699,16 +708,16 @@ writes the second, and gives up what was shown, either way.
 - **Opening the first clip takes as long as taking its memory does**, and
   the driver answers nothing else meanwhile: 96 ms on that board, when it
   took no end of frame for 107 ms. Those after it opened in 0.4 to 17 ms.
-- **The first list `hvs-show` writes over the firmware's** is the latest
+- **The first list `hvs` writes over the firmware's** is the latest
   screen as it was planned, clear of the list pointed at and not of the
   one fetched, which may still be read: until the channel is seen to take
   it, the two may share line memory.
-- **Over the firmware's lists `hvs-show`'s tickets are less exact.** The
+- **Over the firmware's lists `hvs`'s tickets are less exact.** The
   channel may move to a list as it is being written, so the first frame
   told may have shown part of the screen before; and a ticket whose frame
   ends while the driver waits for the next list is told an end of frame
   late.
-- **Pages of `hvs-show`'s that two buffers have in part** are not always
+- **Pages of `hvs`'s that two buffers have in part** are not always
   given up: if the buffer that had more of them is forgotten first, what
   the other does not have stays mapped until the driver ends.
 - **The wallpaper is drawn at two sizes**, 1920×1080 and 3840×2160, at
@@ -731,9 +740,7 @@ writes the second, and gives up what was shown, either way.
   makes seven.
 - **A capture reads the buffers' pages, not the screen**: what a client
   painted and has not yet damaged is in it, which GL mode does not yet
-  show, and it is the CPU's copy of every pixel, row by row. `hvs`'s
-  has not yet run on a Pi 5: what it copies is what QEMU's tests show
-  `virtio-gpu`'s copying, from the same plan.
+  show, and it is the CPU's copy of every pixel, row by row.
 - **Nothing is drawn by the GPU.** With virgl (the GL device) it copies
   the layers into the screen, and in 2D mode the host composes them
   from the clients' pages, but every pixel in them is painted by the
@@ -758,12 +765,13 @@ writes the second, and gives up what was shown, either way.
   another width blanked the whole screen now and then on a Pi 5. A
   screen past either is shown without the pieces that need units the
   list shown does not give them, the lowest first, and only if none
-  does without the lowest (`pieces.l0`'s `screen_fit`), so what is left
+  does without the lowest (`units.l0`'s `screen_planned`), so what is left
   out for a frame is a window that has just changed size, not what was
   there; the pointer and the windows on top go on, over the HVS's
   background where the pieces left out were, which `hvs` sets to the
   wallpaper's corner's color (its register holds 10 bits each of green,
-  blue and red, from bit 20 down); `hvs` says so once as it begins and
+  blue and red, from bit 20 down) until a client asks another with
+  `background`; `hvs` says so once as it begins and
   once as it fits again. Only a screen whose topmost piece alone cannot
   be one list is refused. A window dragged across the screen's right or
   left edge changes width on the screen as it goes, so with other big
@@ -777,7 +785,7 @@ writes the second, and gives up what was shown, either way.
   of frame now and then, the HVS making frames meanwhile: the kernel's
   calls that allocate, share and give up a window's buffers of 8,000
   to 13,000 pages take tens of ms each on CPU 0, which holds every
-  CPU's calls. More than 63 frames in one gap leave `hvs`'s count
+  CPU's calls. More than 62 frames in one gap leave `hvs`'s count
   short. `hvs` says, as debug, any request it takes over 4 ms to answer
   (`watch.l0`'s `slow_request`), and cleans out of the caches only the
   pages a buffer's pixels are in, not the room its client keeps past

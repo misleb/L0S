@@ -1,0 +1,371 @@
+; units.l0 -- a screen as planes, purely: each plane's units of the HVS's
+; line memory, the UPM, and each photograph's of its line buffer, the LBM,
+; clear of every list the channel may still read, which can be several
+; (showing.l0's show_reserved). A screen of layers leaves out what does not
+; fit, and is refused only if none of it does. A stack (stack.l0) is
+; planned whole or refused.
+;
+; Two lists the channel may read keep this rule: an allocation of one and
+; an allocation of the other, both UPM or both LBM, share no unit, nor,
+; if UPM, a handle; or are the same allocation (alloc_clear). A plane
+; keeps the units it had in the list before where that holds, so that a
+; cut or a push needs no more room than the screen before it.
+
+; ------------------------------------------------------------ allocations
+
+; An LBM allocation is an Alloc (pieces.l0) whose handle is -1, as the
+; LBM has none.
+
+; Those of as that are LBM if lbm, else the UPM ones, after acc reversed.
+(def allocs_of ((as (list Alloc)) (lbm bool) (acc (list Alloc))) (list Alloc)
+  (if (is_empty as)
+      (rev acc)
+      (match (head as)
+        ((Alloc k u n hd) (allocs_of (tail as) lbm (if (eq (lt hd 0) lbm) (cons (head as) acc) acc))))))
+
+; Those of as that acc does not hold, onto acc, in order after it.
+(def allocs_new_onto ((as (list Alloc)) (acc (list Alloc))) (list Alloc)
+  (if (is_empty as)
+      acc
+      (allocs_new_onto (tail as) (if (any_eq (head as) acc) acc (append acc (cons (head as) (nil Alloc)))))))
+
+; Those of as whose key is none of keys, onto acc.
+(def allocs_unkeyed ((as (list Alloc)) (keys (list int)) (acc (list Alloc))) (list Alloc)
+  (if (is_empty as)
+      acc
+      (match (head as)
+        ((Alloc k u n hd) (allocs_unkeyed (tail as) keys (if (any_eq k keys) acc (cons (head as) acc)))))))
+
+; Where allocation a starts.
+(def alloc_unit ((a Alloc)) int (match a ((Alloc k u n hd) u)))
+
+; Whether allocation a is clear of each of as of its kind, UPM or LBM: the
+; same allocation, or sharing no unit and, if UPM, not the handle. The
+; same UPM is the same units, as many, and the same handle, whatever its
+; key, as a plane may take over another's whole (clear_taken_over); the
+; same LBM is the same plane's, its key too, as nothing takes LBM over.
+(def alloc_clear ((a Alloc) (as (list Alloc))) bool
+  (if (is_empty as) true
+      (allocs_clash a (head as)) false
+      (alloc_clear a (tail as))))
+
+; Whether two lists the channel may read may not hold a and b.
+(def allocs_clash ((a Alloc) (b Alloc)) bool
+  (match a
+    ((Alloc k u n hd)
+      (match b
+        ((Alloc k2 u2 n2 hd2)
+          (let (upm (ge hd 0)
+                same (and (eq u u2) (and (eq n n2) (eq hd hd2))))
+            (if (not (eq upm (ge hd2 0))) false
+                (and same (or upm (eq k k2))) false
+                (or (and (lt u2 (add u n)) (gt (add u2 n2) u)) (and upm (eq hd hd2))))))))))
+
+; ------------------------------------------------------------------- UPM
+
+; The UPM for the plane keyed key needing need units: what a list of shown
+; gave it, if clear (clear_kept); else what one gave a plane this screen
+; has none of, vacated, as many units and clear (clear_taken_over); else
+; the lowest units and handle free of shown and of this screen's, taken.
+; So a list may use all the UPM the lists beside it do not, as
+; vc6_plane_allocate_upm keeps it. What is taken over whole is a window's
+; buffer swapped for its other, as each present of a paced window does,
+; whose id, and so key, is new each time: Linux keeps a plane's UPM over a
+; page flip too (roadmap 0038).
+(def clear_got ((key int) (need int) (shown (list Alloc)) (vacated (list Alloc)) (taken (list Alloc))) Got
+  (match (clear_kept key need shown shown taken)
+    ((Some a) (Got a))
+    ((None)
+      (match (clear_taken_over need vacated shown taken)
+        ((Some a) (match a ((Alloc k u n hd) (Got (Alloc key u n hd)))))
+        ((None)
+          (let u (upm_free_at 0 need shown taken)
+            (if (gt (add u need) (upm_units))
+                (NoUnits)
+                (let hd (handle_free_at 0 shown taken)
+                  (if (ge hd (upm_handles)) (NoHandle) (Got (Alloc key u need hd)))))))))))
+
+; The first of as keyed key of need units, exactly, that this screen may
+; still take (clear_free). Exactly: on a Pi 5, keeping a handle's units for
+; a plane of another width, wider ones kept for one narrowed, blanked the
+; whole screen now and then (roadmap 0038's Log), as if the HVS held a
+; handle's size from frame to frame.
+(def clear_kept ((key int) (need int) (as (list Alloc)) (shown (list Alloc)) (taken (list Alloc))) (Option Alloc)
+  (if (is_empty as)
+      ((None Alloc))
+      (match (head as)
+        ((Alloc k u n hd)
+          (if (and (and (eq k key) (eq n need)) (clear_free (head as) shown taken))
+              (Some (head as))
+              (clear_kept key need (tail as) shown taken))))))
+
+; The first of vacated of need units, exactly, that this screen may still
+; take (clear_free).
+(def clear_taken_over ((need int) (vacated (list Alloc)) (shown (list Alloc)) (taken (list Alloc))) (Option Alloc)
+  (if (is_empty vacated)
+      ((None Alloc))
+      (match (head vacated)
+        ((Alloc k u n hd)
+          (if (and (eq n need) (clear_free (head vacated) shown taken))
+              (Some (head vacated))
+              (clear_taken_over need (tail vacated) shown taken))))))
+
+; Whether UPM allocation a, of a list of shown, may be a plane's of this
+; screen: none of taken has its handle, and it is clear of the other lists
+; of shown.
+(def clear_free ((a Alloc) (shown (list Alloc)) (taken (list Alloc))) bool
+  (match a
+    ((Alloc k u n hd)
+      (and (not (handle_used hd taken)) (alloc_clear a shown)))))
+
+; ------------------------------------------------------------------- LBM
+
+; The LBM for the plane keyed key needing need units: what a list of shown
+; gave it, if as many, free in this screen, whose own is lb, and clear of
+; all of shown (lbm_kept); else the lowest units free of both; none if
+; none are within lbm_units.
+(def lbm_got ((key int) (need int) (shown (list Alloc)) (lb (list Alloc))) (Option Alloc)
+  (match (lbm_kept key need shown shown lb)
+    ((Some a) (Some a))
+    ((None)
+      (let u (upm_free_at 0 need shown lb)
+        (if (gt (add u need) (lbm_units)) ((None Alloc)) (Some (Alloc key u need -1)))))))
+
+; The first of as keyed key of need units, exactly, that nothing in lb
+; overlaps and that is clear of all of shown.
+(def lbm_kept ((key int) (need int) (as (list Alloc)) (shown (list Alloc)) (lb (list Alloc))) (Option Alloc)
+  (if (is_empty as)
+      ((None Alloc))
+      (match (head as)
+        ((Alloc k u n hd)
+          (if (and (and (eq k key) (eq n need)) (and (lt (overlap_end u n lb) 0) (alloc_clear (head as) shown)))
+              (Some (head as))
+              (lbm_kept key need (tail as) shown lb))))))
+
+; ---------------------------------------------------------------- screens
+
+; A screen's planes and the UPM and LBM they take; or why it cannot be
+; shown. And how many pieces were left out for the rest to fit.
+(data ScreenPlan (ScreenPlan (planes (list ShowPlane)) (allocs (list Alloc)) (left int)) (NoScreenPlan (list int)))
+
+; What every plane of a screen is planned beside: the UPM and the LBM of
+; the lists the channel may still read, and the UPM of theirs that no
+; plane of this screen is keyed as.
+(data Beside (Beside (upm (list Alloc)) (lbm (list Alloc)) (vacated (list Alloc))))
+
+; What a screen is refused for: too many planes for the UPM's handles, or
+; its rows too wide for its units; or its photographs too wide for the LBM.
+(def handles_short () (list int) "the screen has too many layers for the HVS")
+(def upm_short () (list int) "the screen's layers are too wide for the HVS's line memory")
+(def lbm_short () (list int) "the screen's NV12 layers are too wide for the HVS's line buffer")
+; Or, a stack, for leaving the pointer no units to move by (pointer_room).
+(def pointer_short () (list int) "the screen's layers leave the pointer no line memory to move in")
+
+; The screen w by h of layers ls and pointer cur over bufs, of which yuv are
+; photographs, as planes beside shown, the UPM and LBM of every list the
+; channel may still read: its pieces cut to what shows on a screen as wide
+; as pieces.l0's cut_for says; and if those do not fit or take more than
+; half the UPM, whole: cut, a window's frame is four planes, so a handful of
+; windows takes the 32 handles (a board run, at five), and whole the HVS
+; fetches more but shows them. A whole frame is keyed as its title band, the
+; first of its parts, and as wide, so it keeps its UPM. If neither fits,
+; less the pieces that must go for it to (shots_fitted), whichever way
+; leaves out fewer, rather than the screen refused for good (roadmap 0038).
+(def screen_planned ((w int) (h int) (ls (list Layer)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (cur Cursor) (shown (list Alloc))) ScreenPlan
+  (let (cut (layers_shots w h ls bufs cur (cut_for w))
+        p (shots_planned cut bufs yuv shown))
+    (if (plan_light p) p
+        (not (cut_for w)) (match p ((ScreenPlan ps as n) p) ((NoScreenPlan why) (shots_fitted cut bufs yuv shown why 0)))
+        (let (whole (layers_shots w h ls bufs cur false)
+              q (shots_planned whole bufs yuv shown))
+          (match q
+            ((ScreenPlan ps as n) q)
+            ((NoScreenPlan why)
+              (plan_fuller (shots_fitted whole bufs yuv shown why 0) (shots_fitted cut bufs yuv shown why 0))))))))
+
+; The pieces of layers ls and pointer cur as shots, cut to what shows as
+; cut says.
+(def layers_shots ((w int) (h int) (ls (list Layer)) (bufs (Map int Buffer)) (cur Cursor) (cut bool)) (list Shot)
+  (pieces_shots (screen_pieces_cut w h ls bufs cur cut) (nil Shot)))
+
+; Whether p is a plan of at most half the UPM (pieces.l0's within_half).
+(def plan_light ((p ScreenPlan)) bool
+  (match p ((ScreenPlan ps as n) (within_half (allocs_of as false (nil Alloc)))) ((NoScreenPlan why) false)))
+
+; Of two plans the one there is, and of two the one that leaves out fewer
+; pieces, a first.
+(def plan_fuller ((a ScreenPlan) (b ScreenPlan)) ScreenPlan
+  (match b
+    ((NoScreenPlan why) a)
+    ((ScreenPlan qs bs m) (match a ((NoScreenPlan why) b) ((ScreenPlan ps as n) (if (le n m) a b))))))
+
+; shots, the bottom first, that do not all fit beside shown, for why, as
+; planes less the lowest that needs units it does not keep, one at a time,
+; n left out so far; and once each keeps its own, less the lowest
+; (shots_topmost). So what is left out is what moved, not what was there: a
+; piece still there as wide keeps its units, so leaving it out frees
+; nothing, and with the lowest always first the wallpaper and the windows
+; that had not moved went before the one dragged, most of the screen the
+; background every other frame. With none left, why, and the screen before
+; stays.
+(def shots_fitted ((shots (list Shot)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (shown (list Alloc)) (why (list int)) (n int)) ScreenPlan
+  (match (if (is_empty shots) (NoScreenPlan why) (shots_planned shots bufs yuv shown))
+    ((ScreenPlan ps as m) (ScreenPlan ps as n))
+    ((NoScreenPlan w2)
+      (match (without_lowest_unkept shots bufs yuv (Beside (allocs_of shown false (nil Alloc)) (allocs_of shown true (nil Alloc)) (nil Alloc)) (nil Shot))
+        ((None) (if (is_empty shots) (NoScreenPlan why) (shots_topmost (tail shots) bufs yuv shown why (add n 1))))
+        ((Some rest) (shots_fitted rest bufs yuv shown why (add n 1)))))))
+
+; shots, or as many of the topmost as fit, n left out so far; or why, if
+; none does.
+(def shots_topmost ((shots (list Shot)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (shown (list Alloc)) (why (list int)) (n int)) ScreenPlan
+  (if (is_empty shots)
+      (NoScreenPlan why)
+      (match (shots_planned shots bufs yuv shown)
+        ((ScreenPlan ps as m) (ScreenPlan ps as n))
+        ((NoScreenPlan w2) (shots_topmost (tail shots) bufs yuv shown why (add n 1))))))
+
+; shots without the lowest that does not keep what a list of b gave it
+; (shot_kept), those passed over onto acc reversed; none if each does.
+(def without_lowest_unkept ((shots (list Shot)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (b Beside) (acc (list Shot))) (Option (list Shot))
+  (if (is_empty shots) ((None (list Shot)))
+      (shot_kept (head shots) bufs yuv b) (without_lowest_unkept (tail shots) bufs yuv b (cons (head shots) acc))
+      (Some (rev_onto acc (tail shots)))))
+
+; Whether shot s would keep all the UPM and LBM it needs from the lists of
+; b (clear_kept, lbm_kept).
+(def shot_kept ((s Shot) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (b Beside)) bool
+  (match (.piece s)
+    ((Piece r addr pitch alpha key cover)
+      (match (map_get yuv (piece_buffer key))
+        ((None) (upm_held key (upm_for (mul 4 (.w r))) b))
+        ((Some n)
+          (let o (yuv_origin n (buffer_base bufs key) addr)
+            (and (upm_held key (upm_for (nv12_row (yuv_memory n (.ox o)) (.ys n))) b)
+                 (and (upm_held (chroma_key key) (upm_for (nv12_row (yuv_memory n (.ox o)) (.cs n))) b)
+                      (match (lbm_kept key (crop_lbm (.crop s) (.w r) (odd (.ox o))) (.lbm b) (.lbm b) (nil Alloc)) ((None) false) ((Some a) true))))))))))
+
+; Whether a plane keyed key of need units keeps its own of a list of b.
+(def upm_held ((key int) (need int) (b Beside)) bool
+  (match (clear_kept key need (.upm b) (.upm b) (nil Alloc)) ((None) false) ((Some a) true)))
+
+; Where the HVS reaches the buffer the piece keyed key is of; 0 if bufs
+; has none.
+(def buffer_base ((bufs (Map int Buffer)) (key int)) int
+  (match (map_get bufs (piece_buffer key)) ((Some b) (.addr b)) ((None) 0)))
+
+; ------------------------------------------------------------ the pointer
+
+; Whether the pointer can go anywhere over a screen that took the UPM as,
+; beside shown, so that no move of it is refused: whether n more pointers
+; would fit, 2 for that. Cut at an edge it is another width, and so may
+; not keep its units (clear_kept), and needs others clear of those it had
+; in the list before; with room for two, wherever it is, one is clear.
+(def pointer_room ((shown (list Alloc)) (as (list Alloc)) (n int)) bool
+  (if (eq n 0)
+      true
+      (let (need (upm_for 256)
+            u (upm_free_at 0 need shown as)
+            hd (handle_free_at 0 shown as))
+        (if (or (gt (add u need) (upm_units)) (ge hd (upm_handles)))
+            false
+            (pointer_room shown (cons (Alloc -1 u need hd) as) (sub n 1))))))
+
+; A piece of the screen as its plane is to show it: how it looks, a
+; photograph's its opacity alone, as its pixels have no alpha; and what it
+; fetches, from within a pixel or scaled only if a photograph's.
+(data Shot (Shot (piece Piece) (look Look) (crop Crop)))
+
+; pieces as shots, whole and not filtered, after acc reversed: the pixels
+; of one with alpha have their own.
+(def pieces_shots ((pieces (list Piece)) (acc (list Shot))) (list Shot)
+  (if (is_empty pieces)
+      (rev acc)
+      (match (head pieces)
+        ((Piece r addr pitch alpha key cover)
+          (pieces_shots (tail pieces) (cons (Shot (head pieces) (look_of alpha) (crop_own (.w r) (.h r) (fine_none))) acc))))))
+
+; shots, the bottom first, as planes beside shown.
+(def shots_planned ((shots (list Shot)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (shown (list Alloc))) ScreenPlan
+  (let upm (allocs_of shown false (nil Alloc))
+    (planes_planned shots bufs yuv
+      (Beside upm (allocs_of shown true (nil Alloc)) (allocs_unkeyed upm (planes_keys shots yuv (nil int)) (nil Alloc)))
+      (nil Alloc) (nil Alloc) (nil ShowPlane))))
+
+; The keys of shots's UPM, onto acc: each piece's, and for a photograph's
+; its chroma's too (chroma_key).
+(def planes_keys ((shots (list Shot)) (yuv (Map int Nv12)) (acc (list int))) (list int)
+  (if (is_empty shots)
+      acc
+      (match (.piece (head shots))
+        ((Piece r addr pitch alpha key cover)
+          (planes_keys (tail shots) yuv
+            (if (map_has yuv (piece_buffer key)) (cons key (cons (chroma_key key) acc)) (cons key acc)))))))
+
+; The buffer the piece keyed key is of (pieces.l0's keys).
+(def piece_buffer ((key int)) int (div key 16))
+
+; The key of the chroma of the piece keyed key, which no piece has: theirs
+; are 16 times a buffer's id plus 0 to 3 or 8 to 11.
+(def chroma_key ((key int)) int (add key 4))
+
+; The rest of shots as planes after acc reversed, beside b, taken the UPM
+; and lb the LBM this screen has taken already, both reversed.
+(def planes_planned ((shots (list Shot)) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (b Beside) (taken (list Alloc)) (lb (list Alloc)) (acc (list ShowPlane))) ScreenPlan
+  (if (is_empty shots)
+      (ScreenPlan (rev acc) (append (rev taken) (rev lb)) 0)
+      (match (shot_planned (head shots) bufs yuv b taken lb)
+        ((NoPiecePlan why) (NoScreenPlan why))
+        ((PiecePlan p ups lbs)
+          (planes_planned (tail shots) bufs yuv b (rev_onto ups taken) (rev_onto lbs lb) (cons p acc))))))
+
+; A piece planned: its plane, and the UPM and LBM it takes; or why it
+; cannot be.
+(data PiecePlan (PiecePlan (plane ShowPlane) (upm (list Alloc)) (lbm (list Alloc))) (NoPiecePlan (list int)))
+
+; Shot s as a plane beside b: a photograph's if its buffer is one of yuv,
+; else a packed one.
+(def shot_planned ((s Shot) (bufs (Map int Buffer)) (yuv (Map int Nv12)) (b Beside) (taken (list Alloc)) (lb (list Alloc))) PiecePlan
+  (match (.piece s)
+    ((Piece r addr pitch alpha key cover)
+      (match (map_get yuv (piece_buffer key))
+        ((Some n)
+          (let base (buffer_base bufs key)
+            (photo_planned n base r (yuv_origin n base addr) (.a (.look s)) (.crop s) key b taken lb)))
+        ((None)
+          (match (clear_got key (upm_for (mul 4 (.w r))) (.upm b) (.vacated b) taken)
+            ((NoUnits) (NoPiecePlan (upm_short)))
+            ((NoHandle) (NoPiecePlan (handles_short)))
+            ((Got a)
+              (match a
+                ((Alloc k u m hd)
+                  (PiecePlan (PlanePacked (Looked (Plane (.x r) (.y r) (.w r) (.h r) addr pitch u hd alpha) (.look s)))
+                             (cons a (nil Alloc)) (nil Alloc)))))))))))
+
+; The piece keyed key of photograph n, its stand-in from base, in
+; rectangle r and cut at o, at opacity a and fetching c: its luma's UPM
+; and its chroma's, each sized by its pitch, or in columns by its width
+; (nv12_row), as Linux's vc6_upm_size sizes them, and its LBM (crop_lbm).
+(def photo_planned ((n Nv12) (base int) (r Rect) (o Origin) (a int) (c Crop) (key int) (b Beside) (taken (list Alloc)) (lb (list Alloc))) PiecePlan
+  (match (clear_got key (upm_for (nv12_row (yuv_memory n (.ox o)) (.ys n))) (.upm b) (.vacated b) taken)
+    ((NoUnits) (NoPiecePlan (upm_short)))
+    ((NoHandle) (NoPiecePlan (handles_short)))
+    ((Got ya)
+      (match (clear_got (chroma_key key) (upm_for (nv12_row (yuv_memory n (.ox o)) (.cs n))) (.upm b) (.vacated b) (cons ya taken))
+        ((NoUnits) (NoPiecePlan (upm_short)))
+        ((NoHandle) (NoPiecePlan (handles_short)))
+        ((Got ca)
+          (match (lbm_got key (crop_lbm c (.w r) (odd (.ox o))) (.lbm b) lb)
+            ((None) (NoPiecePlan (lbm_short)))
+            ((Some la)
+              (PiecePlan (PlaneNv12 (yuv_plane n base r o a c ya ca (alloc_unit la))) (cons ya (cons ca (nil Alloc))) (cons la (nil Alloc))))))))))
+
+; The LBM a plane w pixels wide on the screen takes, fetching c, from an
+; odd pixel if xodd. One filtered, scaled or not, is always given what the
+; most it could fetch takes, at 2/3 its size (stack.l0's scale_shown), so
+; that a zoom or a pan needs as many units at each step and keeps its own,
+; a zoom passing through its own size too. Otherwise two fading at 3840
+; wide, 361 units each at the most, would need new ones beside those shown,
+; of 1,024.
+(def crop_lbm ((c Crop) (w int) (xodd bool)) int
+  (lbm_for (if (or (.filter c) (crop_scaled c)) (add (ceil_div (mul 3 w) 2) 1) w) xodd))

@@ -1,0 +1,330 @@
+; relay.l0 -- a full-screen client's display requests made the driver's, and
+; the driver's notices the client's, so that a program that speaks the
+; display protocol (display.l0) can do so through wm. The driver then has
+; one client, wm, whose buffers and the program's are told apart by their
+; IDs. Pure: it says what to ask, what to share first and what to give up,
+; and its caller, fullscreen.l0 with wm.l0, does it.
+;
+; A request goes so: relay_asked says what to do. If that is to share
+; pages with the driver, relay_shared notes where the driver has them and
+; relay_asked is called again; if it is to ask, relay_answered is given the
+; driver's reply and has the client's. relay_noticed is given each notice of
+; the driver's. When the client is gone, relay_ended says what to ask to
+; leave nothing of it in the driver.
+;
+; What changes on the way: a buffer's ID, up by relay_id_base; a page
+; address, from wm's to the driver's; a port, to wm's; and a clip's number,
+; up by the last of the clients before, since the driver, which takes them
+; all for one client, wants each higher than the one before it. An error's
+; words are the driver's, so an ID in them is the driver's too.
+
+; ------------------------------------------------------------- the state
+
+; Pages a client shared with wm and wm with the driver: where wm has them,
+; how many, and where the driver has them.
+(data RelayRun (RelayRun (va int) (pages int) (there int)))
+
+; What wm keeps of a full-screen client: the runs of pages, by where wm has
+; them; its buffers, by its own IDs, each the run it is in; its clips whose
+; input areas the driver still has, by the driver's numbers, each the run;
+; how far its clips' numbers go up; the highest number the driver has
+; been given, and that of the clip open, 0 for none; and the ports it named
+; for frames and releases, for stacks and for clips, -1 for none.
+(data Relay
+  (Relay (runs (Map int RelayRun)) (bufs (Map int int)) (areas (Map int int)) (base int) (last int) (open int)
+         (frames int) (stacks int) (clips int)))
+
+; A client that has asked nothing yet, the clips of those before it having
+; gone up to last, 0 if there were none.
+(def relay_new ((last int)) Relay
+  (Relay ((MapEmpty int RelayRun)) ((MapEmpty int int)) ((MapEmpty int int)) last last 0 -1 -1 -1))
+
+; What a client's IDs go up by, past all of wm's own; its own are below it,
+; and the sum is still one display_server.l0's max_buffer_id allows.
+(def relay_id_base () int 500000)
+
+; Whether a client may name a buffer id.
+(def relay_id_ok ((id int)) bool (and (ge id 0) (lt id (relay_id_base))))
+
+; ------------------------------------------------------------- requests
+
+; What a request sent on was, for its reply to be read by: one that leaves
+; nothing to note; info; buffer id given in the run at va; id forgotten; a
+; numbered stack, its notices to port; a clip, by the driver's number,
+; opened with its notices to port, its record in the run at rva and its
+; input area in that at iva; and that clip closed.
+(data RelaySent
+  (SentPlain) (SentInfo) (SentBuffer (id int) (va int)) (SentForget (id int)) (SentStack (port int))
+  (SentClip (clip int) (port int) (rva int) (iva int)) (SentClose (clip int)))
+
+; What to do with a request: ask the driver this body; first share these
+; pages with it; or answer the client, the driver not asked.
+(data Relaying
+  (RelayAsk (body (list int)) (sent RelaySent))
+  (RelayShare (va int) (pages int))
+  (RelayAnswer (r Relay) (reply (list int))))
+
+; A request refused, for why.
+(def relay_refused ((r Relay) (why (list int))) Relaying (RelayAnswer r (append "error: " why)))
+
+; What to do with body, asked by the client; port is wm's own for the
+; driver's notices.
+(def relay_asked ((r Relay) (body (list int)) (port int)) Relaying
+  (let ws (split_spaces body)
+    (if (is_empty ws) (relay_refused r "no request")
+        (any_eq (head ws) (split_spaces "nv12 nv12col")) (relay_photo r (head ws) (tail ws))
+        (match (word_numbers (tail ws))
+          ((None) (relay_refused r (append (head ws) "'s arguments must be numbers")))
+          ((Some ns) (relay_numbers r (head ws) ns (length ns) port))))))
+
+; Request op, its n numbers ns.
+(def relay_numbers ((r Relay) (op (list int)) (ns (list int)) (n int) (port int)) Relaying
+  (if (and (eq op "info") (eq n 0)) (RelayAsk op (SentInfo))
+      (and (eq op "frames") (eq n 1)) (relay_frames r (head ns))
+      (or (and (eq op "buffer") (and (ge n 4) (le n 6))) (and (eq op "premult") (eq n 6))) (relay_buffer r op ns (relay_pages ns n) (nil (list int)))
+      (and (eq op "forget") (eq n 1)) (relay_ids_asked r op ns 1 (SentForget (head ns)))
+      (and (eq op "layers") (eq (mod n 4) 0)) (relay_ids_asked r op ns 4 (SentPlain))
+      (and (eq op "damage") (and (gt n 0) (eq (mod n 5) 0))) (relay_ids_asked r op ns 5 (SentPlain))
+      (and (eq op "background") (eq n 3)) (RelayAsk (request_of op ns) (SentPlain))
+      (any_eq op (split_spaces "stack stackfine stackzoom")) (relay_ids_asked r op ns (relay_stack_size op) (SentPlain))
+      (any_eq op (split_spaces "stackdone stackfinedone stackzoomdone")) (relay_numbered r op ns port)
+      (relay_clip_numbers r op ns n port)))
+
+; relay_numbers for a clip's requests, and for those not served.
+(def relay_clip_numbers ((r Relay) (op (list int)) (ns (list int)) (n int) (port int)) Relaying
+  (if (and (eq op "clipopen") (eq n 6)) (relay_clipopen r ns port)
+      (and (eq op "clipframe") (eq n 4)) (relay_clipframe r ns)
+      (and (eq op "clipclose") (eq n 1)) (relay_clipclose r (head ns))
+      (any_eq op (split_spaces "cursor move shape capture")) (relay_refused r (append op " is not served to a full-screen window"))
+      (relay_refused r (append "no request " op))))
+
+; frames PORT, answered here, as the driver tells wm already. The last port
+; named is the one told.
+(def relay_frames ((r Relay) (port int)) Relaying
+  (if (lt port 0) (relay_refused r "frames takes a port") (RelayAnswer (.frames r port) "ok")))
+
+; Why an ID is refused.
+(def relay_id_why () (list int) (append "a full-screen window's buffer IDs are 0 to " (digits (sub (relay_id_base) 1))))
+
+; ns with the first of every k of them, a buffer's ID, made the driver's, i
+; the place among its k of the next, after the reversed acc; none if one is
+; no client's.
+(def relay_ids ((ns (list int)) (k int) (i int) (acc (list int))) (Option (list int))
+  (if (is_empty ns) (Some (rev acc))
+      (gt i 0) (relay_ids (tail ns) k (mod (add i 1) k) (cons (head ns) acc))
+      (relay_id_ok (head ns)) (relay_ids (tail ns) k (mod 1 k) (cons (add (head ns) (relay_id_base)) acc))
+      ((None (list int)))))
+
+; Request op, its numbers ns k for each buffer, its ID first, sent on.
+(def relay_ids_asked ((r Relay) (op (list int)) (ns (list int)) (k int) (sent RelaySent)) Relaying
+  (if (not (eq (mod (length ns) k) 0)) (relay_refused r (append op (append "'s layers are " (append (digits k) " numbers each"))))
+      (match (relay_ids ns k 0 (nil int))
+        ((None) (relay_refused r (relay_id_why)))
+        ((Some up) (RelayAsk (request_of op up) sent)))))
+
+; How many numbers a layer of stack request op is, numbered or not.
+(def relay_stack_size ((op (list int))) int
+  (if (starts_with op "stackzoom") 14 (starts_with op "stackfine") 12 10))
+
+; Numbered stack op, ns its port and then its layers, sent on with wm's
+; port in place of the client's.
+(def relay_numbered ((r Relay) (op (list int)) (ns (list int)) (port int)) Relaying
+  (let k (relay_stack_size op)
+    (if (is_empty ns) (relay_refused r "a numbered stack takes a port")
+        (lt (head ns) 0) (relay_refused r "a numbered stack takes a port")
+        (match (relay_ids_asked r op (tail ns) k (SentStack (head ns)))
+          ((RelayAnswer r2 why) (RelayAnswer r2 why))
+          ((RelayShare va n) (RelayShare va n))
+          ((RelayAsk body sent) (RelayAsk (append op (append " " (append (digits port) (drop body (length op))))) sent))))))
+
+; -------------------------------------------------------------- buffers
+
+; The most rows, or pixels in a row, relay_pages counts pages for: past any
+; driver's buffer, and small enough that their product is no trouble.
+(def relay_side_max () int 65536)
+
+; The pages of a buffer or premult request's n numbers ns: those its rows
+; fill, or its fifth number if that is more, as the driver counts them; 0
+; if its numbers are no buffer's.
+(def relay_pages ((ns (list int)) (n int)) int
+  (let (h (nth ns 2)
+        sd (if (eq n 6) (nth ns 5) (nth ns 1))
+        said (if (ge n 5) (nth ns 4) 0))
+    (if (or (or (lt h 1) (gt h (relay_side_max))) (or (lt sd 1) (gt sd (relay_side_max)))) 0
+        (max said (pages_for (mul (mul sd h) 4))))))
+
+; nv12 or nv12col, op, its words ws: eight numbers, then its matrix and
+; range, which are left to the driver.
+(def relay_photo ((r Relay) (op (list int)) (ws (list (list int)))) Relaying
+  (match (word_numbers (take ws 8))
+    ((None) (relay_refused r (append op "'s first eight arguments must be numbers")))
+    ((Some ns)
+      (if (not (eq (length ws) 10)) (relay_refused r (append op " takes eight numbers, a matrix and a range"))
+          (relay_buffer r op ns (nth ns 4) (drop ws 8))))))
+
+; Request op that gives a buffer, its numbers ns, ID W H VA first, and then
+; the words more, in pages pages: those pages shared with the driver first,
+; if it has not been given them.
+(def relay_buffer ((r Relay) (op (list int)) (ns (list int)) (pages int) (more (list (list int)))) Relaying
+  (let (id (nth ns 0) va (nth ns 3))
+    (if (not (relay_id_ok id)) (relay_refused r (relay_id_why))
+        (lt pages 1) (relay_refused r "a buffer's numbers are not a buffer's")
+        (match (map_get (.runs r) va)
+          ((None) (RelayShare va pages))
+          ((Some run)
+            (if (gt pages (.pages run)) (relay_refused r "the buffer's pages are already shared, fewer of them")
+                (let up (cons (add id (relay_id_base)) (cons (nth ns 1) (cons (nth ns 2) (cons (.there run) (drop ns 4)))))
+                  (RelayAsk (unwords (cons op (append (numbers_words up) more))) (SentBuffer id va)))))))))
+
+; The pages pages at va, which relay_asked had shared, are at there in the
+; driver.
+(def relay_shared ((r Relay) (va int) (pages int) (there int)) Relay
+  (.runs r (map_put (.runs r) va (RelayRun va pages there))))
+
+; ---------------------------------------------------------------- clips
+
+; The most bytes a clip's record may be said to have here: more than any
+; driver takes, and what one share may hold.
+(def relay_record_max () int 67108864)
+
+; clipopen's numbers, CLIP PORT RVA RLEN IVA IPAGES: the record's pages
+; shared first, then the input area's.
+(def relay_clipopen ((r Relay) (ns (list int)) (port int)) Relaying
+  (let (clip (nth ns 0) rva (nth ns 2) rlen (nth ns 3) iva (nth ns 4) ipages (nth ns 5))
+    (if (lt clip 1) (relay_refused r "a clip's number is from 1")
+        (lt (nth ns 1) 0) (relay_refused r "a clip takes a port")
+        (or (lt rlen 1) (gt rlen (relay_record_max))) (relay_refused r "a clip's record is of the wrong size")
+        (lt ipages 1) (relay_refused r "a clip's input area has no pages")
+        (match (map_get (.runs r) rva)
+          ((None) (RelayShare rva (pages_for rlen)))
+          ((Some rec)
+            (match (map_get (.runs r) iva)
+              ((None) (RelayShare iva ipages))
+              ((Some area)
+                (if (or (gt (pages_for rlen) (.pages rec)) (gt ipages (.pages area))) (relay_refused r "the clip's pages are already shared, fewer of them")
+                    (let up (add clip (.base r))
+                      (RelayAsk (clipopen_request (ClipOpening up port rva rlen iva ipages) (.there rec) (.there area))
+                                (SentClip up (nth ns 1) rva iva)))))))))))
+
+; clipframe's numbers, CLIP FRAME ID OFF.
+(def relay_clipframe ((r Relay) (ns (list int))) Relaying
+  (if (lt (head ns) 1) (relay_refused r "a clip's number is from 1")
+      (not (relay_id_ok (nth ns 2))) (relay_refused r (relay_id_why))
+      (RelayAsk (clipframe_request (add (head ns) (.base r)) (nth ns 1) (add (nth ns 2) (relay_id_base)) (nth ns 3)) (SentPlain))))
+
+; clipclose CLIP.
+(def relay_clipclose ((r Relay) (clip int)) Relaying
+  (if (lt clip 1) (relay_refused r "a clip's number is from 1")
+      (let up (add clip (.base r)) (RelayAsk (request_of "clipclose" (cons up (nil int))) (SentClose up)))))
+
+; -------------------------------------------------------------- replies
+
+; What came of a request sent on: the state after it, the client's reply,
+; and the runs wm is to give up its own mapping of, as the driver has.
+(data RelayReply (RelayReply (r Relay) (reply (list int)) (gone (list RelayRun))))
+
+; What ends a refusal whose pages the driver has given up already.
+(def relay_back_words () (list int) "; the pages were given back")
+
+; The driver answered reply to what sent was.
+(def relay_answered ((r Relay) (sent RelaySent) (reply (list int))) RelayReply
+  (match sent
+    ((SentPlain) (RelayReply r reply (nil RelayRun)))
+    ((SentInfo) (RelayReply r (relay_info reply) (nil RelayRun)))
+    ((SentStack port) (RelayReply (if (starts_with reply "stack ") (.stacks r port) r) reply (nil RelayRun)))
+    ((SentClose clip) (RelayReply (if (eq reply "ok") (relay_closed r clip) r) reply (nil RelayRun)))
+    ((SentForget id)
+      (match (if (eq reply "ok") (map_get (.bufs r) id) ((None int)))
+        ((None) (RelayReply r reply (nil RelayRun)))
+        ((Some va) (relay_left (.bufs r (map_remove (.bufs r) id)) reply (cons va (nil int)) (nil RelayRun)))))
+    ((SentBuffer id va)
+      (if (eq reply "ok")
+          (let was (match (map_get (.bufs r) id) ((None) (nil int)) ((Some old) (cons old (nil int))))
+            (relay_left (.bufs r (map_put (.bufs r) id va)) reply was (nil RelayRun)))
+          (relay_left r reply (if (ends_with reply (relay_back_words)) (cons va (nil int)) (nil int)) (nil RelayRun))))
+    ((SentClip clip port rva iva)
+      (if (eq reply "ok")
+          (let r2 (.areas r (map_put (.areas r) clip iva))
+            (relay_left (.clips (.open (.last r2 clip) clip) port) reply (cons rva (nil int)) (nil RelayRun)))
+          (relay_left r reply (cons rva (cons iva (nil int))) (nil RelayRun))))))
+
+; info's reply without the driver's word for a pointer of its own, as wm
+; keeps that.
+(def relay_info ((reply (list int))) (list int) (unwords (relay_words_but (split_spaces reply) "cursor" (nil (list int)))))
+
+; ws without any that is w, after the reversed acc.
+(def relay_words_but ((ws (list (list int))) (w (list int)) (acc (list (list int)))) (list (list int))
+  (if (is_empty ws) (rev acc) (relay_words_but (tail ws) w (if (eq (head ws) w) acc (cons (head ws) acc)))))
+
+; r with the clip open, if it is clip, open no more.
+(def relay_closed ((r Relay) (clip int)) Relay (if (eq (.open r) clip) (.open r 0) r))
+
+; reply, with each run of vas that no buffer and no clip's input area is in
+; any longer out of r and onto gone.
+(def relay_left ((r Relay) (reply (list int)) (vas (list int)) (gone (list RelayRun))) RelayReply
+  (if (is_empty vas) (RelayReply r reply (rev gone))
+      (relay_in_use r (head vas)) (relay_left r reply (tail vas) gone)
+      (match (map_get (.runs r) (head vas))
+        ((None) (relay_left r reply (tail vas) gone))
+        ((Some run) (relay_left (.runs r (map_remove (.runs r) (head vas))) reply (tail vas) (cons run gone))))))
+
+; Whether a buffer or a clip's input area is in the run at va.
+(def relay_in_use ((r Relay) (va int)) bool
+  (or (any_eq va (map_values (.bufs r))) (any_eq va (map_values (.areas r)))))
+
+; -------------------------------------------------------------- notices
+
+; What a notice of the driver's is: one to tell the client, at port, and the
+; runs to give up as wm's; or none of the client's, as a release of a
+; buffer of wm's own is, or one of a client's before it, or one it named no
+; port for.
+(data RelayHeard (RelayTell (r Relay) (port int) (notice (list int)) (gone (list RelayRun))) (RelayNotTheirs))
+
+; Notice m of the driver's, for the client whose process is pid.
+(def relay_noticed ((r Relay) (m Message) (pid int)) RelayHeard
+  (let (fr (display_frame_of m) rel (display_release_of m))
+    (if (ge fr 0) (relay_told r (.frames r) (shown_notice fr))
+        (ge rel (relay_id_base)) (relay_told r (.frames r) (release_notice (sub rel (relay_id_base))))
+        (ge rel 0) (RelayNotTheirs)
+        (match (tagged_u32s m "stk" 2)
+          ((Some ns) (relay_told r (.stacks r) (append "stk" (append (u32_le pid) (u32_le (nth ns 1))))))
+          ((None) (match (display_clip_of m) ((Some c) (relay_clip_noticed r c pid)) ((None) (RelayNotTheirs))))))))
+
+; notice, told the client at port, if it named one.
+(def relay_told ((r Relay) (port int) (notice (list int))) RelayHeard
+  (if (lt port 0) (RelayNotTheirs) (RelayTell r port notice (nil RelayRun))))
+
+; A clip's notice c: its number the client's again, and, once it has
+; ended, its input area given up, as the driver has by then.
+(def relay_clip_noticed ((r Relay) (c ClipNotice) (pid int)) RelayHeard
+  (if (or (le (.clip c) (.base r)) (lt (.clips r) 0)) (RelayNotTheirs)
+      (let (port (.clips r) notice (relay_clip_notice c pid (sub (.clip c) (.base r))))
+        (match (if (gt (.state c) 0) (map_get (.areas r) (.clip c)) ((None int)))
+          ((None) (RelayTell (if (gt (.state c) 0) (relay_closed r (.clip c)) r) port notice (nil RelayRun)))
+          ((Some va)
+            (match (relay_left (relay_closed (.areas r (map_remove (.areas r) (.clip c))) (.clip c)) "" (cons va (nil int)) (nil RelayRun))
+              ((RelayReply r2 reply gone) (RelayTell r2 port notice gone))))))))
+
+; c's notice as the client pid is told it, of its clip clip.
+(def relay_clip_notice ((c ClipNotice) (pid int) (clip int)) (list int)
+  (append "clp" (append (u32_le pid) (append (u32_le clip) (append (u32_le (.done c)) (append (u32_le (.failed c)) (append (u32_le (.live c)) (u32_le (.state c)))))))))
+
+; -------------------------------------------------------------- the end
+
+; A client gone: the state for the next; what to ask the driver, in order,
+; once a screen without its buffers is asked; and every run, for wm to give
+; up.
+(data RelayEnd (RelayEnd (next Relay) (asks (list (list int))) (gone (list RelayRun))))
+
+; What the end of r's client leaves to do: the clip open closed, and each
+; buffer forgotten.
+(def relay_ended ((r Relay)) RelayEnd
+  (let forgets (relay_forgets (sort (map_keys (.bufs r))) (nil (list int)))
+    (RelayEnd (relay_new (.last r))
+              (if (gt (.open r) 0) (cons (request_of "clipclose" (cons (.open r) (nil int))) forgets) forgets)
+              (sort (map_values (.runs r))))))
+
+; A forget of each of the client's ids, after the reversed acc.
+(def relay_forgets ((ids (list int)) (acc (list (list int)))) (list (list int))
+  (if (is_empty ids) (rev acc)
+      (relay_forgets (tail ids) (cons (request_of "forget" (cons (add (head ids) (relay_id_base)) (nil int))) acc))))

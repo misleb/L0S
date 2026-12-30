@@ -1,0 +1,207 @@
+; testcard.l0 -- the color bars of a television's test card over the whole
+; screen, in the screen's own pixels: a full-screen window of the
+; compositor's (wm.l0's window_fullscreen), and the smallest program that
+; is one. It has two buffers, the bars and the bars the other way round,
+; and draws each once: Space shows the other, Esc closes the window and
+; ends, and q ends without a word to the compositor, which then closes it.
+; It says how many frames and releases the display told it. testcard hang
+; heeds nothing, not even a close: what F11 is for. testcard time asks the
+; display the same requests through the compositor and straight, in turn,
+; says how long each took, and ends.
+
+; Fails, saying why.
+(def complain ((why (list int))) int (complain_as "testcard" why))
+
+; The bars, from the left: white, yellow, cyan, green, magenta, red, blue
+; and black.
+(def card_colors () (list int)
+  (cons 16777215 (cons 16776960 (cons 65535 (cons 65280 (cons 16711935 (cons 16711680 (cons 255 (cons 0 (nil int))))))))))
+
+; colors, each a bar of c's whole height, the nth of eight across its
+; width.
+(def card_bars ((c Canvas) (colors (list int)) (n int)) Canvas
+  (if (is_empty colors) c
+      (let (w (canvas_w c)
+            x0 (div (mul n w) 8)
+            x1 (div (mul (add n 1) w) 8))
+        (card_bars (fill_rect c x0 0 (sub x1 x0) (canvas_h c) (head colors)) (tail colors) (add n 1)))))
+
+; What the card does with a message: ends, having closed its window or
+; not; shows the other buffer; counts a frame or a release; or nothing.
+(data CardAct (CardClose) (CardQuit) (CardTurn) (CardFrame) (CardRelease) (CardNone))
+
+; What the message m asks.
+(def card_act ((m Message)) CardAct
+  (match (win_notice_of m)
+    ((WinNotice id at)
+      (if (is_close_notice_at m at) (CardClose) (card_key (key_event_at m at))))
+    ((NoWinNotice)
+      (if (ge (display_frame_of m) 0) (CardFrame)
+          (ge (display_release_of m) 0) (CardRelease)
+          (CardNone)))))
+
+; What a key asks, as it is pressed: Esc, KEY_ESC, to close; q, KEY_Q, to
+; end; and Space, KEY_SPACE, the bars turned round.
+(def card_key ((k (Option KeyEvent))) CardAct
+  (match k
+    ((None) (CardNone))
+    ((Some e)
+      (if (not (eq (.value e) 1)) (CardNone)
+          (eq (.code e) 1) (CardClose)
+          (eq (.code e) 16) (CardQuit)
+          (eq (.code e) 57) (CardTurn)
+          (CardNone)))))
+
+; What the card says as it ends, having been told frames and releases.
+(def card_line ((frames int) (releases int)) (list int)
+  (append "testcard: " (append (digits frames) (append " frames, " (append (digits releases) " releases\n")))))
+
+; The card over the whole screen, how "hang", "time" or "" for neither.
+(def testcard ((how (list int))) int
+  (let (c (compositor_open)
+        note (port_new))
+    (match c
+      ((NoCompositor why) (complain why))
+      ((Compositor port rp pid s)
+        (match (window_fullscreen c note "Test Card")
+          ((WindowNotFull why) (complain why))
+          ((WindowFull id screen) (card_opened c id (display_at_port screen) note how)))))))
+
+; The window id opened, its screen d: its two buffers drawn and given, and
+; the first shown.
+(def card_opened ((c Compositor) (id int) (d Display) (note int) (how (list int))) int
+  (match (display_info d)
+    ((NoInfo why) (complain (append "the screen: " why)))
+    ((Info d1 i)
+      (let (d2 (display_at_scale d1 1)
+            f (display_frames d2 note)
+            a (card_buffer d2 0 (.w i) (.h i) (card_colors))
+            b (card_buffer d2 1 (.w i) (.h i) (rev (card_colors)))
+            e (if (not (is_empty f)) f (not (is_empty a)) a (not (is_empty b)) b (card_shown d2 0)))
+        (if (not (is_empty e)) (complain e)
+            (eq how "time") (card_timed c id d2 (display_at_scale (display_open) 1) note)
+            (card_loop c id d2 note (eq how "hang") 0 0 0))))))
+
+; Buffer id of d, w by h, made and drawn with bars of colors, and given:
+; empty, or why not.
+(def card_buffer ((d Display) (id int) (w int) (h int) (colors (list int))) (list int)
+  (let n (pages_for (mul (mul w h) 4))
+    (match (shm_region n "the bars")
+      ((NoShmRegion why) why)
+      ((ShmRegion va r)
+        (let (c (card_bars (Canvas r w h 0) colors 0)
+              e (display_buffer d id w h va n)
+              k (close_region r))
+          (if (is_empty e) (display_damage d id (Rect 0 0 w h)) e))))))
+
+; Buffer id alone on the screen: empty, or why not.
+(def card_shown ((d Display) (id int)) (list int)
+  (display_layers d (cons (Placed id 0 0 0) (nil Placed))))
+
+; Messages heeded, buffer shown on the screen, frames and releases told so
+; far, until one ends it.
+(def card_loop ((c Compositor) (id int) (d Display) (note int) (hang bool) (shown int) (frames int) (releases int)) int
+  (let m (port_receive note)
+    (if (eq m (RecvFailed)) (complain "its port is gone")
+        hang (card_loop c id d note hang shown frames releases)
+        (match (card_act m)
+          ((CardClose) (let (e (window_close c id)) (if (is_empty e) (card_done frames releases) (complain e))))
+          ((CardQuit) (card_done frames releases))
+          ((CardTurn)
+            (let e (card_shown d (sub 1 shown))
+              (if (is_empty e) (card_loop c id d note hang (sub 1 shown) frames releases) (complain e))))
+          ((CardFrame) (card_loop c id d note hang shown (add frames 1) releases))
+          ((CardRelease) (card_loop c id d note hang shown frames (add releases 1)))
+          ((CardNone) (card_loop c id d note hang shown frames releases))))))
+
+; ----------------------------------------------------------------- timing
+
+; What the compositor adds to a full-screen window's buffer IDs on their
+; way to the display (user/sbin/wm/relay.l0's relay_id_base), so that a
+; request asked straight can name the same buffer.
+(def card_raised () int 500000)
+
+; How many times each request is asked each way, and the ns waited before
+; each, so that each finds the display idle.
+(def card_rounds () int 200)
+(def card_pause_ns () int 5000000)
+
+; The requests timed.
+(data CardAsk (CardInfo) (CardDamage) (CardLayers))
+
+; Request a, as the line about it names it.
+(def card_ask_name ((a CardAsk)) (list int)
+  (match a ((CardInfo) "info") ((CardDamage) "damage") ((CardLayers) "layers")))
+
+; Request a of display d, about buffer id: empty, or why not. The damage
+; is 64 by 64 pixels.
+(def card_ask ((d Display) (a CardAsk) (id int)) (list int)
+  (match a
+    ((CardInfo) (match (display_info d) ((Info d1 i) "") ((NoInfo why) why)))
+    ((CardDamage) (display_damage d id (Rect 0 0 64 64)))
+    ((CardLayers) (card_shown d id))))
+
+; How long each asking took, in ns, last first, or why one was refused.
+(data CardTimes (CardTimes (via (list int)) (straight (list int))) (CardUntimed (why (list int))))
+
+; Request a asked left more times each way, through the compositor, via,
+; about buffer 0, and then straight about buffer 1, so that every layers
+; changes the screen; the notices come to note since taken each time.
+(def card_times ((via Display) (straight Display) (note int) (a CardAsk) (left int) (vs (list int)) (ss (list int))) CardTimes
+  (if (eq left 0) (CardTimes vs ss)
+      (let (n (card_drained note)
+            p (sleep_ns (card_pause_ns))
+            t0 (clock_ns)
+            e (card_ask via a 0)
+            t1 (clock_ns)
+            q (sleep_ns (card_pause_ns))
+            t2 (clock_ns)
+            f (card_ask straight a (add (card_raised) 1))
+            t3 (clock_ns))
+        (if (not (is_empty e)) (CardUntimed e)
+            (not (is_empty f)) (CardUntimed (append "straight: " f))
+            (card_times via straight note a (sub left 1) (cons (sub t1 t0) vs) (cons (sub t3 t2) ss))))))
+
+; Every message waiting on port note taken and dropped.
+(def card_drained ((note int)) int
+  (if (eq (port_try_receive note) (RecvFailed)) 0 (card_drained note)))
+
+; Times ts, in ns, one at least, as their median, nine in ten and longest,
+; in whole microseconds.
+(def card_spread ((ts (list int))) (list int)
+  (let (s (sort ts)
+        n (length s)
+        us (card_us (nth s (div n 2)))
+        most (card_us (nth s (div (mul n 9) 10)))
+        worst (card_us (nth s (sub n 1))))
+    (append us (append "/" (append most (append "/" (append worst " us")))))))
+
+; ns in whole microseconds.
+(def card_us ((ns int)) (list int) (digits (div ns 1000)))
+
+; The line about request a, its times each way.
+(def card_time_line ((a CardAsk) (vs (list int)) (ss (list int))) (list int)
+  (append "testcard: " (append (card_ask_name a) (append " through wm " (append (card_spread vs) (append ", straight " (append (card_spread ss) "\n")))))))
+
+; Each request timed, through the compositor, via, and straight, a line
+; said of each, and window id closed.
+(def card_timed ((c Compositor) (id int) (via Display) (straight Display) (note int)) int
+  (let (h (say "testcard: median/nine in ten/longest\n")
+        e (card_timed_each via straight note (cons (CardInfo) (cons (CardDamage) (cons (CardLayers) (nil CardAsk)))))
+        k (window_close c id))
+    (if (not (is_empty e)) (complain e)
+        (not (is_empty k)) (complain k)
+        0)))
+
+; Each of asks timed and said: empty, or why one was refused.
+(def card_timed_each ((via Display) (straight Display) (note int) (asks (list CardAsk))) (list int)
+  (if (is_empty asks) ""
+      (match (card_times via straight note (head asks) (card_rounds) (nil int) (nil int))
+        ((CardUntimed why) why)
+        ((CardTimes vs ss)
+          (let s (say (card_time_line (head asks) vs ss))
+            (card_timed_each via straight note (tail asks)))))))
+
+; Its line said, and its status, 0.
+(def card_done ((frames int) (releases int)) int
+  (let s (say (card_line frames releases)) 0))

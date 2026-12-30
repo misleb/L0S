@@ -1,28 +1,29 @@
-; hvs.l0 -- a display driver for the Raspberry Pi 5, serving the
-; hardware-neutral display protocol, user/lib/proto/display.l0, that the
-; compositor, user/sbin/wm, draws the screen through, as virtio-gpu does
-; on QEMU. Its module must be flagged dev.
+; hvs.l0 -- the display driver of the Raspberry Pi 5, serving the
+; hardware-neutral display protocol, user/lib/proto/display.l0, to the
+; compositor, user/sbin/wm, as virtio-gpu does on QEMU, or to a slideshow
+; that has the screen to itself. Its module must be flagged dev.
+; spec/display.md says what it serves and what it refuses.
 ;
 ; The firmware brings HDMI0 up at 1920x1080 and leaves the BCM2712's HVS
 ; scanning channel 0. The driver reads the monitor's EDID from it
 ; (edid.l0) and sets HDMI0 to the monitor's preferred mode itself, its
 ; PHY, timings and pixel valve, through the regions L0 gives for them
 ; (hdmi.l0, modeset.l0; the boot argument hdmi= chooses otherwise), then
-; takes the channel over without resetting it: it never copies a pixel, but writes display lists,
-; one plane for each piece of each layer (pieces.l0), each fetched by the
-; HVS straight from the client's pages:
+; takes the channel over without resetting it. It never copies a pixel for
+; the screen, but writes display lists, a plane for each piece of each
+; layer, each fetched by the HVS straight from the client's pages:
 ;
 ; - A client's pages are scattered, and a plane is one run of addresses,
 ;   so the driver maps each buffer's pages one after another in an
 ;   aperture of the IOMMU in front of the HVS (iommu.l0), and points its
 ;   planes there.
 ; - Two lists, each in its own half of the list memory, so that the one
-;   written is never the one shown: a restack is answered at once, and
-;   its list written into the half the channel is not fetching, and the
+;   written is never the one shown: a screen is answered at once, and its
+;   list written into the half the channel is not fetching, and the
 ;   channel pointed at it, as soon as the list pointed at before has been
-;   taken, at the end of frame that shows it taken if not at once; only
-;   the latest screen asked is written (pending.l0). A buffer forgotten
-;   while a list may still read it keeps its pages until none does.
+;   taken; only the latest screen asked is written (pending.l0). A buffer
+;   forgotten while a list may still read it keeps its pages until none
+;   does.
 ; - The Pi's DMA does not see the CPU's caches, and the HVS reads every
 ;   pixel every frame, so a damaged rectangle is only a cleaning of the
 ;   pages its rows are in.
@@ -31,14 +32,12 @@
 ;   which the driver writes 0 where its corners cut (corners.l0), and
 ;   which the toolkit writes opaque everywhere else.
 ;
-; L0 gives the HVS and both IOMMUs as regions on the Pi 5 (L0 roadmap
-; 0105); on QEMU there are none, and the driver says there is no HVS and
-; exits 0. The HVS answers only once the firmware has brought a monitor
+; On QEMU no region is given for the HVS, and the driver says there is none
+; and exits 0. The HVS answers only once the firmware has brought a monitor
 ; up on HDMI0 at boot, and a read of it unclocked hangs the board with no
-; fault, so the driver asks the firmware first (fw.l0). It has shown
-; the desktop on a board. It was brought up a stage at a time, by its
-; argument, each stage doing all the one before it does and then
-; exiting, which is still how to look at the HVS:
+; fault, so the driver asks the firmware first (fw.l0). With an argument it
+; stops at a stage, each doing all the one before it does, which is how to
+; look at the HVS (bringup.l0):
 ;
 ;   hvs probe   reads the firmware's displays, the monitor's EDID and
 ;               the clocks, the HVS's and the IOMMU's registers and the
@@ -59,661 +58,231 @@
 ;   hvs eof     beside them all, touching no HVS register: asks for the
 ;               end of frame's interrupt controller and interrupt, and
 ;               says whether the board gives each
+;   hvs watch   beside the driver that serves, reading only: each frame
+;               over 25 ms said (watch.l0)
 ;
 ; Every step that could hang says so before it runs, and the kernel
-; writes that line out at once, so the last line names it. Raspberry
-; Pi's Linux is the guide, and spec/display.md's first-run checklist says what
-; to look at on the board.
+; writes that line out at once, so the last line names it.
+;
+; In this file: the driver's state, the bench its tests give it in place
+; of the hardware, how it starts, and the loop that takes requests, ends
+; of frame and clients' exits. What serves display, beside it:
+;
+;   asked.l0     a screen as asked, its layers or a stack, purely
+;   requests.l0  each request read and answered, and the background
+;   pointer.l0   the pointer's image and its moves
+;   shaping.l0   buffers' corners rounded
+;   copied.l0    a capture of the screen
+;   wallpaper.l0  the first frame, and until when it stays
+;   showing.l0   a screen asked, its list written, seen taken and released
+;   buffers.l0   the pages clients share: mapped, cleaned and given back
+;   clients.l0   whose each buffer is, and what a client's exit gives up
+;   units.l0     a screen as planes and their line memory, purely
+;   stack.l0     a stack as pieces of the screen, purely
+;   yuv.l0       NV12 photographs, purely
+;   owed.l0      the releases owed, purely
+;   tickets.l0   numbered stacks, and when each is finished, purely
+;   clips.l0     H.265 clips: their requests, and what the decoder is told
+;   clip_shown.l0    a clip's pictures on the screen, and held for it
+;   clip_pool.l0     the memory clips are decoded in
+;   clip_decoder.l0  the decoder, and what stands in for it in the tests
+;
+; The hardware is reached through a few functions that, given a Bench,
+; stand in for it, so the tests drive requests and ends of frame through
+; the whole driver; the board never has one.
 
-; --------------------------------------------------------------- the driver
+; ------------------------------------------------------------- the driver
 
-; The driver: its hardware, the screen's width and height, the buffers
-; shared with it, the layers and the pointer last asked, the aperture,
-; and its display lists (pending.l0): the half of the list memory the
-; channel fetches from, or -1 once the firmware is found keeping the
-; channel on its own two lists, over which each list is then written
-; (fw_lists_written); the list fetched, the one pointed at and the
-; screen wanted, each with the UPM of its planes, which the next list
-; keeps or keeps clear of (pieces.l0); and the pages forgotten that a
-; list may still read.
-(data Drv (Drv (hw Hw) (w int) (h int) (bufs (Map int Buffer)) (layers (list Layer)) (cur Cursor) (ap Aperture) (lists Lists)))
+; The driver: its hardware; the screen's width and height; the buffers
+; shared with it; the screen last asked; the pointer; the corners cut in
+; its buffers' pages (corners.l0); the background register's word,
+; whether it is still to be written, and by when, in clock_ns; the IOMMU's
+; aperture; its display lists (pending.l0); the UPM and LBM of the screens
+; written over the firmware's lists since one was last seen taken there,
+; and wanted no more (showing.l0's show_unsynced_kept); the releases it
+; owes (owed.l0), and those decided but saved for a frame's end, each with
+; the pages it was shown over; the buffers that are NV12 photographs, each
+; in bufs too as its stand-in (yuv.l0's yuv_stand_in), and those of
+; premultiplied pixels; the frame STATUS counted just before the channel
+; was last pointed at a list, which so cannot have taken it; the numbered
+; stacks (tickets.l0); its clients; its clips (clip_pool.l0); and, under
+; its tests only, the bench.
+(data Show (Show (hw Hw) (w int) (h int) (bufs (Map int Buffer)) (screen Screen) (cur Cursor) (stamps (list Stamp)) (bg int) (bg_due bool) (bg_by int) (ap Aperture) (lists Lists) (fw_kept (list Alloc)) (owed (list Owed)) (saved (list Owed)) (yuv (Map int Nv12)) (premult (Map int bool)) (since int) (tickets Tickets) (clients Clients) (clips Clips) (bench (Option Bench))))
 
-; The front end that bringup.l0's started hands the hardware to, once
-; the IOMMU is on: the desktop's driver, its buffers, layers and pointer
-; none yet, its display lists in half k of the list memory, serving
-; display.
+; Who gave the driver pages: each buffer's client; the clients watched, so
+; that an exit notice comes; and the port it comes to, -1 until the driver
+; serves (clients.l0).
+(data Clients (Clients (owners (Map int int)) (watched (Map int bool)) (port int)))
+
+; A driver of a screen w by h on hardware hw, with no buffers, no layers
+; and no clients, the background black as the bring-up wrote it, and its
+; lists in half k of the list memory.
+(def show_new ((hw Hw) (w int) (h int) (k int)) Show
+  (Show hw w h ((MapEmpty int Buffer)) (ScreenLayers (nil Layer)) (no_cursor) (nil Stamp) 0 false 0 (aperture_new) (lists_new k) (nil Alloc) (nil Owed) (nil Owed)
+        ((MapEmpty int Nv12)) ((MapEmpty int bool)) 0 (tickets_new) (Clients ((MapEmpty int int)) ((MapEmpty int bool)) -1) (clips_new (NoDecoder)) ((None Bench))))
+
+; The layers of the screen last asked.
+(def show_layers ((v Show)) (list Layer) (screen_layers (.screen v)))
+
+; The driver's ends of frame, and the driver with f as them.
+(def show_frames ((v Show)) Frames (.frames (.hw v)))
+(def show_frames_kept ((v Show) (f Frames)) Show (.hw v (.frames (.hw v) f)))
+
+; Whether the driver has ends of frame.
+(def show_has_ends ((v Show)) bool (ge (frames_port (show_frames v)) 0))
+
+; ------------------------------------------------------------- the bench
+
+; What stands in for the hardware under hvs's tests, of whose
+; registers it neither reads nor writes any:
+;
+;   taken      whether the channel takes each list of the driver's
+;   late       how many readings of that answer no first, so that the
+;              channel can take a list between two of them
+;   fw         whether it is seen on a list over the firmware's
+;   fw_eofs    how many ends of frame come while the driver waits for that
+;   fw_writes  how many lists were written over the firmware's, counted
+;   cleaned    whether pages are cleaned out of the caches
+;   unmap      whether pages given up are this process's to give
+;   ahead      how many frames STATUS counts past those the driver has
+;   ended      whether the last of them has ended, rather than runs
+;   slow       whether the driver comes to each end of frame only once the
+;              next frame runs
+;   told       what was told the frames' ports, each notice as text
+(data Bench (Bench (taken bool) (late int) (fw bool) (fw_eofs int) (fw_writes int) (cleaned bool) (unmap bool) (ahead int) (ended bool) (slow bool) (told (list (list int)))))
+
+; HDMI0's channel's STATUS, read now; on the bench, one that counts the
+; frames counted, ended, or as many past them as the bench is ahead.
+(def show_status ((v Show)) int
+  (match (.bench v)
+    ((None) (region_get32 (.hvs (.hw v)) (disp_status (.gen (.hw v)) (hdmi0_channel))))
+    ((Some b) (bench_status (add (frames_count (show_frames v)) (.ahead b)) (or (eq (.ahead b) 0) (.ended b))))))
+
+; STATUS as the bench makes it up: frame n counted, ended or running.
+(def bench_status ((n int) (ended bool)) int
+  (bit_or (bit_shl (bit_and n 63) 16) (bit_shl (if ended 3 2) 13)))
+
+; v with notices ws told on its bench, if it has one.
+(def bench_told ((v Show) (ws (list (list int)))) Show
+  (match (.bench v)
+    ((None) v)
+    ((Some b) (.bench v (Some (.told b (append (.told b) ws)))))))
+
+; Releases rel, then frame fr if it is one, from 1, as notices' text, in
+; the order frames.l0's shown_told tells them.
+(def told_texts ((fr int) (rel (list int))) (list (list int))
+  (if (is_empty rel)
+      (if (gt fr 0) (cons (append "frame " (digits fr)) (nil (list int))) (nil (list int)))
+      (cons (append "release " (digits (head rel))) (told_texts fr (tail rel)))))
+
+; ------------------------------------------------------------ the start
+
+; What bringup.l0's started hands the hardware to, once the IOMMU is on: a
+; screen w by h, the lists in half k, serving display.
 (def serve_from ((hw Hw) (w int) (h int) (k int)) int
-  (start_serving (Drv hw w h ((MapEmpty int Buffer)) (nil Layer) (no_cursor) (aperture_new) (lists_new k))))
+  (show_start (show_new hw w h k)))
 
-; What the driver says as it starts serving: the screen, where, and how.
-(def screen_line ((g HvsGen) (w int) (h int) (s int)) (list int)
-  (append "a screen of " (append (digits w) (append "x" (append (digits h)
-    (append " on HDMI0, HVS " (append (hvs_gen_name g)
-      (append " at 0x" (append (hex_digits (hvs_base) 10)
-        (append ", channel " (append (digits (hdmi0_channel))
-          (append ", scale " (append (digits s) ", serving display")))))))))))))
-
-; Registers as display, so that a client finds it at once, takes the
-; ends of frame, shows the first frame while what the client asks waits
-; on the port, then answers each request, as display.l0 makes them: ok,
-; display W H cursor scale S, or error: WHY.
-(def start_serving ((v Drv)) int
+; Registers as display, takes the ends of frame, readies the HVS for
+; photographs (show_yuv_readied), shows the first frame while what a client
+; asks waits on the port (wallpaper.l0), starts the HEVC decoder for clips,
+; says what it serves, and serves.
+(def show_start ((v Show)) int
   (let (port (port_new)
         r (name_register_or_why port "display"))
     (if (is_empty r)
-        (match (first_frame (frames_kept v (frames_started)))
-          ((Drv hw w h bufs layers cur ap lists)
-            (match hw
-              ((Hw d g mmu cache t tva addrs fr)
-                (let (n (info_as "hvs" (screen_line g w h (scale_of w h (boot_args))))
-                      z (sizes_said d (hvs_sizes) ""))
-                  (serving (Drv hw w h bufs layers cur ap lists) port))))))
+        (let (v0 (show_frames_kept v (frames_started))
+              g (.gen (.hw v0))
+              y (show_yuv_readied (.hvs (.hw v0)) g)
+              v1 (show_first_frame v0)
+              v2 (.clips v1 (clips_new (decoder_started g (show_has_ends v1) (.cache (.hw v1)))))
+              n (info_as "hvs" (show_screen_line g (.w v2) (.h v2) (scale_of (.w v2) (.h v2) (boot_args)) (show_has_ends v2) (decoder_there (.decoder (.clips v2)))))
+              z (sizes_said (.hvs (.hw v2)) (hvs_sizes) ""))
+          (show_serving v2 port))
         (complain r))))
 
-; The driver with its ends of frame f.
-(def frames_kept ((v Drv) (f Frames)) Drv (.hw v (.frames (.hw v) f)))
+; What hvs says as it starts serving: the screen, where, and what it
+; can do beyond the first requests, with ends of frame if ends, and clips
+; if clip.
+(def show_screen_line ((g HvsGen) (w int) (h int) (s int) (ends bool) (clip bool)) (list int)
+  (append "a screen of " (append (digits w) (append "x" (append (digits h)
+    (append " on HDMI0, HVS " (append (hvs_gen_name g)
+      (append ", scale " (append (digits s)
+        (append ", serving display, can: "
+          (if (is_empty (show_abilities g ends clip)) "nothing more" (unwords (show_abilities g ends clip)))))))))))))
 
-; The driver's ends of frame.
-(def drv_frames ((v Drv)) Frames (.frames (.hw v)))
+; What an NV12 plane needs of the HVS beside its own words, written once,
+; on a layout that serves nv12: the color matrix its CTL2 chooses
+; (matrix.l0's cfc_709_words), said as it was and as it is now, and the
+; chroma filter's kernel (scaler.l0's ppf_kernel_words) in list memory at
+; yuv.l0's yuv_kernel_at. 0.
+(def show_yuv_readied ((d IoRegion) (g HvsGen)) int
+  (if (not (any_eq "yuv" (show_abilities g false false)))
+      0
+      (let (was (cfc_said d "was")
+            z (cfc_written d (cfc_offsets) (cfc_709_words))
+            now (cfc_said d "is"))
+        (words_written d (yuv_kernel_at) (ppf_kernel_words)))))
 
-; Serving on port, and on the ends of frame's port beside it as one set
-; if there are ends of frame; with none, on port alone.
-(def serving ((v Drv) (port int)) int
-  (let fp (frames_port (drv_frames v))
+; ws written into the registers offs of the matrix cfc_709_full: 0.
+(def cfc_written ((d IoRegion) (offs (list int)) (ws (list int))) int
+  (if (or (is_empty offs) (is_empty ws))
+      0
+      (let z (region_set32 d (add (cfc_base (cfc_709_full)) (head offs)) (head ws))
+        (cfc_written d (tail offs) (tail ws)))))
+
+; The registers of the matrix cfc_709_full read and said, after verb: 0.
+(def cfc_said ((d IoRegion) (verb (list int))) int
+  (info_as "hvs" (append "the BT.709 full range matrix " (append verb (append ":" (cfc_text d (cfc_offsets)))))))
+
+; The registers offs of the matrix cfc_709_full as text, each after a
+; space.
+(def cfc_text ((d IoRegion) (offs (list int))) (list int)
+  (if (is_empty offs)
+      ""
+      (append " 0x" (append (hex_digits (region_get32 d (add (cfc_base (cfc_709_full)) (head offs))) 8) (cfc_text d (tail offs))))))
+
+; --------------------------------------------------------------- the loop
+
+; Serving on port, where clients' exits come too, and on the ends of
+; frame's port and the decoder's beside it as one set, if there are ends of
+; frame; with none, and so with no decoder, on port alone.
+(def show_serving ((v Show) (port int)) int
+  (let (fp (frames_port (show_frames v))
+        dp (decoder_port (.decoder (.clips v)))
+        v2 (.clients v (.port (.clients v) port)))
     (if (lt fp 0)
-        (serve v port)
-        (match (port_set (cons port (cons fp (nil int))))
-          ((PortSetMade) (serve_set v port))
+        (show_serve v2 port)
+        (match (port_set (cons port (cons fp (if (lt dp 0) (nil int) (cons dp (nil int))))))
+          ((PortSetMade) (show_serve_set v2 port))
           ((PortSetNotYours) (complain "its ports are not its own"))
-          ((PortSetSize) (complain "cannot wait on two ports"))))))
+          ((PortSetSize) (complain "cannot wait on its ports"))))))
 
-; ------------------------------------------------------------- wallpaper
-
-; The screen's first frame, as soon as the channel is the driver's: the
-; wallpaper (render.l0's wallpaper_load) drawn into pages of the
-; driver's own the screen's size, centered and cut as wm draws it,
-; mapped in the aperture as a client's buffer is, and shown as the only
-; plane, in place of the black background, which takes the wallpaper's
-; corner's color, so that where pieces are left out for the line memory
-; (pieces.l0's screen_fit) the desktop shows rather than black. With no
-; wallpaper, or if it cannot be shown, said once, and the screen stays
-; black.
-(def first_frame ((v Drv)) Drv
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (let a (step (StageFull) "drawing the wallpaper")
-        (match (wall_pages w h (scale_of w h (boot_args)))
-          ((None) v)
-          ((Some wp)
-            (match wp
-              ((WallPages va n addrs px)
-                (let bg (match hw ((Hw d g mmu cache t tva taddrs fr) (region_set32 d (disp_bgnd g (hdmi0_channel)) (bgnd_word px))))
-                (match (mapped_for v (wall_id) w h w va n addrs)
-                  ((Served v2 reply)
-                    (if (not (eq reply "ok"))
-                        (wall_unshown v reply va n)
-                        (wall_first_shown v2)))))))))))))
-
-; The channel's background register's word for pixel px, 0xAARRGGBB:
-; 10 bits a channel, green in bits 20 to 29, blue in 10 to 19 and red in
-; 0 to 9, as a Pi 5 showed them (roadmap 0038's Log), each 8-bit value's
-; top bits repeated below it, so 255 is 1,023.
-(def bgnd_word ((px int)) int
-  (bit_or (bit_shl (ten_bits (rgb_green px)) 20) (bit_or (bit_shl (ten_bits (rgb_blue px)) 10) (ten_bits (rgb_red px)))))
-
-; An 8-bit channel as 10 bits.
-(def ten_bits ((c int)) int (bit_or (bit_shl c 2) (bit_shr c 6)))
-
-; The wallpaper, in the aperture, shown alone; if it cannot be, said,
-; and given up.
-(def wall_first_shown ((v Drv)) Drv
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (let a (step (StageFull) "showing the wallpaper")
-        (match (wall_gone (shown_as v (wall_under (nil Layer) true) cur (nil Stamp)))
-          ((Served v2 reply)
-            (if (eq reply "ok")
-                v2
-                (let k (warn_as "hvs" (append "the wallpaper not shown: " reply))
-                  (wall_gone_now v2)))))))))
-
-; The wallpaper's pages, va and n of them, not mapped, given up, for
-; why, said: v as it was.
-(def wall_unshown ((v Drv) (why (list int)) (va int) (n int)) Drv
-  (let (k (warn_as "hvs" (append "the wallpaper not shown: " why))
-        u (shm_unmap_count va n))
-    v))
-
-; The wallpaper drawn: its pages, where this process has them, how many,
-; where the IOMMU reaches each, and its bottom left pixel, the corner's
-; color the background shows where pieces are left out.
-(data WallPages (WallPages int int (array int) int))
-
-; The wallpaper at scale s drawn into w by h pixels of new shared pages,
-; their region closed once drawn, so that it holds none of the 64; or
-; none, said once, if it cannot be read or there is no memory for it.
-(def wall_pages ((w int) (h int) (s int)) (Option WallPages)
-  (match (wallpaper_load s 100)
-    ((BgBad why) (wall_none why))
-    ((BgOk bg)
-      (let n (pages_for (mul (mul w h) 4))
-        (match (shm_region n "the wallpaper")
-          ((NoShmRegion why) (wall_none why))
-          ((ShmRegion va r)
-            (let (f (paint_background (Canvas r w h 0) bg)
-                  px (region_get32 r (mul (mul (sub h 1) w) 4))
-                  k (close_region r))
-              (match (page_addresses va n)
-                ((None) (let u (shm_unmap_count va n) (wall_none "its pages are not DMA pages")))
-                ((Some addrs) (Some (WallPages va n addrs px)))))))))))
-
-; No wallpaper, for why: said once.
-(def wall_none ((why (list int))) (Option WallPages)
-  (let k (warn_as "hvs" (append "no wallpaper: " why)) ((None WallPages))))
-
-; Whether one of ls, a client's layers, covers the screen w by h whole,
-; square-cornered, so that nothing under it shows.
-(def screen_covered ((ls (list Layer)) (bufs (Map int Buffer)) (w int) (h int)) bool
-  (if (is_empty ls) false
-      (layer_covering (head ls) bufs w h) true
-      (screen_covered (tail ls) bufs w h)))
-
-; Whether layer l, a client's, covers the screen w by h whole.
-(def layer_covering ((l Layer) (bufs (Map int Buffer)) (w int) (h int)) bool
-  (match l
-    ((Layer id x y top)
-      (and (not (eq id (wall_id)))
-           (match (map_get bufs id)
-             ((None) false)
-             ((Some b) (match b ((Buffer bw bh sd va n addr cs) (layer_covers x y bw bh (eq cs (square)) w h)))))))))
-
-; Whether the wallpaper is still on the screen: its buffer is kept.
-(def wall_shown ((bufs (Map int Buffer))) bool (map_has bufs (wall_id)))
-
-; Whether the wallpaper stays under a client's layers ls: while it is
-; shown and nothing of theirs covers the screen.
-(def wall_kept ((ls (list Layer)) (bufs (Map int Buffer)) (w int) (h int)) bool
-  (and (wall_shown bufs) (not (screen_covered ls bufs w h))))
-
-; After showing r's list, if the wallpaper is no longer in it, its
-; pages given up (wall_gone_now); r as it is if it failed or kept it.
-(def wall_gone ((r (Served Drv))) (Served Drv)
-  (match r
-    ((Served v reply)
-      (match v
-        ((Drv hw w h bufs layers cur ap lists)
-          (if (and (eq reply "ok") (and (wall_shown bufs) (not (in_layers layers (wall_id)))))
-              (Served (wall_gone_now v) reply)
-              r))))))
-
-; The wallpaper's buffer dropped, once the layers asked leave it out, and
-; its pages given up as a forgotten buffer's are (dropped): once no
-; list that may still be read names them.
-(def wall_gone_now ((v Drv)) Drv
-  (if (in_layers (.layers v) (wall_id)) v (dropped v (wall_id))))
-
-; A request refused for why, said as a warning too, since its client
-; may not say it: the state as it was.
-(def refused ((v Drv) (why (list int))) (Served Drv)
-  (let w (warn_as "hvs" (append "refused: " why)) (served_error v why)))
-
-; Each request on port answered, for as long as the port lasts.
-(def serve ((v Drv) (port int)) int
+; Each message on port taken, for as long as the port lasts.
+(def show_serve ((v Show) (port int)) int
   (match (port_receive port)
     ((RecvFailed) (complain "lost its port"))
-    ((Message from mb)
-      (match (handle v (msg_text_from mb 4))
-        ((Served v2 reply)
-          (let r (msg_answer mb reply)
-            (serve v2 port)))))))
+    ((Message from mb) (show_serve (show_message v from mb) port))))
 
-; serve on the set of port and the ends of frame's port: an end of frame
-; counted, each request answered.
-(def serve_set ((v Drv) (port int)) int
+; show_serve on the set of port, the ends of frame's port and the
+; decoder's: an end of frame taken (showing.l0's show_eof), what the
+; decoder ended (clips.l0's show_decoder_told), and each message on port as
+; there.
+(def show_serve_set ((v Show) (port int)) int
   (match (port_receive_set)
     ((SetRecvFailed) (complain "lost its ports"))
     ((SetMessage p m)
-      (if (eq p port)
+      (if (eq p (decoder_port (.decoder (.clips v)))) (show_serve_set (show_decoder_told v m) port)
+          (not (eq p port)) (show_serve_set (show_eof v m) port)
           (match m
-            ((RecvFailed) (serve_set v port))
-            ((Message from mb)
-              (match (handle v (msg_text_from mb 4))
-                ((Served v2 reply)
-                  (let r (msg_answer mb reply)
-                    (serve_set v2 port))))))
-          (serve_set (eof_served v m) port)))))
+            ((RecvFailed) (show_serve_set v port))
+            ((Message from mb) (show_serve_set (show_message v from mb) port)))))))
 
-; Channel 0's STATUS, read now.
-(def drv_status ((v Drv)) int
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (match hw ((Hw d g mmu cache t tva addrs fr) (region_get32 d (disp_status g (hdmi0_channel))))))))
-
-; A request's body, its op and then its numbers, answered.
-(def handle ((v Drv) (body (list int))) (Served Drv)
-  (match (request_numbers body)
-    ((ReqBad why) (refused v why))
-    ((ReqNums op ns) (timed_request v op ns (clock_ns)))))
-
-; Request op with its numbers ns, begun at t0, answered, and said as
-; debug if it took long enough to hold a frame back (watch.l0's
-; slow_request, roadmap 0038).
-(def timed_request ((v Drv) (op (list int)) (ns (list int)) (t0 int)) (Served Drv)
-  (let r (requested v op ns (length ns))
-    (match (slow_request op ns (sub (clock_ns) t0))
-      ((None) r)
-      ((Some line) (let s (debug_as "hvs" line) r)))))
-
-; Request op with its n numbers ns: the buffers and layers, or the
-; corners and pointer next.
-(def requested((v Drv) (op (list int)) (ns (list int)) (n int)) (Served Drv)
-  (if (and (eq op "info") (eq n 0)) (info v)
-      (and (eq op "buffer") (and (ge n 4) (le n 6))) (shared v (nth ns 0) (nth ns 1) (nth ns 2) (nth ns 3) (buffer_pages_arg ns) (buffer_stride_arg ns))
-      (and (eq op "forget") (eq n 1)) (forgot v (nth ns 0))
-      (and (eq op "layers") (eq (mod n 4) 0)) (stacked v (layers_of ns (nil Layer)))
-      (and (eq op "damage") (and (gt n 0) (eq (mod n 5) 0))) (damaged v ns)
-      (requested_pointer v op ns n)))
-
-; Request op with its n numbers ns, a buffer's corners or the pointer's,
-; the frames, a capture (capture.l0), or no request this driver knows.
-(def requested_pointer((v Drv) (op (list int)) (ns (list int)) (n int)) (Served Drv)
-  (if (and (eq op "shape") (eq n 5)) (shaped v (nth ns 0) (Corners (nth ns 1) (nth ns 2) (nth ns 3) (nth ns 4)))
-      (and (eq op "cursor") (eq n 3)) (pointer_image v (nth ns 0) (nth ns 1) (nth ns 2))
-      (and (eq op "move") (eq n 2)) (moved v (nth ns 0) (nth ns 1))
-      (and (eq op "frames") (eq n 1)) (frames_asked v (nth ns 0))
-      (and (eq op "capture") (eq n 5)) (captured v (nth ns 0) (Rect (nth ns 1) (nth ns 2) (nth ns 3) (nth ns 4)))
-      (refused v (append "no request " op))))
-
-; frames PORT: port told, from now on, each frame that showed a change,
-; at its end, and each buffer a list switched to left out, once that
-; list is shown (frames.l0's frames_taken).
-(def frames_asked ((v Drv) (port int)) (Served Drv)
-  (if (lt port 0)
-      (refused v "frames takes a port")
-      (served_ok (frames_kept v (frames_listening (drv_frames v) port)))))
-
-; info: the screen's size, its own pointer, and the scale.
-(def info((v Drv)) (Served Drv)
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (Served v (info_reply w h (scale_of w h (boot_args)))))))
-
-; -------------------------------------------------------------- buffers
-
-; buffer ID W H VA [PAGES [STRIDE]]: the w by h pixels a client shared,
-; at va here, its rows sd pixels apart, mapped in the aperture, where
-; they already are if another buffer is in the same pages, and cleaned
-; out of the caches for the HVS to read.
-(def shared ((v Drv) (id int) (bw int) (bh int) (va int) (pages int) (sd int)) (Served Drv)
-  (if (or (lt bw 1) (or (lt bh 1) (lt sd bw)))
-      (refused v "a buffer has no pixels, or its stride is less than its width")
-      (not (buffer_id_ok id))
-      (refused v "a buffer's id is from 0 to 1000000")
-      (let n (buffer_shared_pages sd bh pages)
-        (match (page_addresses va n)
-          ((None) (refused v "the buffer is not shared with the display"))
-          ((Some addrs) (mapped_for v id bw bh sd va n addrs))))))
-
-; The buffer's n pages at va, at addrs, given a place in the aperture.
-(def mapped_for ((v Drv) (id int) (bw int) (bh int) (sd int) (va int) (n int) (addrs (array int))) (Served Drv)
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (match (aperture_mapped ap va)
-        ((Some m)
-          (match m
-            ((Mapped first k)
-              (if (lt k n)
-                  (refused v "the buffer's pages are already mapped, fewer of them")
-                  (let c (dma_synced va (pixel_pages sd bh))
-                    (with_buffer v id (Buffer bw bh sd va n (aperture_address first) (square))))))))
-        ((None)
-          (match (aperture_take ap va n)
-            ((NoRoom) (refused v "no room left in the IOMMU's aperture"))
-            ((Taken ap2 first)
-              (let (e (ptes_written hw first addrs 0)
-                    c (dma_synced va (pixel_pages sd bh)))
-                (with_buffer (Drv hw w h bufs layers cur ap2 lists) id
-                  (Buffer bw bh sd va n (aperture_address first) (square)))))))))))
-
-; The pages a buffer of bh rows sd pixels apart has its pixels in, all the
-; HVS reads of it, and so all that is cleaned out of the caches when it is
-; shared, not the room its client kept past them to grow into: at 4K a
-; window's buffer keeps three times its pixels' pages, which took 35 ms a
-; resize to clean (roadmap 0038).
-(def pixel_pages ((sd int) (bh int)) int (buffer_shared_pages sd bh 0))
-
-; The driver with buffer b as id: the screen shown again if it shows id,
-; since its planes fetch from the old one, and the old one's corners put
-; back. An old one in other pages leaves them as a forgotten buffer
-; does (pages_left).
-(def with_buffer ((v Drv) (id int) (b Buffer)) (Served Drv)
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (let (was (map_get bufs id)
-            shown (or (in_layers layers id) (eq (.id cur) id))
-            stamps (if shown (stamps_of layers bufs) (nil Stamp))
-            nbufs (map_put bufs id b))
-        (match (if shown
-                   (shown_as (Drv hw w h nbufs layers cur ap lists) layers cur stamps)
-                   (served_ok (Drv hw w h nbufs layers cur ap lists)))
-          ((Served v2 reply)
-            (match was
-              ((None) (Served v2 reply))
-              ((Some old)
-                (if (eq (.va old) (.va b))
-                    (Served v2 reply)
-                    (Served (pages_left v2 (.va old)) reply))))))))))
-
-; forget ID: the buffer dropped, and once no other buffer is in its pages,
-; its place in the aperture and the pages given up (dropped). Refused
-; while it is on the screen asked or is the pointer's. The reply does
-; not wait for the screen asked to be shown, so a list the channel
-; fetches, or is pointed at, may still name the buffer: its pages are
-; then given up only once a list that leaves them out is shown.
-(def forgot ((v Drv) (id int)) (Served Drv)
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (if (or (in_layers layers id) (eq (.id cur) id))
-          (if (map_has bufs id)
-              (refused v (append "buffer " (append (digits id) " is in use")))
-              (served_ok v))
-          (served_ok (dropped v id))))))
-
-; Buffer id dropped, if the driver has it, and its pages left
-; (pages_left).
-(def dropped ((v Drv) (id int)) Drv
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (match (map_get bufs id)
-        ((None) v)
-        ((Some b) (pages_left (Drv hw w h (map_remove bufs id) layers cur ap lists) (.va b)))))))
-
-; The pages at va, which no buffer of the driver's may now be in: given
-; up at once if no list that may still be read names them, else once
-; none does (pending.l0's lists_forgot); kept if a buffer is in them.
-(def pages_left ((v Drv) (va int)) Drv
-  (stepped v (lists_forgot (.lists v) va (bufs_vas (.bufs v)))))
-
-; Where each of bufs's pages are.
-(def bufs_vas ((bufs (Map int Buffer))) (list int)
-  (buffers_vas (map_values bufs) (nil int)))
-
-; Where each of bs's pages are, onto acc.
-(def buffers_vas ((bs (list Buffer)) (acc (list int))) (list int)
-  (if (is_empty bs) acc (buffers_vas (tail bs) (cons (.va (head bs)) acc))))
-
-; The pages a list of layers ls and pointer cur over bufs reads: each
-; layer's buffer's and the pointer's.
-(def screen_vas ((ls (list Layer)) (cur Cursor) (bufs (Map int Buffer))) (list int)
-  (layers_vas ls bufs (match (map_get bufs (.id cur)) ((None) (nil int)) ((Some b) (cons (.va b) (nil int))))))
-
-; The pages of layers ls's buffers over bufs, onto acc.
-(def layers_vas ((ls (list Layer)) (bufs (Map int Buffer)) (acc (list int))) (list int)
-  (if (is_empty ls)
-      acc
-      (match (head ls)
-        ((Layer id x y top)
-          (layers_vas (tail ls) bufs (match (map_get bufs id) ((None) acc) ((Some b) (cons (.va b) acc))))))))
-
-; The driver after a step of its lists (pending.l0): a list taken noted
-; as a change, shown a frame on (shown.l0's list_frames), with the
-; buffers it releases; a list to write written into its half, the
-; channel pointed at it, and the ends of frame's port given an alarm for
-; when it should have been taken; and the pages no list reads unmapped
-; and given up.
-(def stepped ((v Drv) (st ListsStep)) Drv
-  (match st
-    ((ListsStep ls wr took rel free)
-      (let (v2 (if took (frames_kept v (frames_released (frames_changed_now (drv_frames v) (drv_status v) (list_frames)) rel)) v)
-            p (match wr ((None) 0) ((Some lw) (list_pointed v2 lw (.due ls)))))
-        (pages_given_up (.lists v2 ls) free)))))
-
-; List lw written into its half and the channel pointed at it, which it
-; takes from its next frame; an alarm set on the ends of frame's port
-; for due, so that a list never taken is noticed (overdue_checked): 0.
-(def list_pointed ((v Drv) (lw ListWrite) (due int)) int
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (match hw
-        ((Hw d g mmu cache t tva addrs fr)
-          (match lw
-            ((ListWrite k l)
-              (let (wr (words_written d (dlist_half_start k) (.words l))
-                    lp (region_get32 d (disp_lptrs g (hdmi0_channel)))
-                    pw (region_set32 d (disp_lptrs g (hdmi0_channel)) (lptrs_with_head lp (dlist_half_start k)))
-                    port (frames_port fr))
-                (if (lt port 0) 0 (let a (alarm_at port due) 0))))))))))
-
-; The pages at each of vas unmapped from the aperture and given up.
-(def pages_given_up ((v Drv) (vas (list int))) Drv
-  (if (is_empty vas)
-      v
-      (match v
-        ((Drv hw w h bufs layers cur ap lists)
-          (pages_given_up (Drv hw w h bufs layers cur (unmapped hw ap (head vas)) lists) (tail vas))))))
-
-; The pages at va unmapped from the aperture and given up: the aperture
-; without them.
-(def unmapped ((hw Hw) (ap Aperture) (va int)) Aperture
-  (match (aperture_mapped ap va)
-    ((None) ap)
-    ((Some m)
-      (match m
-        ((Mapped first n)
-          (let (c (ptes_cleared hw first n 0)
-                u (shm_unmap_count va n))
-            (aperture_give ap va)))))))
-
-; shape ID TL TR BL BR: the buffer's corners rounded to those radii, its
-; pixels there clear, and the screen shown again if it shows the buffer,
-; whose planes then have alpha, or no longer.
-(def shaped ((v Drv) (id int) (cs Corners)) (Served Drv)
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (match (map_get bufs id)
-        ((None) (refused v (append "no buffer " (digits id))))
-        ((Some b)
-          (match b
-            ((Buffer bw bh sd va n addr old)
-              (if (corners_fit cs bw bh)
-                  (if (in_layers layers id)
-                      (let (stamps (stamps_of layers bufs)
-                            nv (Drv hw w h (map_put bufs id (Buffer bw bh sd va n addr cs)) layers cur ap lists))
-                        (shown_as nv layers cur stamps))
-                      (served_ok (Drv hw w h (map_put bufs id (Buffer bw bh sd va n addr cs)) layers cur ap lists)))
-                  (refused v "a corner's radius must be from 0 to half the buffer's width and height")))))))))
-
-; --------------------------------------------------------------- showing
-
-; layers ID X Y TOP ...: the screen shown from new layers, the
-; wallpaper under them until one covers the screen, when it leaves. The
-; buffers a list leaves out are released once it is shown (shown_as).
-(def stacked ((v Drv) (ls (list Layer))) (Served Drv)
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (wall_gone (shown_as v (wall_under ls (wall_kept ls bufs w h)) cur (stamps_of layers bufs))))))
-
-; The screen shown as layers ls and pointer cur: the corners cut as they
-; show, where stamps had cut them before (corners.l0), then their planes
-; made a list, kept clear of the UPM of the list it will be written
-; beside, and the request answered at once: the list written and the
-; channel pointed at it now if the last list pointed at has been taken,
-; else kept as the screen wanted and written at the end of frame that
-; shows that one taken (list_shown). If they are too wide for the line
-; memory beside it, the lowest of them are left out until they fit, said
-; once as that begins and once as it ends (pieces.l0's screen_fit and
-; fit_change); refused, and the screen and its corners left as they
-; were, only if even the topmost cannot be.
-(def shown_as ((v Drv) (ls (list Layer)) (cur Cursor) (stamps (list Stamp))) (Served Drv)
-  (match v
-    ((Drv hw w h bufs layers old ap lists)
-      (match (screen_fit w h ls bufs cur (lists_allocs lists))
-        ((Fit p lo)
-          (match p
-            ((Unplannable why) (refused v why))
-            ((Planned ps nal)
-              (match hw
-                ((Hw d g mmu cache t tva addrs fr)
-                  (let (ws (let r (restamped stamps (stamps_of ls bufs)) (list_words g ps))
-                        said (match (fit_change (.left_out (lists_latest lists)) lo) ((None) 0) ((Some line) (info_as "hvs" line)))
-                        v2 (list_shown (Drv hw w h bufs ls cur ap lists) (Listed ws nal ls (screen_vas ls cur bufs) lo))
-                        he (handle_error_said d ps))
-                    (served_ok v2)))))))))))
-
-; List s, the screen asked, shown. With the channel the driver's and
-; ends of frame to wait by, at once if nothing is pointed at or what is
-; has been taken (DL names it), else at the end of frame that shows it
-; taken (pending.l0's lists_asked). Otherwise, as before it, written and
-; waited for until the channel fetches it (shown_synced).
-(def list_shown ((v Drv) (s Listed)) Drv
-  (if (lists_waited v)
-      (shown_synced v s)
-      (let (taken (pending_taken v 0)
-            st (drv_status v))
-        (stepped v (lists_asked (.lists v) s taken (frames_now (drv_frames v) st) (clock_ns))))))
-
-; Whether lists are written and waited for as they come: the firmware
-; keeps the channel, or there are no ends of frame to wait by.
-(def lists_waited ((v Drv)) bool
-  (or (lists_synced_only (.lists v)) (lt (frames_port (drv_frames v)) 0)))
-
-; List s written and waited for until the channel fetches it: over the
-; firmware's lists if it keeps the channel, else in the half the channel
-; is not fetching, the channel moved to it, and, if it does not take it,
-; over the firmware's lists (list_switched). No list but it is read
-; after, so it is noted shown a frame on and releases what the one
-; before showed, and pages forgotten are given up (lists_synced).
-(def shown_synced ((v Drv) (s Listed)) Drv
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (match hw
-        ((Hw d g mmu cache t tva addrs fr)
-          (let ws (.words s)
-            (if (lists_synced_only lists)
-                (synced_kept v (fw_lists_written fr d g ws) -1 s)
-                (let (k (lists_other lists)
-                      wr (words_written d (dlist_half_start k) ws))
-                  (match (list_switched fr d g (dlist_half_start k) ws)
-                    ((TakenBy ok f) (synced_kept v f (if ok k -1) s)))))))))))
-
-; The driver with ends of frame f after list s was written and waited
-; for in half k, -1 for the firmware's lists.
-(def synced_kept ((v Drv) (f Frames) (k int) (s Listed)) Drv
-  (let v2 (frames_kept v f)
-    (stepped v2 (lists_synced (.lists v2) k s (bufs_vas (.bufs v2))))))
-
-; Whether the channel has taken the list pointed at, if one is: DL names
-; it, read now and up to n more times a millisecond apart.
-(def pending_taken ((v Drv) (n int)) bool
-  (match (.pending (.lists v))
-    ((None) false)
-    ((Some p)
-      (match v
-        ((Drv hw w h bufs layers cur ap lists)
-          (match hw
-            ((Hw d g mmu cache t tva addrs fr) (list_taken d g (dlist_half_start (lists_other lists)) n))))))))
-
-; An end of frame, as a message m on the ends of frame's port: counted,
-; and what it showed told (frames.l0's frames_taken); then the list
-; pointed at, if the channel takes it now or within 2 ms, taken, and
-; the screen wanted written; the pages no list reads given up; and if
-; the list pointed at should have been taken by now and is not, the
-; channel taken to be the firmware's (lists_fallen). An alarm is a
-; list's time up, if it is (overdue_checked); anything else nothing.
-(def eof_served ((v Drv) (m Message)) Drv
-  (if (is_irq_notice m (disp_intr_irq))
-      (let v2 (frames_kept v (frames_taken (drv_frames v) (drv_status v)))
-        (if (lists_synced_only (.lists v2))
-            v2
-            (let (taken (pending_taken v2 2)
-                  v3 (stepped v2 (lists_ended (.lists v2) taken (frames_count (drv_frames v2)) (clock_ns) (bufs_vas (.bufs v2)))))
-              (overdue_checked v3))))
-      (is_alarm_notice m) (overdue_checked v)
-      v))
-
-; If the list pointed at should have been taken by now, the driver after
-; lists_fallen; else as it is.
-(def overdue_checked ((v Drv)) Drv
-  (if (lists_overdue (.lists v) (clock_ns)) (lists_fallen v) v))
-
-; A list pointed at 50 ms ago and not seen taken: said once (frames.l0's
-; frames_unanswered), and the channel read once more. If it has taken
-; the list, taken; if not, the firmware keeps the channel, as roadmap
-; 0005 found, and the latest screen asked is written over its lists,
-; and every list after it (shown_synced).
-(def lists_fallen ((v Drv)) Drv
-  (let (v2 (frames_kept v (frames_unanswered (drv_frames v)))
-        taken (pending_taken v2 0)
-        st (drv_status v2))
-    (if taken
-        (stepped v2 (lists_took (.lists v2) true (frames_now (drv_frames v2) st) (clock_ns)))
-        (match v2
-          ((Drv hw w h bufs layers cur ap lists)
-            (match hw
-              ((Hw d g mmu cache t tva addrs fr)
-                (let (b (warn_as "hvs" (untaken_line (dlist_half_start (lists_other lists))
-                                                     (region_get32 d (disp_lptrs g (hdmi0_channel)))
-                                                     (region_get32 d (disp_dl g (hdmi0_channel)))
-                                                     st))
-                      s (lists_latest lists))
-                  (synced_kept v2 (fw_lists_written fr d g (.words s)) -1 s)))))))))
-
-; damage ID X Y W H ...: the HVS reads the buffers every frame, so each
-; damaged rectangle's rows need only be cleaned out of the caches, for it
-; to read what the client wrote, once the corners it drew over are cut
-; again. Nothing more is shown; the change is noted, shown two frames
-; on (shown.l0's damage_frames).
-(def damaged ((v Drv) (ns (list int))) (Served Drv)
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (if (is_empty ns)
-          (served_ok (frames_kept v (frames_changed (drv_frames v) (damage_frames))))
-          (match (map_get bufs (head ns))
-            ((None) (refused v (append "no buffer " (digits (head ns)))))
-            ((Some b)
-              (let (s (damage_restamped (stamps_of layers bufs) (head ns) (nth ns 2) (nth ns 4))
-                    c (rows_cleaned b (nth ns 2) (nth ns 4)))
-                (damaged v (drop_n ns 5)))))))))
-
-; Rows y up to y + n of b cleaned, those it has: 0.
-(def rows_cleaned ((b Buffer) (y int) (n int)) int
-  (match b
-    ((Buffer bw bh sd va pages addr cs)
-      (let (y0 (max y 0) y1 (min (add y n) bh))
-        (if (le y1 y0)
-            0
-            (let (p0 (div (mul (mul y0 sd) 4) (page_size))
-                  p1 (min (ceil_div (mul (mul y1 sd) 4) (page_size)) pages))
-              (dma_synced (add va (mul p0 (page_size))) (sub p1 p0))))))))
-
-; ---------------------------------------------------------------- pointer
-
-; cursor ID HX HY: the pointer's image, 64 by 64, a plane on top, its
-; pages cleaned out of the caches first: wm paints a new shape into the
-; same buffer and then asks, and the HVS, which does not see the caches,
-; showed the rows already written back beside the old ones, torn, until
-; the rest were (a board run, at each change to a resize pointer).
-(def pointer_image ((v Drv) (id int) (hx int) (hy int)) (Served Drv)
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (match (map_get bufs id)
-        ((None) (refused v (append "no buffer " (digits id))))
-        ((Some b)
-          (match b
-            ((Buffer bw bh sd va n addr cs)
-              (if (not (and (eq bw 64) (eq bh 64)))
-                  (refused v "a cursor is 64 by 64")
-                  (let c (dma_synced va n)
-                    (match cur
-                      ((Cursor old px py ohx ohy) (shown_as v layers (Cursor id px py hx hy) (stamps_of layers bufs)))))))))))))
-
-; move X Y: the pointer there, the list written again with its plane
-; moved.
-(def moved ((v Drv) (x int) (y int)) (Served Drv)
-  (match v
-    ((Drv hw w h bufs layers cur ap lists)
-      (match cur
-        ((Cursor id px py hx hy)
-          (if (lt id 0)
-              (served_ok (Drv hw w h bufs layers (Cursor id x y hx hy) ap lists))
-              (shown_as v layers (Cursor id x y hx hy) (stamps_of layers bufs))))))))
+; The driver after message mb from pid from: a client's exit, which is not
+; answered, its pages let go (clients.l0); anything else a request, and
+; answered.
+(def show_message ((v Show) (from int) (mb bytes)) Show
+  (match (exit_of (Message from mb))
+    ((Exited pid status) (show_client_exited v pid))
+    ((NotExit)
+      (match (show_handle v from (msg_text_from mb 4))
+        ((Served v2 reply) (let r (msg_answer mb reply) v2))))))
