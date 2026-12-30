@@ -53,6 +53,7 @@ move independently, so several can be active at once.
 | [0087](0087-ssh-server.md) An SSH server: a shell on the board from another machine | Network | active | 6/7 | 0071's libraries (met) | network.md, programs.md, pi5.md, testing.md |
 | [0088](0088-shows-over-the-network.md) Shows sent to a Pi 5 over the network | Pi 5 | active | 1/5 | 0087 (its server is in) | slideshow.md, network.md, programs.md, pi5.md, testing.md |
 | [0090](0090-hvs-scales-packed-pixels.md) The HVS scales packed pixels, and a 1080p show plays at 4K | Display | idea | – | 0079 (met) | display.md, slideshow.md |
+| [0091](0091-side-scroller.md) A side-scroller, a small demo game | Display | idea | – | 0079 (met) | programs.md, display.md, testing.md |
 
 ## Ready
 
@@ -170,6 +171,7 @@ graph LR
   0079 --> 0009[0009 alpha layers]
   0007 --> 0009
   0079 --> 0090[0090 HVS scales packed pixels]
+  0079 --> 0091[0091 side-scroller]
   0074 --> 0081[0081 finer zooms]
   0078 --> 0081
   0073 --> 0083[0083 H.265 decoder]
