@@ -1,6 +1,6 @@
 # 0009: Alpha layers: shadows and smooth corners
 
-Track: Display · Status: blocked · Needs: 0079 (its step 6: met), 0007 (its steps 1 to 3) · Spec: display.md, desktop.md, toolkit.md, testing.md
+Track: Display · Status: blocked · Needs: 0079 (met), 0007 (its steps 1 to 3) · Spec: display.md, desktop.md, toolkit.md, testing.md
 
 Step 1 needs neither, and can be done now.
 

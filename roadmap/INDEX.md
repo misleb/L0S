@@ -25,8 +25,8 @@ move independently, so several can be active at once.
 
 | Goal | Track | Status | Progress | Needs | Spec |
 |---|---|---|---|---|---|
-| [0007](0007-viewports-subsurfaces.md) Source viewports and subsurfaces | Display | ready | 0/7 | 0079 (step 6: met) | display.md, desktop.md, toolkit.md, slideshow.md, testing.md |
-| [0009](0009-alpha-layers.md) Alpha layers: shadows and smooth corners | Display | blocked | 0/6 | 0079 (step 6: met), 0007 (step 1: none) | display.md, desktop.md, toolkit.md, testing.md |
+| [0007](0007-viewports-subsurfaces.md) Source viewports and subsurfaces | Display | ready | 0/7 | 0079 (met) | display.md, desktop.md, toolkit.md, slideshow.md, testing.md |
+| [0009](0009-alpha-layers.md) Alpha layers: shadows and smooth corners | Display | blocked | 0/6 | 0079 (met), 0007 (step 1: none) | display.md, desktop.md, toolkit.md, testing.md |
 | [0010](0010-output-events.md) Output events for mode changes | Display | idea | – | – | display.md, desktop.md |
 | [0013](0013-entry-editing.md) Entries that scroll, select, copy and paste | Toolkit | idea | – | 0012 | toolkit.md |
 | [0029](0029-settings-app.md) Settings, an app for the system's configuration (its Startup panel is 0086's) | Desktop | idea | – | 0028, 0008 (met), 0020 | programs.md, desktop.md, toolkit.md, network.md, boot.md, pi5.md, testing.md |
@@ -49,11 +49,10 @@ move independently, so several can be active at once.
 | [0075](0075-hid-report-descriptors.md) Keyboards that describe their reports: remotes and media keys | Pi 5 | active | 2/3 | – | devices.md, pi5.md, programs.md, testing.md |
 | [0076](0076-usb-input-holds-up.md) USB input that holds up: a lost answer, and keys on two keyboards | Pi 5 | idea | – | – | devices.md |
 | [0077](0077-hdmi-sound-firmware-mode.md) HDMI sound when the firmware's mode is already the monitor's | Pi 5 | active | 3/4 | – | sound.md, display.md, pi5.md |
-| [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | active | 9/9 | 0078 (met) | display.md, slideshow.md, desktop.md, programs.md, pi5.md, boot.md, testing.md |
 | [0080](0080-card-of-several-systems.md) A Pi 5 card of several systems, and the way back between them | Pi 5 | ready | 0/4 | – | pi5.md, slideshow.md, programs.md, testing.md |
 | [0087](0087-ssh-server.md) An SSH server: a shell on the board from another machine | Network | active | 6/7 | 0071's libraries (met) | network.md, programs.md, pi5.md, testing.md |
 | [0088](0088-shows-over-the-network.md) Shows sent to a Pi 5 over the network | Pi 5 | active | 1/5 | 0087 (its server is in) | slideshow.md, network.md, programs.md, pi5.md, testing.md |
-| [0090](0090-hvs-scales-packed-pixels.md) The HVS scales packed pixels, and a 1080p show plays at 4K | Display | idea | – | 0079 | display.md, slideshow.md |
+| [0090](0090-hvs-scales-packed-pixels.md) The HVS scales packed pixels, and a 1080p show plays at 4K | Display | idea | – | 0079 (met) | display.md, slideshow.md |
 
 ## Ready
 
@@ -115,14 +114,10 @@ slideshow card reached from a laptop.
 network, is active: `sshd` serves SFTP, and OpenSSH's `scp` and `sftp`
 copy files both ways on QEMU (the `sftp` e2e case); the sender,
 `tools/showpush`, is next.
-[0079](0079-one-pi5-display-driver.md), one display driver for the
-Pi 5, is active: there is one, `hvs`, which was `hvs-show`, and `wm` gives
-an app the whole screen. All its steps are done: a Pi 5 has played shows
-from its desktop at 4K, with fades, pans, clips and the menu, as smoothly
-as with no desktop. Before it is done, a card that boots into a slideshow
-is to be seen with this build.
 [0007](0007-viewports-subsurfaces.md) (child surfaces and scrolling by
-pixels) is ready, now that the one driver serves `stack` to the desktop.
+pixels) is ready, now that the Pi 5's one driver, `hvs`
+([0079](0079-one-pi5-display-driver.md), done), serves `stack` to the
+desktop.
 [0009](0009-alpha-layers.md) (shadows and smooth corners) waits for its
 first three steps, but for its own first, smooth corners on the Pi 5,
 which can be done now.
@@ -244,6 +239,7 @@ graph LR
 | [0073](0073-display-stacks.md) The display protocol says what a driver can do, and places, fades and scales | Display | 2026-12-23 |
 | [0074](0074-slideshow-player.md) A slideshow player, with a sample show, on QEMU | Display | 2026-12-23 |
 | [0078](0078-hvs-stacks.md) The Pi 5 places, fades and scales: `showoff` as it is meant to look | Display | 2026-12-23 |
+| [0079](0079-one-pi5-display-driver.md) One display driver for the Pi 5: the desktop and shows | Display | 2026-12-29 |
 | [0081](0081-finer-zooms.md) A zoom moves by parts of a pixel | Display | 2026-12-23 |
 | [0082](0082-faster-card-reads.md) The Pi 5's card read faster | Storage | 2026-12-23 |
 | [0083](0083-hevc-decoder.md) H.265 clips decoded on the Pi 5, for the display to show | Display | 2026-12-24 |

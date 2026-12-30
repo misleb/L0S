@@ -1,6 +1,6 @@
 # 0007: Source viewports and subsurfaces
 
-Track: Display · Status: ready · Needs: 0079 (its step 6: met) · Spec: display.md, desktop.md, toolkit.md, slideshow.md, testing.md
+Track: Display · Status: ready · Needs: 0079 (met) · Spec: display.md, desktop.md, toolkit.md, slideshow.md, testing.md
 
 ## Why
 

@@ -1,6 +1,6 @@
 # 0079: One display driver for the Pi 5: the desktop and shows
 
-Track: Display · Status: active · Needs: 0078 (met) · Spec: display.md, slideshow.md, desktop.md, programs.md, pi5.md, boot.md, testing.md
+Track: Display · Status: done · Needs: 0078 (met) · Spec: display.md, slideshow.md, desktop.md, programs.md, pi5.md, boot.md, testing.md
 
 ## Why
 
@@ -327,3 +327,12 @@ slide to slide, as it is there alone.
   menu and the desktop after it were right. Step 9 is done. Of "Done when"
   one point has not been seen with this build: a card that boots into a
   slideshow in place of the desktop.
+- 2026-12-29: that too, on the same Pi 5 at 3840x2160: the preset
+  `slideshow`, its folder changed to the one on the card's data volume, and
+  a restart. `hvs` served `display` 5.8 s after the start and the player's
+  first buffer came at once; over 40 s each 600 frames showed 124 changes,
+  the fades of a slide each 5 s, none refused. The maintainer saw it right,
+  fades and all. Then the desktop's `/etc/system` was put back. Every point
+  of "Done when" is met, but that the five minutes of dragging and resizing
+  were 80 s and 65 s by hand, and the rest by a program that moved windows
+  (step 5). The goal is done.

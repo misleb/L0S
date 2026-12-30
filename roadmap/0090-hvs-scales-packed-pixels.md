@@ -1,6 +1,6 @@
 # 0090: The HVS scales packed pixels, and a 1080p show plays at 4K
 
-Track: Display · Status: idea · Needs: 0079 · Spec: display.md, slideshow.md
+Track: Display · Status: idea · Needs: 0079 (met) · Spec: display.md, slideshow.md
 
 ## Why
 
