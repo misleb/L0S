@@ -3,7 +3,7 @@
 
 ; Two speakers and a microphone, the first speaker the default.
 (def devs_text () (list int)
-  "1 out hdmi0 2 32000,48000 default\n2 out usb-speaker 2 48000\n3 in usb-microphone 1 16000 default\n")
+  "1 out hdmi0 2 32000,48000 default \"LG HDR 4K\"\n2 out usb-speaker 2 48000 \"Yeti Nano\"\n3 in usb-microphone 1 16000 default \"Yeti Nano\"\n")
 
 ; A message from the audio server, pid 9.
 (def from_audio ((text (list int))) Message (message_new 9 text))
@@ -12,11 +12,16 @@
 (def sent ((s SgSound)) SgSound
   (.asking (.todo s (tail (.todo s))) (head (.todo s))))
 
-; The panel with the server found and its devices known, / writable.
+; The panel with the server found, its devices known, and their volumes,
+; 100, 40 and 250; / writable.
 (def panel () SgSound
   (let (s (sent (snd_found (.writable (snd_new) true) 5 6))
-        t (sent (snd_heard s (from_audio "ok"))))
-    (snd_heard t (from_audio (devs_text)))))
+        t (snd_heard (sent (snd_heard s (from_audio "ok"))) (from_audio (devs_text))))
+    (volumes_said t (cons 100 (cons 40 (cons 250 (nil int)))))))
+
+; s with its next asks answered with each of vs.
+(def volumes_said ((s SgSound) (vs (list int))) SgSound
+  (if (is_empty vs) s (volumes_said (snd_heard (sent s) (from_audio (audio_word_reply "volume" (head vs)))) (tail vs))))
 
 ; The panel laid out in Settings' window.
 (def shown ((s SgSound)) (list UiNode)
@@ -40,10 +45,102 @@
               (add (check_bool "its rates" (ui_has_text ns "2 channels at 32000, 48000 Hz") true)
                    (check_bool "one channel" (ui_has_text ns "1 channel at 16000 Hz") true))))))
 
+; Each by what a person knows it by, never the name it is tracked by.
+(def test_shows_labels () int
+  (let ns (shown (panel))
+    (add (check_bool "the monitor" (ui_has_text ns "LG HDR 4K") true)
+         (add (check_bool "the Yeti" (ui_has_text ns "Yeti Nano") true)
+              (check_bool "not its name" (or (ui_has_text ns "hdmi0") (ui_has_text ns "usb-speaker")) false)))))
+
 (def test_shows_none () int
   (add (check_bool "no server" (ui_has_text (shown (snd_new)) "No Audio Server") true)
        (add (check_bool "not yet known" (ui_has_text (shown (snd_found (snd_new) 5 6)) "Finding Devices...") true)
             (check_bool "no input" (ui_has_text (shown (.devices (panel) (audio_devices_of "1 out a 2 48000 default\n"))) "No input devices") true))))
+
+; Each volume in percent and gain in decibels, with its slider, the
+; input's of 34 places, muted and -20 to 12; 250% is nearest 8 dB, 251%;
+; none for a device whose volume is not known.
+(def test_shows_volumes () int
+  (let ns (shown (panel))
+    (add (check_bool "output" (and (ui_has_text ns "40%") (ui_has_target ns "outs.volume.2.scale.0.100")) true)
+         (add (check_bool "input" (and (ui_has_text ns "+8 dB") (ui_has_target ns "ins.volume.3.scale.0.33")) true)
+              (check_bool "unknown" (ui_has_target (shown (.vols (panel) ((MapEmpty int int)))) "outs.volume.2.scale.0.100") false)))))
+
+; A slider dragged: only its last place is asked, and nothing is kept
+; until it rests, then its line, in place of the device's own.
+(def test_slid () int
+  (let (s (snd_update (snd_update (panel) "outs.volume.2.set.60") "outs.volume.2.set.70")
+        r (snd_rested s)
+        w (snd_done (.jobs r (sg_jobs_none)) (SgGot "/etc/audio" "volume hdmi0 9\nvolume usb-speaker 40\n")))
+    (add (check_strs "asked" (.todo s) (cons "volume 2 70" (nil (list int))))
+         (add (check_bool "not yet kept" (sg_jobs_busy (.jobs s)) false)
+              (check_bool "written" (eq (head (.ops (.jobs w))) (SgWrite "/etc/audio.new" "volume hdmi0 9\nvolume usb-speaker 70\n")) true)))))
+
+; A gain at its most, 12 dB, is 398%, and at its least is muted; a slider
+; put where it was asks nothing.
+(def test_slid_gain () int
+  (add (check_strs "gain" (.todo (snd_update (panel) "ins.volume.3.set.33")) (cons "volume 3 398" (nil (list int))))
+       (add (check_strs "muted" (.todo (snd_update (panel) "ins.volume.3.set.0")) (cons "volume 3 0" (nil (list int))))
+       (check_int "as it was" (length (.todo (snd_update (panel) "outs.volume.2.set.40"))) 0))))
+
+; Every place of a gain's slider is a percent that gives the place back.
+(def test_gain_places () int
+  (check_int "places astray" (places_astray (head (audio_devices_of "3 in m 1 16000\n")) 33 0) 0))
+(def places_astray ((d AudioDevice) (at int) (n int)) int
+  (if (lt at 0) n (places_astray d (sub at 1) (if (eq (snd_place d (snd_place_percent d at)) at) n (add n 1)))))
+
+; 100% is 0 dB, 200% 6, 50% -6; 0 is muted, and 1%, off the slider's end,
+; its least.
+(def test_amount () int
+  (let d (head (audio_devices_of "3 in m 1 16000\n"))
+    (check_strs "said" (cons (snd_amount d 100) (cons (snd_amount d 200) (cons (snd_amount d 50) (cons (snd_amount d 0) (cons (snd_amount d 1) (nil (list int)))))))
+                (cons "0 dB" (cons "+6 dB" (cons "-6 dB" (cons "Muted" (cons "-20 dB" (nil (list int))))))))))
+
+; A meter is full at the loudest sample, half way at -30 dB, 1036, and
+; empty in silence.
+(def test_level () int
+  (add (check_int "loudest" (snd_level 32767) 60)
+       (add (check_int "half" (snd_level 1037) 30)
+            (check_int "silence" (snd_level 0) 0))))
+
+; Shown, each input is measured, once; hidden, none is.
+(def test_showing () int
+  (let (on (snd_showing (panel) true) off (snd_showing (sent on) false))
+    (add (check_strs "shown" (.todo (snd_showing on true)) (cons "meter 3" (nil (list int))))
+         (add (check_strs "hidden" (.todo off) (cons "unmeter" (nil (list int))))
+              (check_strs "again" (.todo (snd_showing off true)) (cons "meter 3" (nil (list int))))))))
+
+; A meter rises at once and falls by 2; and says nothing once hidden.
+(def test_leveled () int
+  (let (loud (snd_heard (snd_showing (panel) true) (from_audio (audio_level_notice 3 32767)))
+        quiet (snd_heard loud (from_audio (audio_level_notice 3 0))))
+    (add (check_bool "up" (eq (map_get (.levels loud) 3) (Some 60)) true)
+         (add (check_bool "down" (eq (map_get (.levels quiet) 3) (Some 58)) true)
+              (check_int "hidden" (map_size (.levels (snd_heard (snd_showing loud false) (from_audio (audio_level_notice 3 9))))) 0)))))
+
+; An output's button tests it, and what came of it is said.
+(def test_tested () int
+  (let s (snd_update (panel) "outs.test.2")
+    (add (check_strs "asked" (.todo s) (cons "test 2" (nil (list int))))
+         (add (check_str "said" (.note (snd_heard (sent s) (from_audio "ok"))) "Testing Yeti Nano: a tone on the left, then a higher one on the right")
+              (check_str "why not" (.note (snd_heard (sent s) (from_audio "error: no such device"))) "Not tested: no such device")))))
+
+; An answer to an earlier volume does not move a slider that has gone on.
+(def test_slid_on () int
+  (let (s (snd_update (sent (snd_update (panel) "outs.volume.2.set.60")) "outs.volume.2.set.70")
+        t (snd_heard s (from_audio "volume 60")))
+    (check_bool "at 70" (eq (map_get (.vols t) 2) (Some 70)) true)))
+
+; While / is the initramfs a volume is set, said to last until a restart,
+; and never written.
+(def test_slid_initramfs () int
+  (let s (snd_rested (snd_update (.writable (panel) false) "outs.volume.2.set.60"))
+    (add (check_bool "nothing written" (sg_jobs_busy (.jobs s)) false)
+         (check_str "said" (.note s) "Yeti Nano is at 60% until the board restarts: / is the initramfs, which cannot be written"))))
+
+; Another client's change asks that device's volume alone.
+(def test_volume_notice () int
+  (check_strs "asked" (.todo (snd_heard (panel) (from_audio (audio_volume_notice 2)))) (cons "volume 2" (nil (list int)))))
 
 ; The sidebar opens the panel.
 (def test_sidebar () int
@@ -63,14 +160,14 @@
 ; Made the default: said, and /etc/audio read to keep it.
 (def test_chosen () int
   (let s (chosen)
-    (add (check_str "said" (.note s) "usb-speaker is the default output")
+    (add (check_str "said" (.note s) "Yeti Nano is the default output")
          (check_bool "reads" (eq (.ops (.jobs s)) (cons (SgRead "/etc/audio") (nil SgOp))) true))))
 
 ; While / is the initramfs nothing is written, and the panel says so.
 (def test_chosen_initramfs () int
   (let s (snd_heard (sent (snd_update (.writable (panel) false) "outs.select.2")) (from_audio "ok"))
     (add (check_bool "nothing written" (sg_jobs_busy (.jobs s)) false)
-         (check_str "said" (.note s) "usb-speaker is the default output until the board restarts: / is the initramfs, which cannot be written"))))
+         (check_str "said" (.note s) "Yeti Nano is the default output until the board restarts: / is the initramfs, which cannot be written"))))
 
 (def test_refused () int
   (let s (snd_heard (sent (snd_update (panel) "outs.select.2")) (from_audio "error: no such device"))
@@ -117,3 +214,7 @@
   (add (check_str "replaced" (snd_conf "# output x\noutput a # tv\nchime off\n\noutput b\nfoo bar" "output" "c") "# output x\noutput c\nchime off\n\nfoo bar\n")
        (add (check_str "added" (snd_conf "output a\n" "input" "m") "output a\ninput m\n")
             (check_str "empty" (snd_conf "" "input" "m") "input m\n"))))
+
+; A volume's line is its device's alone.
+(def test_conf_volume () int
+  (check_str "replaced" (snd_conf "volume a 1\nvolume b 2 # b\nvolume\n" "volume b" "30") "volume a 1\nvolume b 30\nvolume\n"))

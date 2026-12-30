@@ -19,7 +19,8 @@
 ; the CPU; it asks the firmware that M2MC runs all the same, and plays
 ; only if HDMI0 sends HDMI, not DVI. With no channel, as on QEMU, it
 ; says there is no HDMI audio on the board and exits 0; so it does with
-; no audio server to attach to.
+; no audio server to attach to. HDMI0 is labelled with the monitor's
+; name (sys/monitor.l0).
 ;
 ;   hdmi-audio probe   reads the channel's, the MAI's and HDMI0's audio
 ;                      registers and says them, writing none
@@ -64,21 +65,28 @@
           (probe ch)
           (when_displayed ch)))))
 
-; Once hvs serves the display, HDMI0 checked and opened.
+; The monitor's name asked at once, since it is not known whether the
+; firmware still gives the EDID once hvs has told it the display is its
+; own; then, once hvs serves the display, HDMI0 checked and opened.
 (def when_displayed ((ch IoRegion)) int
-  (match (name_wait "display" (display_wait_ns))
-    ((NotFound) (said "no display served, so HDMI0 is not up: no sound"))
-    ((Found p) (with_m2mc ch))))
-
-; M2MC asked of the firmware: HDMI0's registers are read only while it
-; runs.
-(def with_m2mc ((ch IoRegion)) int
   (match (mailbox_open)
     ((NoMbox why) (complain why))
     ((MboxOpen mb)
-      (if (gt (m2mc_rate mb) 0)
-          (with_regions ch)
-          (said "M2MC is off, so HDMI0 is not up: no sound")))))
+      (let name (monitor_name mb)
+        (match (name_wait "display" (display_wait_ns))
+          ((NotFound) (said "no display served, so HDMI0 is not up: no sound"))
+          ((Found p) (with_m2mc ch mb (if (is_empty name) (monitor_name mb) name))))))))
+
+; M2MC asked of the firmware: HDMI0's registers are read only while it
+; runs. name is the monitor's.
+(def with_m2mc ((ch IoRegion) (mb Mailbox) (name (list int))) int
+  (if (gt (m2mc_rate mb) 0)
+      (with_regions ch (hdmi_label name))
+      (said "M2MC is off, so HDMI0 is not up: no sound")))
+
+; What a person knows HDMI0 by: the monitor's name, or HDMI if it gives
+; none.
+(def hdmi_label ((name (list int))) (list int) (if (is_empty name) "HDMI" name))
 
 ; ---------------------------------------------------------------- firmware
 
@@ -151,14 +159,15 @@
               (let (v (region_get32 h 0) c (close_region h))
                 (HdmiAudio run hd v)))))))))
 
-; HDMI0 opened and checked to send HDMI, then the ring set up.
-(def with_regions ((ch IoRegion)) int
+; HDMI0 opened and checked to send HDMI, then the ring set up; label is
+; HDMI0's, for the server.
+(def with_regions ((ch IoRegion) (label (list int))) int
   (match (hdmi_opened)
     ((NoHdmiAudio why) (complain why))
     ((HdmiAudio run hd v)
       (if (not (mode_hdmi (region_get32 run (scheduler_control))))
           (said "HDMI0 sends DVI, which has no audio: no sound")
-          (with_ring ch run hd (version_is_d0 v))))))
+          (with_ring ch run hd (version_is_d0 v) label)))))
 
 ; --------------------------------------------------------------- the ring
 
@@ -169,15 +178,15 @@
 (data Hw (Hw IoRegion IoRegion IoRegion int IoRegion (array int) int IoRegion int bool int))
 
 ; The ring's pages and the blocks' page taken, then the driver started.
-(def with_ring ((ch IoRegion) (run IoRegion) (hd IoRegion) (d0 bool)) int
+(def with_ring ((ch IoRegion) (run IoRegion) (hd IoRegion) (d0 bool) (label (list int))) int
   (match (dma_alloc (add (ring_periods_n) 1))
-    ((DmaPages va) (with_pages ch run hd d0 va))
+    ((DmaPages va) (with_pages ch run hd d0 va label))
     ((DmaDenied) (complain (dma_alloc_why (DmaDenied))))
     ((DmaTooMany) (complain (dma_alloc_why (DmaTooMany))))
     ((DmaNoRoom) (complain (dma_alloc_why (DmaNoRoom))))))
 
 ; The pages from va: the ring's first, then the blocks', opened.
-(def with_pages ((ch IoRegion) (run IoRegion) (hd IoRegion) (d0 bool) (va int)) int
+(def with_pages ((ch IoRegion) (run IoRegion) (hd IoRegion) (d0 bool) (va int) (label (list int))) int
   (let (n (ring_periods_n) addrs (dma_addresses va (add n 1)))
     (if (lt (array_len addrs) (add n 1))
         (complain "the DMA pages have no addresses")
@@ -189,13 +198,14 @@
                 ((IoRegionFailed f why) (complain why))
                 ((IoRegionOpened cm)
                   (started (Hw ch run hd va rm (array_resize addrs n 0) cva cm (array_get addrs n) d0
-                               (tmds_hz (region_get32 run (rm_offset)) (region_get32 run (pll_vcoclk_div)))))))))))))
+                               (tmds_hz (region_get32 run (rm_offset)) (region_get32 run (pll_vcoclk_div))))
+                           label)))))))))
 
 ; The driver started: the channel stopped, if it ran, the blocks
 ; written, the audio clock's gate opened, the MAI set up at the first
-; rate and the ring playing; then HDMI0 attached and the channel's
-; interrupt bound.
-(def started ((hw Hw)) int
+; rate and the ring playing; then HDMI0 attached as label and the
+; channel's interrupt bound.
+(def started ((hw Hw) (label (list int))) int
   (match hw
     ((Hw ch run hd va rm at cva cm cbs d0 hz)
       (let (w (words_put cm (dma_stopped ch) (ring_cb_words cbs at (page_size) (hdmi0_dreq d0)))
@@ -204,16 +214,16 @@
             why (playing hw (first_rate)))
         (if (not (is_empty why))
             (complain why)
-            (serve_from hw))))))
+            (serve_from hw label))))))
 
-; The audio server found, HDMI0 attached to it, the interrupt bound,
-; and the loop run; no server is no failure.
-(def serve_from ((hw Hw)) int
+; The audio server found, HDMI0 attached to it as label, the interrupt
+; bound, and the loop run; no server is no failure.
+(def serve_from ((hw Hw) (label (list int))) int
   (match (name_wait (audio_name) (audiodev_wait_ns))
     ((NotFound) (said "no audio server to attach HDMI0 to: no sound"))
     ((Found server)
       (let (port (port_new) rp (port_new))
-        (match (audiodev_attach server rp (AudiodevAttach port (hdmi_name) false 2 (hdmi_rates) (lead_ms)))
+        (match (audiodev_attach server rp (AudiodevAttach port (hdmi_name) false 2 (hdmi_rates) (lead_ms) label))
           ((Err why) (complain why))
           ((Ok id)
             (let b (irq_bind_or_why (dma_ch6_irq) port)

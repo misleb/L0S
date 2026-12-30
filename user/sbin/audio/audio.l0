@@ -6,7 +6,8 @@
 ; says there is room; each input heard for any number of listeners,
 ; what it hears converted for each; the defaults and the volumes as
 ; /etc/audio says (settings.l0), read again on reload; the chime,
-; /etc/chime.wav, played once on the first output; a device gone with
+; /etc/chime.wav, played once on the first output; a sound of its own
+; to test an output (testsound.l0); how loud an input is, for meters; a device gone with
 ; its driver's detach or exit, and a client's streams and listens with
 ; its exit, which the kernel's notices say. What it keeps, and how
 ; frames move through it, is mixer.l0's; this is the asking, the
@@ -97,6 +98,7 @@
               (eq op "watch") (.watchers s (listener_add (.watchers s) reply (port_send reply "ok")))
               (eq op "attach") (attached s from b body)
               (eq op "stop") (stop_asked s b reply)
+              (eq op "unmeter") (answered (meters_stopped s reply) b "ok")
               (requested_numbers s from b reply op (tail ws)))))))
 
 ; A request whose arguments are numbers, dealt with by its op and how
@@ -107,8 +109,10 @@
     ((Some ns)
       (let n (length ns)
         (if (and (eq op "detach") (eq n 1)) (detached s from b (head ns))
-            (and (eq op "volume") (or (eq n 1) (eq n 2))) (volume_asked s b ns)
+            (and (eq op "volume") (or (eq n 1) (eq n 2))) (volume_asked s b reply ns)
             (and (eq op "default") (eq n 1)) (default_asked s b (head ns))
+            (and (eq op "test") (eq n 1)) (test_asked s b (head ns))
+            (and (eq op "meter") (eq n 1)) (meter_asked s from b reply (head ns))
             (and (eq op "open") (or (eq n 2) (eq n 3))) (opened s from b ns)
             (and (eq op "write") (eq n 3)) (written s from b ns)
             (and (eq op "drain") (eq n 1)) (drain_asked s from b (head ns))
@@ -165,9 +169,9 @@
         ((None) s)
         ((Some d) (srv_dev s (dev_stopped s d))))))
 
-; Input dev stopped at its driver once no listener is on it.
+; Input dev stopped at its driver once no listener or meter is on it.
 (def dev_unheard_checked ((s Srv) (dev int)) Srv
-  (if (not (is_empty (listeners_on (.ls s) dev)))
+  (if (not (and (is_empty (listeners_on (.ls s) dev)) (is_empty (meters_on (.meters s) dev))))
       s
       (match (dev_at (.devs s) dev)
         ((None) s)
@@ -177,7 +181,9 @@
 
 ; Output dev fed: its streams' own bytes pulled into their queues, then
 ; as many frames as feed_count says taken from each, mixed at the
-; output's volume into its buffer and played by its driver; its own
+; output's volume into its buffer and played by its driver; what the
+; driver had no room for, as a room notice sent before it last played
+; can promise too much, left in the streams for its next; its own
 ; streams with nothing more gone, and the output stopped if none is
 ; left.
 (def fed ((s Srv) (dev int)) Srv
@@ -195,13 +201,16 @@
                 (match (streams_mixed (.streams s1) ss n (pcm_frame_bytes (dev_format d)) (.chans d) (.volume d))
                   ((Mixed mixed all)
                     (let (w (put_bytes_range r 0 mixed 0 (bytes_len mixed))
+                          before (.streams s1)
                           s2 (.streams s1 all)
                           reply (driver_ask s2 d (unwords (cons "play" (numbers_words (cons dev (cons there (cons n (nil int)))))))))
                       (match (audiodev_played_of reply)
                         ((None) (let w2 (warn_as "audio" (append (.name d) (append ": " (reply_why reply "the driver")))) s2))
                         ((Some k)
-                          (let (room (sub (.room d) k) queued (add (.queued d) k))
-                            (streams_spent_checked (srv_dev s2 (.queued (.room d room) queued)) dev))))))))))))))
+                          (let (room (if (lt k n) 0 (sub (.room d) k))
+                                queued (add (.queued d) k)
+                                s3 (if (lt k n) (.streams s2 (streams_past before ss k (pcm_frame_bytes (dev_format d)))) s2))
+                            (streams_spent_checked (srv_dev s3 (.queued (.room d room) queued)) dev))))))))))))))
 
 ; all with each of ss in place of the stream with its id.
 (def streams_merged ((all (list Stream)) (ss (list Stream))) (list Stream)
@@ -326,8 +335,9 @@
   (dev_unheard_checked (.ls s (listeners_without_port (.ls s) (.port l))) (.dev l)))
 
 ; A driver's heard notice, its message's bytes b from from: its samples
-; converted for each listener of the input and sent as pcm; a listener
-; whose port is gone dropped, and the input stopped once none is left.
+; converted for each listener of the input and sent as pcm, and the
+; loudest of them told to its meters; a listener or meter whose port is
+; gone dropped, and the input stopped once none is left.
 (def heard ((s Srv) (from int) (b bytes)) Srv
   (let dev (audiodev_in_of b)
     (match (dev_at (.devs s) dev)
@@ -336,29 +346,74 @@
         (if (not (eq (.pid d) from))
             s
             (let (ls (listeners_on (.ls s) dev)
-                  kept (listeners_fed ls b (audiodev_in_at) (bytes_len b) (nil Listener))
+                  kept (listeners_fed ls (.volume d) b (audiodev_in_at) (bytes_len b) (nil Listener))
                   s2 (.ls s (append (listeners_without_dev (.ls s) dev) kept)))
-              (if (and (not (is_empty ls)) (is_empty kept))
-                  (dev_unheard_checked s2 dev)
-                  s2)))))))
+              (dev_unheard_checked (levels_told s2 d b (audiodev_in_at) (bytes_len b)) dev)))))))
 
-; Each of ls given the samples of b from i up to j, converted: those
-; still there, after the reversed acc.
-(def listeners_fed ((ls (list Listener)) (b bytes) (i int) (j int) (acc (list Listener))) (list Listener)
+; The meters of input d told of the samples of b from i up to j, each
+; once enough have come since it last was.
+(def levels_told ((s Srv) (d Dev) (b bytes) (i int) (j int)) Srv
+  (if (is_empty (meters_on (.meters s) (.id d)))
+      s
+      (let (f (.fmt d)
+            peak (pcm_peak b i j (.size f) (.volume d))
+            frames (div (sub j i) (max 1 (pcm_frame_bytes f))))
+        (.meters s (meters_told (.meters s) (.id d) peak frames (div (.rate f) (meters_hz)) (nil Meter))))))
+
+; Each of ms on dev having heard frames more, the loudest peak, and told
+; and begun again if that is every or more: those still there, after the
+; reversed acc.
+(def meters_told ((ms (list Meter)) (dev int) (peak int) (frames int) (every int) (acc (list Meter))) (list Meter)
+  (if (is_empty ms)
+      (rev acc)
+      (not (eq (.dev (head ms)) dev))
+      (meters_told (tail ms) dev peak frames every (cons (head ms) acc))
+      (let m (meter_heard (head ms) peak frames)
+        (if (lt (.frames m) every)
+            (meters_told (tail ms) dev peak frames every (cons m acc))
+            (let kept (listener_kept (port_send (.port m) (audio_level_notice dev (.peak m))))
+              (meters_told (tail ms) dev peak frames every (if kept (cons (.frames (.peak m 0) 0) acc) acc)))))))
+
+; Each of ls given the samples of b from i up to j, converted, at the
+; input's gain, in percent: those still there, after the reversed acc.
+(def listeners_fed ((ls (list Listener)) (gain int) (b bytes) (i int) (j int) (acc (list Listener))) (list Listener)
   (if (is_empty ls)
       (rev acc)
       (match (head ls)
         ((Listener port pid dev conv)
           (match (pcm_convert conv b i j)
             ((PcmConverted c2 out)
-              (let (pcm (bytes_concat (cons (bytes_from_list (audio_pcm_tag)) (cons out (nil bytes))))
+              (let (pcm (bytes_concat (cons (bytes_from_list (audio_pcm_tag)) (cons (pcm_gained out gain) (nil bytes))))
                     sent (port_send_bytes port pcm 0 (bytes_len pcm)))
-                (listeners_fed (tail ls) b i j (if (listener_kept sent) (cons (Listener port pid dev c2) acc) acc)))))))))
+                (listeners_fed (tail ls) gain b i j (if (listener_kept sent) (cons (Listener port pid dev c2) acc) acc)))))))))
+
+; meter ID: input ID set going if it is not, and the reply port told how
+; loud it is until unmeter.
+(def meter_asked ((s Srv) (from int) (b bytes) (reply int) (id int)) Srv
+  (match (dev_chosen s id true)
+    ((Err why) (answered s b (error_reply why)))
+    ((Ok d)
+      (match (dev_listening s d (rates_most (.rates d) 0))
+        ((Err why) (answered s b (error_reply why)))
+        ((Ok d2)
+          (let (w (proc_watch from (.port s)) s2 (srv_dev s d2))
+            (answered (.meters s2 (meter_added (.meters s2) reply from (.id d2))) b "ok")))))))
+
+; s without the meters at port.
+(def meters_stopped ((s Srv) (port int)) Srv
+  (let ms (meters_at (.meters s) port)
+    (meters_gone (.meters s (meters_without_port (.meters s) port)) ms)))
+
+; s, with the meters gone taken from it, each one's input stopped if it
+; was the last on it.
+(def meters_gone ((s Srv) (gone (list Meter))) Srv
+  (if (is_empty gone) s (meters_gone (dev_unheard_checked s (.dev (head gone))) (tail gone))))
 
 ; ---------------------------------------------------------------- devices
 
-; attach PORT NAME in|out CHANS RATES LEAD from a driver, pid from: a
-; device, an output given a buffer shared with the driver, the driver
+; attach PORT NAME in|out CHANS RATES LEAD [LABEL...] from a driver, pid
+; from: a device, its label told apart from the others', an output given
+; a buffer shared with the driver, the driver
 ; watched, the watchers told, its id answered; and the chime offered
 ; it.
 (def attached ((s Srv) (from int) (b bytes) (body (list int))) Srv
@@ -366,7 +421,8 @@
     ((Err why) (answered s b (error_reply why)))
     ((Ok a)
       (let (id (.next_dev s)
-            d (dev_new id a from (settings_volume (.settings s) (.name a))))
+            label (label_apart (.devs s) (.input a) (.label a) 1)
+            d (.label (dev_new id a from (settings_volume (.settings s) (.name a))) label))
         (match (dev_buffered d)
           ((Err why) (answered s b (error_reply why)))
           ((Ok d2)
@@ -405,16 +461,19 @@
         w (said (append "device " (append (digits id) (append " gone: " (.name d)))))
         f (match (.buf d) ((NoOutBuf) 0) ((OutBuf va pages there r) (let u (shm_region_free va pages r) 0)))
         s2 (.ls (.streams (.devs s (devs_without (.devs s) id)) (streams_without_dev (.streams s) id)) (listeners_without_dev (.ls s) id))
-        s3 (.watchers s2 (listeners_tell (.watchers s2) (audio_device_notice id false))))
+        s2m (.meters s2 (meters_without_dev (.meters s2) id))
+        s3 (.watchers s2m (listeners_tell (.watchers s2m) (audio_device_notice id false))))
     (.chime s3 (chime_unheld (.chime s3) id))))
 
 ; ss without the streams on device dev.
 (def streams_without_dev ((ss (list Stream)) (dev int)) (list Stream)
   (if (is_empty ss) ss (eq (.dev (head ss)) dev) (streams_without_dev (tail ss) dev) (cons (head ss) (streams_without_dev (tail ss) dev))))
 
-; A process gone, pid: its devices, streams and listens with it.
-(def gone ((s Srv) (pid int)) Srv
-  (listeners_of_pid_gone (streams_of_pid_gone (devs_of_pid_gone s (devs_of_pid (.devs s) pid)) (streams_of_pid (.streams s) pid)) (listeners_of_pid (.ls s) pid)))
+; A process gone, pid: its devices, streams, listens and meters with it.
+(def gone ((s0 Srv) (pid int)) Srv
+  (let (ms (meters_of_pid (.meters s0) pid)
+        s (meters_gone (.meters s0 (meters_without_pid (.meters s0) pid)) ms))
+  (listeners_of_pid_gone (streams_of_pid_gone (devs_of_pid_gone s (devs_of_pid (.devs s) pid)) (streams_of_pid (.streams s) pid)) (listeners_of_pid (.ls s) pid))))
 
 ; Each of ds removed; each of ss closed; each of ls gone.
 (def devs_of_pid_gone ((s Srv) (ds (list Dev))) Srv
@@ -435,17 +494,34 @@
       (let w (said (append "settings read again" (if (is_empty (.output st)) "" (append ", the output " (.output st)))))
         (answered (srv_volumes (.settings s st)) b "ok")))))
 
-; volume ID [PCT]: device ID's volume, set first if PCT is given.
-(def volume_asked ((s Srv) (b bytes) (ns (list int))) Srv
+; volume ID [PCT]: device ID's volume, or gain, set first if PCT is
+; given, and the watchers told if it changed, but for the one at reply,
+; which asked.
+(def volume_asked ((s Srv) (b bytes) (reply int) (ns (list int))) Srv
   (match (dev_at (.devs s) (head ns))
     ((None) (answered s b (error_reply "no such device")))
     ((Some d)
       (if (eq (length ns) 1)
           (answered s b (audio_word_reply "volume" (.volume d)))
-          (or (lt (nth ns 1) 0) (gt (nth ns 1) 100))
-          (answered s b (error_reply "a volume is 0 to 100"))
-          (let pct (nth ns 1)
-            (answered (srv_dev s (.volume d pct)) b (audio_word_reply "volume" pct)))))))
+          (or (lt (nth ns 1) 0) (gt (nth ns 1) (audio_volume_most (.input d))))
+          (answered s b (error_reply (if (.input d) "a gain is 0 to 400" "a volume is 0 to 100")))
+          (let (pct (nth ns 1)
+                changed (not (eq pct (.volume d)))
+                s2 (answered (srv_volume s d pct) b (audio_word_reply "volume" pct)))
+            (if changed (others_told s2 reply (audio_volume_notice (.id d))) s2))))))
+
+; s with notice sent to every watcher but the one at port.
+(def others_told ((s Srv) (port int) (notice (list int))) Srv
+  (let ws (.watchers s)
+    (.watchers s (if (any_eq port ws)
+                     (cons port (listeners_tell (ports_without ws port) notice))
+                     (listeners_tell ws notice)))))
+
+; ports without port.
+(def ports_without ((ports (list int)) (port int)) (list int)
+  (if (is_empty ports) ports
+      (eq (head ports) port) (ports_without (tail ports) port)
+      (cons (head ports) (ports_without (tail ports) port))))
 
 ; default ID: device ID the default of its kind until a reload or
 ; another default, said, and the watchers told; the streams and listeners
@@ -458,7 +534,7 @@
             s2 (answered (srv_default s d) b "ok"))
         (.watchers s2 (listeners_tell (.watchers s2) (audio_default_notice id)))))))
 
-; ------------------------------------------------------------------ chime
+; --------------------------------------------- the chime and the test sound
 
 ; The chime, if it is ready, held back for output d, if d is the
 ; default output: the alarm set for d's lead from now.
@@ -492,11 +568,30 @@
       (match (dev_at (.devs s) dev)
         ((None) (.chime s (ChimeReady b rate chans i j)))
         ((Some d)
-          (match (dev_started s d rate)
-            ((Err why) (let w (warn_as "audio" (append "no chime: " why)) (.chime s (ChimeDone))))
-            ((Ok d2)
-              (let (id (.next_stream s)
-                    st (stream_new id d2 0 (PcmFormat rate chans 2) (FromBytes b i j))
-                    w (said (chime_line rate chans i j))
-                    s2 (srv_stream (srv_dev (.chime (.next_stream s (add id 1)) (ChimeDone)) d2) st))
-                (fed s2 dev)))))))))
+          (let s1 (.chime s (ChimeDone))
+            (match (own_played s1 d (PcmFormat rate chans 2) b i j)
+              ((Err why) (let w (warn_as "audio" (append "no chime: " why)) s1))
+              ((Ok s2) (let w (said (chime_line rate chans i j)) s2)))))))))
+
+; The frames of b from byte i up to j, in fmt, played on output d as a
+; stream of the server's own, d started if it is not going; or why not.
+(def own_played ((s Srv) (d Dev) (fmt PcmFormat) (b bytes) (i int) (j int)) (Result Srv (list int))
+  (match (dev_started s d (.rate fmt))
+    ((Err why) ((Err Srv (list int)) why))
+    ((Ok d2)
+      (let (id (.next_stream s)
+            st (stream_new id d2 0 fmt (FromBytes b i j)))
+        ((Ok Srv (list int)) (fed (srv_stream (srv_dev (.next_stream s (add id 1)) d2) st) (.id d2)))))))
+
+; test ID: the test sound played on output ID, unless the server is
+; playing a sound of its own there already, as when it is asked twice.
+(def test_asked ((s Srv) (b bytes) (id int)) Srv
+  (match (dev_chosen s id false)
+    ((Err why) (answered s b (error_reply why)))
+    ((Ok d)
+      (if (streams_any_own (streams_on (.streams s) (.id d)))
+          (answered s b "ok")
+          (let pcm (tone_sound)
+            (match (own_played s d (PcmFormat (tone_rate) 2 2) pcm 0 (bytes_len pcm))
+              ((Err why) (answered s b (error_reply why)))
+              ((Ok s2) (answered s2 b "ok"))))))))

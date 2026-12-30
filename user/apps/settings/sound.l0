@@ -3,12 +3,18 @@
 ; click making another the default. The server makes it so at once, for
 ; what opens next, and tells every watcher, wm's volume slider among
 ; them; then its name is kept in /etc/audio, so that it is the default at
-; the next boot too, every other line of the file as it was. While / is
-; the initramfs it lasts until the board restarts, and the panel says so.
+; the next boot too, every other line of the file as it was. Each output
+; has a slider of its volume, and a button that plays a tone on its left,
+; then its right; each input one of its gain, in decibels, over a meter
+; of how loud it is, which the server measures only while the panel is
+; shown. A slider is heard as it moves and kept in the file once it has
+; rested. While / is the initramfs
+; a change lasts until the board restarts, and the panel says so.
 ;
 ; The panel is a client that never waits: its requests go to the server
 ; one at a time, answered on a port of the panel's own, where the
-; server's notices come too, a device come, gone or made the default;
+; server's notices come too, a device come, gone or made the default, or
+; its volume changed by another client, as by wm's slider;
 ; and /etc/audio is read and written by a queue of file work of its own
 ; (jobs.l0). What each answer makes of it is pure; snd_looked and
 ; snd_sent, at the end, do the asking.
@@ -16,16 +22,24 @@
 ; The panel: the audio server's port, 0 until found, and the port its
 ; answers and notices come to, 0 until made; what was asked of it and is
 ; not yet answered, "" for nothing, and what to ask after it; whether its
-; devices are known, and what they are; the devices made the default and
-; not yet kept in /etc/audio, the oldest first; what came of the last
-; change; the first output and input shown; whether / can be written; and
-; the file work under way.
+; devices are known, what they are, and the volume or gain of each by its
+; id, once the server has said; the lines not yet kept in /etc/audio, the
+; oldest first, and those of sliders that may still be moving, kept once
+; they rest; what came of the last
+; change; the first output and input shown; whether / can be written; the
+; file work under way; and whether the panel is shown, and how loud each
+; input is then, by its id, as its meter shows it.
 (data SgSound (SgSound (port int) (np int) (asking (list int)) (todo (list (list int))) (known bool) (devices (list AudioDevice))
-                       (keep (list AudioDevice)) (note (list int)) (outs int) (ins int) (writable bool) (jobs SgJobs)))
+                       (vols (Map int int)) (keep (list SgKeep)) (slid (list SgKeep)) (note (list int)) (outs int) (ins int) (writable bool) (jobs SgJobs)
+                       (shown bool) (levels (Map int int))))
+
+; A line for /etc/audio: its key, output, input or volume NAME, and its
+; value, a device's name or a percent.
+(data SgKeep (SgKeep (key (list int)) (value (list int))))
 
 ; Nothing asked yet.
 (def snd_new () SgSound
-  (SgSound 0 0 "" (nil (list int)) false (nil AudioDevice) (nil AudioDevice) "" 0 0 false (sg_jobs_none)))
+  (SgSound 0 0 "" (nil (list int)) false (nil AudioDevice) ((MapEmpty int int)) (nil SgKeep) (nil SgKeep) "" 0 0 false (sg_jobs_none) false ((MapEmpty int int))))
 
 ; The settings file the server reads as it starts, and where a new one is
 ; written before it is renamed over it.
@@ -33,41 +47,139 @@
 (def snd_new_file () (list int) "/etc/audio.new")
 
 ; The lists' prefixes: a click on device ID sets off outs.select.ID or
-; ins.select.ID.
+; ins.select.ID, and its slider is outs.volume.ID or ins.volume.ID.
 (def snd_outs () (list int) "outs")
 (def snd_ins () (list int) "ins")
+(def snd_slider ((d AudioDevice)) (list int)
+  (append (if (.input d) (snd_ins) (snd_outs)) (append ".volume." (digits (.id d)))))
+
+; What an output's test button sets off, outs.test.ID.
+(def snd_tester ((d AudioDevice)) (list int) (append (snd_outs) (append ".test." (digits (.id d)))))
+
+; A slider's width; and how long one rests before its volume is kept, in
+; ns: half a second.
+(def snd_slider_w () int 128)
+(def snd_rest_ns () int 500000000)
+
+; -------------------------------------------------------------- decibels
+
+; The server keeps a gain in percent, 100 as the input is heard; the
+; panel shows it in decibels, 20 times the logarithm of it: 0 dB is 100%,
+; and each 6 about doubles it. The least shown but muted, and the most.
+(def snd_db_least () int -20)
+(def snd_db_most () int 12)
+
+; What a decibel multiplies by, the 20th root of 10; and x with n of them
+; more, or fewer.
+(def snd_db_step () float 1.122018454301963)
+(def snd_db_scaled ((x float) (n int)) float
+  (if (eq n 0) x
+      (gt n 0) (snd_db_scaled (float_mul x (snd_db_step)) (sub n 1))
+      (snd_db_scaled (float_div x (snd_db_step)) (add n 1))))
+
+; The percent that is db decibels, rounded.
+(def snd_db_percent ((db int)) int (float_to_int (float_add (snd_db_scaled 100.0 db) 0.5)))
+
+; The decibels nearest pct percent, from db down.
+(def snd_db_nearest ((pct int) (db int)) int
+  (if (le db (snd_db_least)) (snd_db_least)
+      (lt (snd_apart pct (snd_db_percent (sub db 1))) (snd_apart pct (snd_db_percent db))) (snd_db_nearest pct (sub db 1))
+      db))
+(def snd_apart ((a int) (b int)) int (if (lt a b) (sub b a) (sub a b)))
+
+; A slider's places, from 0: an output's its percent; an input's muted,
+; then a decibel each from the least. The most of d's; the place of pct;
+; and the percent of a place.
+(def snd_most ((d AudioDevice)) int
+  (if (.input d) (add 1 (sub (snd_db_most) (snd_db_least))) (audio_volume_most false)))
+(def snd_place ((d AudioDevice) (pct int)) int
+  (if (not (.input d)) pct
+      (le pct 0) 0
+      (add 1 (sub (snd_db_nearest pct (snd_db_most)) (snd_db_least)))))
+(def snd_place_percent ((d AudioDevice) (place int)) int
+  (if (not (.input d)) place
+      (le place 0) 0
+      (snd_db_percent (add (sub place 1) (snd_db_least)))))
+
+; pct as d's row says it: 40%, or an input's +6 dB, 0 dB, -3 dB, Muted.
+(def snd_amount ((d AudioDevice) (pct int)) (list int)
+  (if (not (.input d)) (append (digits pct) "%")
+      (le pct 0) "Muted"
+      (let db (snd_db_nearest pct (snd_db_most))
+        (append (if (gt db 0) "+" (lt db 0) "-" "") (append (digits (snd_apart db 0)) " dB")))))
+
+; The meter's range, in decibels below the loudest a sample can be; how
+; far into it peak is, from 0; and how far a meter falls each time it is
+; told, some 20 times a second, so that a word's end can be seen.
+(def snd_meter_db () int 60)
+(def snd_level ((peak int)) int (snd_level_from peak 32767.0 (snd_meter_db)))
+(def snd_level_from ((peak int) (at float) (level int)) int
+  (if (or (le level 0) (float_ge (float_from_int peak) at)) level
+      (snd_level_from peak (float_div at (snd_db_step)) (sub level 1))))
+(def snd_meter_fall () int 2)
 
 ; ------------------------------------------------------------------ view
 
 ; The page: the outputs, the inputs, and what came of the last change; or
 ; that there is no audio server, or no answer from it yet.
 (def snd_page ((s SgSound)) UiWidget
-  (ui_page "Sound" "The devices sound plays on and is heard from. A change is for what opens next."
+  (ui_page "Sound" "The devices sound plays on and is heard from. A new default is for what opens next."
            (if (eq (.port s) 0) (cons (UiExpand (UiStatusPage "audio-volume-muted" "No Audio Server" "Nothing serves sound: Startup says whether /sbin/audio starts")) (nil UiWidget))
                (not (.known s)) (cons (UiExpand (UiStatusPage "audio-volume-high" "Finding Devices..." "")) (nil UiWidget))
-               (append (snd_kind "Output" "No output devices" (snd_outs) (audio_devices_kind (.devices s) false (nil AudioDevice)) (.outs s))
-                       (append (snd_kind "Input" "No input devices" (snd_ins) (audio_devices_kind (.devices s) true (nil AudioDevice)) (.ins s))
+               (append (snd_kind s "Output" "No output devices" (snd_outs) (audio_devices_kind (.devices s) false (nil AudioDevice)) (.outs s))
+                       (append (snd_kind s "Input" "No input devices" (snd_ins) (audio_devices_kind (.devices s) true (nil AudioDevice)) (.ins s))
                                (cons (UiExpand (UiSpace 0 0))
                                      (cons (UiShrinks (UiLabel (.note s) (UiDimmed) (UiStart))) (nil UiWidget))))))))
 
 ; A kind's heading over its devices ds, listed as prefix from row first;
 ; or none, if there are none.
-(def snd_kind ((title (list int)) (none (list int)) (prefix (list int)) (ds (list AudioDevice)) (first int)) (list UiWidget)
+(def snd_kind ((s SgSound) (title (list int)) (none (list int)) (prefix (list int)) (ds (list AudioDevice)) (first int)) (list UiWidget)
   (cons (UiLabel title (UiHeading) (UiStart))
         (cons (if (is_empty ds)
                   (UiLabel none (UiDimmed) (UiStart))
-                  (UiList (UiListData prefix (snd_rows ds (nil UiListRow)) first)))
+                  (UiList (UiListData prefix (snd_rows s ds (nil UiListRow)) first)))
               (nil UiWidget))))
 
-; Each device a row, after the reversed acc: its name, its channels and
-; rates, and a check mark at its end if it is the default.
-(def snd_rows ((ds (list AudioDevice)) (acc (list UiListRow))) (list UiListRow)
+; Each device a row, after the reversed acc: its label, its channels and
+; rates, and at its end its volume and a check mark if it is the default.
+(def snd_rows ((s SgSound) (ds (list AudioDevice)) (acc (list UiListRow))) (list UiListRow)
   (if (is_empty ds)
       (rev acc)
       (let (d (head ds)
-            row (ui_list_row (digits (.id d)) (.name d) (snd_format d)))
-        (snd_rows (tail ds)
-                  (cons (if (.default d) (.end row (UiButton "" "object-select" "" (UiBtnFlat) true)) row) acc)))))
+            row (ui_list_row (digits (.id d)) (.label d) (snd_format d)))
+        (snd_rows s (tail ds) (cons (.end row (snd_row_end s d)) acc)))))
+
+; The end of d's row: an output's test button; its volume or gain, once
+; known, as a slider, an input's over its meter, and in words; then the
+; check mark, or its room, so that the sliders line up.
+(def snd_row_end ((s SgSound) (d AudioDevice)) UiWidget
+  (let (check (UiButton "" "object-select" "" (UiBtnFlat) true)
+        mark (cons (if (.default d) check (UiSpace (.sw (ui_measure check)) 0)) (nil UiWidget)))
+    (UiBox (UiH) (ui_space_s)
+           (match (map_get (.vols s) (.id d))
+             ((None) mark)
+             ((Some v)
+               (let (scale (UiScale (snd_slider d) (snd_place d v) 0 (snd_most d) (snd_slider_w))
+                     rest (cons (UiLabel (if (.input d) "Gain" "Volume") (UiDimmed) (UiStart))
+                                (cons (if (.input d) (snd_metered s d scale) scale)
+                                      (cons (snd_said (snd_amount d v)) mark))))
+                 (if (.input d) rest (cons (UiButton (snd_tester d) "" "Test" (UiBtnRegular) true) rest))))))))
+
+; Input d's slider scale over its meter.
+(def snd_metered ((s SgSound) (d AudioDevice) (scale UiWidget)) UiWidget
+  (let level (match (map_get (.levels s) (.id d)) ((None) 0) ((Some l) l))
+    (UiBox (UiV) 0
+           (cons (UiExpand (UiSpace 0 0))
+                 (cons scale
+                       (cons (UiPad (div (ui_scale_knob) 2) 0 (UiLevel (div (mul 100 level) (snd_meter_db)) (sub (snd_slider_w) (ui_scale_knob))))
+                             (cons (UiExpand (UiSpace 0 0)) (nil UiWidget))))))))
+
+; An amount, at the end of the room the widest takes.
+(def snd_said ((text (list int))) UiWidget
+  (let room (max (snd_text_w "-20 dB") (max (snd_text_w "Muted") (snd_text_w "100%")))
+    (UiBox (UiH) 0 (cons (UiSpace (max 0 (sub room (snd_text_w text))) 0)
+                         (cons (UiLabel text (UiDimmed) (UiStart)) (nil UiWidget))))))
+(def snd_text_w ((text (list int))) int (.sw (ui_measure (UiLabel text (UiDimmed) (UiStart)))))
 
 ; What a device takes: 2 channels at 44100, 48000 Hz.
 (def snd_format ((d AudioDevice)) (list int)
@@ -79,15 +191,63 @@
 
 ; The panel after action: a device clicked asked to be the default, also
 ; one that is it already, as the first of its kind is with nothing kept,
-; so that it is kept; or a list scrolled.
+; so that it is kept; an output to be tested; a slider moved; or a list
+; scrolled.
 (def snd_update ((s SgSound) (action (list int))) SgSound
   (let (out (ui_select_key (snd_outs) action)
         key (if (is_empty out) (ui_select_key (snd_ins) action) out))
-    (if (is_empty key)
-        (.ins (.outs s (ui_list_first (.outs s) (snd_outs) action)) (ui_list_first (.ins s) (snd_ins) action))
+    (if (starts_with action (append (snd_outs) ".test.")) (snd_wants s (append "test " (drop_n action 10)))
+        (is_empty key)
+        (let t (snd_slid s (.devices s) action)
+          (.ins (.outs t (ui_list_first (.outs t) (snd_outs) action)) (ui_list_first (.ins t) (snd_ins) action)))
         (match (snd_keyed (.devices s) key)
           ((None) s)
           ((Some d) (snd_wants s (audio_word_reply "default" (.id d))))))))
+
+; s after action, if it moves the slider of one of ds whose volume is
+; known: shown so at once, asked of the server in place of any volume of
+; it not yet sent, and to be kept once the slider rests, or said to last
+; until the board restarts.
+(def snd_slid ((s SgSound) (ds (list AudioDevice)) (action (list int))) SgSound
+  (if (is_empty ds) s
+      (not (starts_with action (append (snd_slider (head ds)) "."))) (snd_slid s (tail ds) action)
+      (let d (head ds)
+        (match (map_get (.vols s) (.id d))
+          ((None) s)
+          ((Some was)
+            (let (at (snd_place d was)
+                  to (ui_scale_value (snd_slider d) at 0 (snd_most d) action))
+              (if (eq to at) s (snd_volume_wanted s d (snd_place_percent d to)))))))))
+(def snd_volume_wanted ((s SgSound) (d AudioDevice) (pct int)) SgSound
+  (let (to (snd_volume_ask (.id d))
+        s2 (snd_wants (.todo s (snd_without (.todo s) to (nil (list int)))) (append to (digits pct)))
+        s3 (.vols s2 (map_put (.vols s2) (.id d) pct)))
+    (if (.writable s3)
+        (.slid s3 (snd_kept_with (.slid s3) (SgKeep (append "volume " (.name d)) (digits pct))))
+        (.note s3 (append (.label d) (append " is at " (append (snd_amount d pct) (append " " (snd_until)))))))))
+
+; What setting device id's volume starts with, before the percent; and
+; asks, those not yet sent, without the ones that start with to, after
+; the reversed acc.
+(def snd_volume_ask ((id int)) (list int) (append "volume " (append (digits id) " ")))
+(def snd_without ((asks (list (list int))) (to (list int)) (acc (list (list int)))) (list (list int))
+  (if (is_empty asks) (rev acc)
+      (snd_without (tail asks) to (if (starts_with (head asks) to) acc (cons (head asks) acc)))))
+
+; Why a change is not kept.
+(def snd_until () (list int) "until the board restarts: / is the initramfs, which cannot be written")
+
+; ks with k after them, in place of the one of its key.
+(def snd_kept_with ((ks (list SgKeep)) (k SgKeep)) (list SgKeep)
+  (if (is_empty ks) (cons k ks)
+      (eq (.key (head ks)) (.key k)) (snd_kept_with (tail ks) k)
+      (cons (head ks) (snd_kept_with (tail ks) k))))
+(def snd_kept_all ((ks (list SgKeep)) (more (list SgKeep))) (list SgKeep)
+  (if (is_empty more) ks (snd_kept_all (snd_kept_with ks (head more)) (tail more))))
+
+; The sliders rested, as the window's alarm says: their volumes kept.
+(def snd_rested ((s SgSound)) SgSound
+  (snd_keeping (.slid (.keep s (snd_kept_all (.keep s) (.slid s))) (nil SgKeep))))
 
 ; The one of ds whose id is written key, or none.
 (def snd_keyed ((ds (list AudioDevice)) (key (list int))) (Option AudioDevice)
@@ -106,38 +266,97 @@
 
 ; The server gone, or never there: nothing known or asked.
 (def snd_unheard ((s SgSound)) SgSound
-  (.known (.devices (.todo (.asking (.port s 0) "") (nil (list int))) (nil AudioDevice)) false))
+  (.levels (.vols (.known (.devices (.todo (.asking (.port s 0) "") (nil (list int))) (nil AudioDevice)) false) ((MapEmpty int int))) ((MapEmpty int int))))
 
 ; What the server sent, m: a device come, gone or made the default, the
-; devices asked again; or the answer to what was asked.
+; devices asked again, or a device's volume changed, that asked; or the
+; answer to what was asked; or how loud an input is.
 (def snd_heard ((s SgSound) (m Message)) SgSound
   (match (audio_device_notice_of m)
-    ((Some ns) (snd_wants s "devices"))
+    ((Some ns) (snd_wants s (if (eq (nth ns 1) 3) (audio_word_reply "volume" (nth ns 0)) "devices")))
     ((None)
-      (match m
-        ((RecvFailed) s)
-        ((Message from b) (snd_answered (.asking s "") (.asking s) (msg_text b)))))))
+      (match (audio_level_notice_of m)
+        ((Some ns) (snd_leveled s (nth ns 0) (nth ns 1)))
+        ((None)
+          (match m
+            ((RecvFailed) s)
+            ((Message from b) (snd_answered (.asking s "") (.asking s) (msg_text b)))))))))
+
+; Input id's loudest sample peak now: its meter up at once, or down no
+; faster than it falls; unless the panel is no longer shown.
+(def snd_leveled ((s SgSound) (id int) (peak int)) SgSound
+  (if (not (.shown s)) s
+      (let was (match (map_get (.levels s) id) ((None) 0) ((Some l) l))
+        (.levels s (map_put (.levels s) id (max (snd_level peak) (sub was (snd_meter_fall))))))))
+
+; The panel shown, or not: its inputs measured only while it is, so that
+; no microphone is on for it otherwise. What was still to be asked of
+; meters gives way to what is now.
+(def snd_showing ((s SgSound) (shown bool)) SgSound
+  (if (eq (.shown s) shown) s
+      (let (todo (snd_without (snd_without (.todo s) "meter " (nil (list int))) "unmeter" (nil (list int)))
+            s2 (.levels (.shown (.todo s todo) shown) ((MapEmpty int int))))
+        (if (not (.known s2)) s2
+            shown (snd_meters_wanted s2 (.devices s2))
+            (snd_wants s2 "unmeter")))))
+
+; A meter of each input of ds asked, if the panel is shown; one there is
+; stays.
+(def snd_meters_wanted ((s SgSound) (ds (list AudioDevice))) SgSound
+  (if (or (is_empty ds) (not (.shown s))) s
+      (snd_meters_wanted (if (.input (head ds)) (snd_wants s (audio_word_reply "meter" (.id (head ds)))) s) (tail ds))))
 
 ; s after text, the server's answer to asked: once it watches, its
-; devices asked; the devices taken; a device made the default, kept, or
-; why it was not.
+; devices asked; the devices taken, and the volume of each and a meter of
+; each input asked; a volume; an input not measured, or an output not
+; tested, why; a device made the default, kept, or why it was not.
 (def snd_answered ((s SgSound) (asked (list int)) (text (list int))) SgSound
   (let why (audio_error text)
     (if (eq asked "watch") (snd_wants s "devices")
-        (eq asked "devices") (if (starts_with text "error: ") (.note s why) (.known (.devices s (audio_devices_of text)) true))
+        (eq asked "devices") (if (starts_with text "error: ") (.note s why) (snd_devices_known s (audio_devices_of text)))
+        (starts_with asked "volume ") (snd_volume_said s asked text)
+        (starts_with asked "test ") (snd_tested s asked why)
+        (starts_with asked "meter ") (if (is_empty why) s (.note s (append "No input level: " why)))
         (not (starts_with asked "default ")) s
         (not (is_empty why)) (.note s (append "Not changed: " why))
         (match (snd_keyed (.devices s) (drop_n asked 8))
           ((None) s)
           ((Some d) (snd_chosen s d))))))
 
-; Device d now the default of its kind: said, and to be kept in
-; /etc/audio, if / can be written.
+; The devices there are now ds: their volumes and meters asked.
+(def snd_devices_known ((s SgSound) (ds (list AudioDevice))) SgSound
+  (snd_meters_wanted (snd_volumes_wanted (.known (.devices s ds) true) ds) ds))
+
+; The test asked playing, said; or why it is not.
+(def snd_tested ((s SgSound) (asked (list int)) (why (list int))) SgSound
+  (if (not (is_empty why)) (.note s (append "Not tested: " why))
+      (match (snd_keyed (.devices s) (drop_n asked 5))
+        ((None) s)
+        ((Some d) (.note s (append "Testing " (append (.label d) ": a tone on the left, then a higher one on the right")))))))
+
+; The volume of each of ds asked.
+(def snd_volumes_wanted ((s SgSound) (ds (list AudioDevice))) SgSound
+  (if (is_empty ds) s (snd_volumes_wanted (snd_wants s (audio_word_reply "volume" (.id (head ds)))) (tail ds))))
+
+; s after text, the answer to asked, volume ID or volume ID PCT: the
+; volume said, unless its slider has moved on and asks another; or why
+; it was not set.
+(def snd_volume_said ((s SgSound) (asked (list int)) (text (list int))) SgSound
+  (let id (int_prefix (drop_n asked 7) 0)
+    (match (audio_word_of "volume" text)
+      ((None) (.note s (append "Not changed: " (audio_error text))))
+      ((Some pct)
+        (if (snd_any_starts (.todo s) (snd_volume_ask id)) s (.vols s (map_put (.vols s) id pct)))))))
+(def snd_any_starts ((asks (list (list int))) (to (list int))) bool
+  (if (is_empty asks) false (starts_with (head asks) to) true (snd_any_starts (tail asks) to)))
+
+; Device d now the default of its kind: said, by its label, and to be
+; kept in /etc/audio, by its name, if / can be written.
 (def snd_chosen ((s SgSound) (d AudioDevice)) SgSound
-  (let now (append (.name d) (append " is the default " (snd_key d)))
+  (let now (append (.label d) (append " is the default " (snd_key d)))
     (if (.writable s)
-        (snd_keeping (.keep (.note s now) (append (.keep s) (cons d (nil AudioDevice)))))
-        (.note s (append now " until the board restarts: / is the initramfs, which cannot be written")))))
+        (snd_keeping (.keep (.note s now) (snd_kept_with (.keep s) (SgKeep (snd_key d) (.name d)))))
+        (.note s (append now (append " " (snd_until)))))))
 
 ; What d is, and the key of its line in /etc/audio: output or input.
 (def snd_key ((d AudioDevice)) (list int) (if (.input d) "input" "output"))
@@ -152,40 +371,39 @@
       (.jobs s (sg_jobs_more (.jobs s) (cons (SgRead (snd_file)) (nil SgOp))))))
 
 ; The panel with what its file work came to: /etc/audio read, or not
-; there, written again with the defaults to keep; written, said, and what
+; there, written again with the lines to keep; written, said, and what
 ; was chosen meanwhile kept; or why it was not.
 (def snd_done ((s SgSound) (d SgDone)) SgSound
   (match d
     ((SgGot path text) (snd_writing s text))
     ((SgWrote path) s)
-    ((SgRenamed to) (if (is_empty (.keep s)) (.note s "Kept in /etc/audio: the default at the next boot too") (snd_keeping s)))
+    ((SgRenamed to) (if (is_empty (.keep s)) (.note s "Kept in /etc/audio, for the next boot too") (snd_keeping s)))
     ((SgListed dir names) s)
     ((SgFailed op why)
       (if (eq op (SgRead (snd_file)))
           (if (eq why (sg_why op -3)) (snd_writing s "") (snd_not_kept s why))
           (snd_not_kept s why)))))
 
-; The defaults to keep not kept, and why.
+; The lines to keep not kept, and why.
 (def snd_not_kept ((s SgSound) (why (list int))) SgSound
-  (.note (.keep s (nil AudioDevice)) (append "Not kept for the next boot: " why)))
+  (.note (.keep s (nil SgKeep)) (append "Not kept for the next boot: " why)))
 
-; text, what /etc/audio holds, with the defaults to keep, written to a
+; text, what /etc/audio holds, with the lines to keep, written to a
 ; file beside it and renamed over it, so that it is never half written.
 (def snd_writing ((s SgSound) (text (list int))) SgSound
   (let new (snd_conf_all text (.keep s))
-    (.jobs (.keep s (nil AudioDevice))
+    (.jobs (.keep s (nil SgKeep))
            (sg_jobs_more (.jobs s) (cons (SgWrite (snd_new_file) new) (cons (SgRename (snd_new_file) (snd_file)) (nil SgOp)))))))
 
-; text with each of ds the default of its kind, the last of a kind the
-; one that holds.
-(def snd_conf_all ((text (list int)) (ds (list AudioDevice))) (list int)
-  (if (is_empty ds) text (snd_conf_all (snd_conf text (snd_key (head ds)) (.name (head ds))) (tail ds))))
+; text with each of ks its line, in turn.
+(def snd_conf_all ((text (list int)) (ks (list SgKeep))) (list int)
+  (if (is_empty ks) text (snd_conf_all (snd_conf text (.key (head ks)) (.value (head ks))) (tail ks))))
 
-; text, /etc/audio's, with KEY NAME in place of its line for key, or at
+; text, /etc/audio's, with KEY VALUE in place of its line for key, or at
 ; its end if it has none; a second line for key, which the server would
 ; heed over the first, left out; every other line and comment as it was.
-(def snd_conf ((text (list int)) (key (list int)) (name (list int))) (list int)
-  (snd_conf_lines (lines text) key (append key (append " " name)) false (nil int)))
+(def snd_conf ((text (list int)) (key (list int)) (value (list int))) (list int)
+  (snd_conf_lines (lines text) key (append key (append " " value)) false (nil int)))
 
 ; snd_conf's loop: line in place of the first of ls that is key's, onto
 ; the reversed acc, put whether it is there yet.
@@ -197,11 +415,11 @@
             (snd_conf_lines (tail ls) key line put acc)
             (snd_conf_lines (tail ls) key line (or mine put) (push "\n" (push (if mine line (head ls)) acc)))))))
 
-; Whether line l of /etc/audio is key's: its first word, before any
-; comment, is key.
+; Whether line l of /etc/audio is key's: its first words, before any
+; comment, are key's, one or two.
 (def snd_is_key ((l (list int)) (key (list int))) bool
-  (let ws (split_spaces (up_to 35 (strip_cr l)))
-    (and (not (is_empty ws)) (eq (head ws) key))))
+  (let ks (split_spaces key)
+    (eq (take (split_spaces (up_to 35 (strip_cr l))) (length ks)) ks)))
 
 ; ---------------------------------------------------------------- asking
 

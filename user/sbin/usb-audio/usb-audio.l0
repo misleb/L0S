@@ -3,7 +3,8 @@
 ; server (proto/audiodev.l0): it is told of each device, reads its
 ; configuration's audio function (uac.l0), and attaches each of its
 ; streams to the server as a device of its own, named usb-VID:PID-KIND,
-; as usb-046d:0acf-microphone or usb-046d:0acf-speaker. Asked by the
+; as usb-046d:0acf-microphone or usb-046d:0acf-speaker, and labelled
+; with the product's name the device gives, Yeti Nano. Asked by the
 ; server to listen, it sets a stream in going at the rate the server
 ; wants, or one the stream takes, and passes on what it hears as it
 ; comes, in the device's own format, which the server converts for each
@@ -29,9 +30,9 @@
 
 ; ------------------------------------------------------------------ state
 
-; An audio device: its number, its vendor and product ids, and its audio
-; function.
-(data AudDev (AudDev (dev int) (vid int) (pid int) (f Uac)))
+; An audio device: its number, its vendor and product ids, the name it
+; gives itself, empty for none, and its audio function.
+(data AudDev (AudDev (dev int) (vid int) (pid int) (called (list int)) (f Uac)))
 
 ; A stream attached to the server: its id there, its name, its device,
 ; and the stream.
@@ -175,6 +176,41 @@
     (cons dev (cons (nth setup 0) (cons (nth setup 1) (cons (bit_or (nth setup 2) (bit_shl (nth setup 3) 8))
       (cons (bit_or (nth setup 4) (bit_shl (nth setup 5) 8)) (cons (length out) out))))))))
 
+; The same for an IN one, which asks for as many bytes as setup says.
+(def control_in_body ((dev int) (setup (list int))) (list int)
+  (usb_request "control"
+    (cons dev (cons (nth setup 0) (cons (nth setup 1) (cons (bit_or (nth setup 2) (bit_shl (nth setup 3) 8))
+      (cons (bit_or (nth setup 4) (bit_shl (nth setup 5) 8)) (cons (bit_or (nth setup 6) (bit_shl (nth setup 7) 8)) (nil int)))))))))
+
+; ------------------------------------------------------------------- names
+
+; body asked of the usb server, its answer the bytes it gave; none for a
+; refusal, as a device with no strings may stall when asked for one.
+(def bytes_asked ((a Aud) (body (list int))) Answered
+  (match (asked a body)
+    ((Answered a2 r) (Answered a2 (match (usb_bytes_of r) ((Ok bs) bs) ((Err why) ""))))))
+
+; What device dev calls itself: its product's name, else its maker's, in
+; the first language it has; empty if it gives neither.
+(def called_asked ((a Aud) (dev int)) Answered
+  (match (bytes_asked a (usb_request "descriptor" (cons dev (nil int))))
+    ((Answered a2 desc)
+      (let (product (usb_string_index desc (usb_product_at)) maker (usb_string_index desc (usb_maker_at)))
+        (if (and (eq product 0) (eq maker 0))
+            (Answered a2 "")
+            (match (bytes_asked a2 (control_in_body dev (usb_get_string 0 0)))
+              ((Answered a3 langs)
+                (let lang (usb_language_of langs)
+                  (match (string_asked a3 dev product lang)
+                    ((Answered a4 name) (if (is_empty name) (string_asked a4 dev maker lang) (Answered a4 name))))))))))))
+
+; String index of device dev in lang, as a label; empty for index 0.
+(def string_asked ((a Aud) (dev int) (index int) (lang int)) Answered
+  (if (eq index 0)
+      (Answered a "")
+      (match (bytes_asked a (control_in_body dev (usb_get_string index lang)))
+        ((Answered a2 bs) (Answered a2 (audio_label_of (usb_string_of bs)))))))
+
 ; ----------------------------------------------------------------- notices
 
 ; A notice of the usb server: a device plugged in or unplugged, or an
@@ -188,8 +224,8 @@
         ((None) (match m ((Message from b) (if (msg_starts b "uin") (packets a b) a)) ((RecvFailed) a)))))))
 
 ; A device plugged in: its configuration read, and kept if it has an
-; audio function with streams, each said in the log and attached to the
-; server.
+; audio function with streams, its name asked, each said in the log and
+; attached to the server.
 (def plugged ((a Aud) (at UsbAttached)) Aud
   (match (asked a (usb_request "config" (cons (.dev at) (nil int))))
     ((Answered a2 r)
@@ -199,9 +235,11 @@
           (let f (uac_of (bytes_from_list cfg))
             (if (is_empty (.streams f))
                 a2
-                (let (d (AudDev (.dev at) (.vid at) (.pid at) f)
-                      s (info_as "usb-audio" (device_line (.dev at) f)))
-                  (streams_attached (.devs a2 (append (.devs a2) (cons d (nil AudDev)))) d (.streams f))))))))))
+                (match (called_asked a2 (.dev at))
+                  ((Answered a3 called)
+                    (let (d (AudDev (.dev at) (.vid at) (.pid at) called f)
+                          s (info_as "usb-audio" (device_line (.dev at) f)))
+                      (streams_attached (.devs a3 (append (.devs a3) (cons d (nil AudDev)))) d (.streams f))))))))))))
 
 ; What usb-audio says of a device it found: device N: and its streams.
 (def device_line ((dev int) (f Uac)) (list int)
@@ -220,7 +258,7 @@
 ; be.
 (def stream_attached ((a Aud) (d AudDev) (s UacStream)) Aud
   (let name (unique_name (.attached a) (stream_name d s))
-    (match (server_asked a (audiodev_attach_request (AudiodevAttach (.serving a) name (uac_is_input s) (.channels s) (.rates s) 0)))
+    (match (server_asked a (audiodev_attach_request (AudiodevAttach (.serving a) name (uac_is_input s) (.channels s) (.rates s) 0 (stream_label d s))))
       ((Answered a2 r)
         (match (audio_word_of "attached" r)
           ((None) (let w (warn_as "usb-audio" (append name (append ": not attached: " (reply_why r "the audio server")))) a2))
@@ -230,6 +268,11 @@
 ; ids in hex and the kind what is at the stream's far end.
 (def stream_name ((d AudDev) (s UacStream)) (list int)
   (append "usb-" (append (usb_id_text (.vid d)) (append ":" (append (usb_id_text (.pid d)) (append "-" (uac_type_name (uac_far_type (.f d) s))))))))
+
+; What a person knows it by: what d calls itself, or USB and what the
+; stream is, USB microphone, if it has no name.
+(def stream_label ((d AudDev) (s UacStream)) (list int)
+  (if (is_empty (.called d)) (append "USB " (uac_type_name (uac_far_type (.f d) s))) (.called d)))
 
 ; name, or name-2, name-3... if one attached has it already.
 (def unique_name ((as (list Attached)) (name (list int))) (list int)

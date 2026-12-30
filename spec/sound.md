@@ -37,17 +37,20 @@ microphone is passed through.
 
 | Request | Reply |
 |---|---|
-| `devices` | a line for each device: `ID in\|out NAME CHANS RATES`, the rates separated by commas, then `default` if it is the default of its kind: `1 out hdmi0 2 32000,44100,48000 default`; nothing if there are none |
-| `volume ID [PCT]` | `volume PCT`: device ID's volume, 0 to 100, set first if PCT is given |
+| `devices` | a line for each device: `ID in\|out NAME CHANS RATES`, the rates separated by commas, then `default` if it is the default of its kind, then its label, what a person knows it by, in quotes: `1 out hdmi0 2 32000,44100,48000 default "LG HDR 4K"`; nothing if there are none. NAME is what `/etc/audio` keeps; the label is only for showing |
+| `volume ID [PCT]` | `volume PCT`: device ID's volume, 0 to 100, or an input's gain, 0 to 400, set first if PCT is given, until a `reload`, even if the device goes and comes back |
 | `reload` | `ok`: `/etc/audio` read again, the defaults and volumes as it says; `error: WHY` for a line that is wrong, the old settings kept |
 | `default ID` | `ok`: device ID the default of its kind from then on, until a `reload` or another `default`; streams and listeners already open stay on their device; `error: no such device` |
-| `watch` | `ok`; then a notice to the reply port, `adv`, the device's id and 1 as a device is attached, 0 as one is detached, or 2 as `default` makes one the default of its kind |
+| `watch` | `ok`; then a notice to the reply port, `adv`, the device's id and 1 as a device is attached, 0 as one is detached, 2 as `default` makes one the default of its kind, or 3 as `volume` changes one's, but not to the port that changed it |
 | `open RATE CHANS [ID]` | `stream N`: a stream of 16-bit frames at RATE, 8000 to 192000, of CHANS channels, 1 or 2, to play on output ID, or on the default output; the client then shares pages with the server (`shm_share`, to the pid that answered) |
 | `write N VA FRAMES` | `taken K`: up to FRAMES frames of stream N from the client's pages at VA there, as many as the stream's queue has room for, a quarter second at the output's rate; K may be 0, and the client offers the rest again later |
 | `drain N` | `queued K`: the frames of stream N not yet played, 0 once all have |
 | `close N` | `ok`: stream N gone; so is every stream of a client that exits |
 | `listen RATE CHANS [ID]` | `format RATE CHANS 2`: input ID, or the default input, heard by the reply port, which from then on gets a notice `pcm` and the samples, 16-bit frames at RATE of CHANS, every 10 ms or so, whatever the device's own format; any number of listeners may hear one input |
 | `stop` | `ok`: the reply port's listening stopped; a listener gone stops it too |
+| `meter ID` | `ok`: input ID measured, set going if it is not; then a notice to the reply port some 20 times a second, `lvl`, ID and the loudest sample since the last, 0 to 32767, at the input's gain. A port may measure several inputs |
+| `unmeter` | `ok`: every meter of the reply port stopped; a client gone stops its too |
+| `test ID` | `ok`: the test sound plays on output ID, at its volume (`testsound.l0`): a tone on its left, then a higher one on its right, 0.6 s each. Nothing more plays if the server is playing a sound of its own there already, that or the chime |
 
 Each is a request, its words separated by spaces, answered `error: WHY`
 when refused. No sample travels in a message but a microphone's, as
@@ -100,7 +103,7 @@ changes it sends:
 |---|---|
 | `output NAME` | the default output, by the name its driver gave it (`hdmi0`, `usb-046d:0acf-speaker`); the first output attached if none, or if it is not there |
 | `input NAME` | the default input, the same way |
-| `volume NAME PCT` | a device's volume, 0 to 100; 100 if none |
+| `volume NAME PCT` | an output's volume, 0 to 100, or an input's gain, 0 to 400; 100 if none. An output given more is at 100 |
 | `chime off` | no chime as the first output comes; `on` is the default, and so is the boot argument `chime=off` |
 
 A key not known is passed over, so another program's lines may share
@@ -110,7 +113,8 @@ device of its kind, at 100.
 
 **Choosing the defaults.** Settings' Sound panel
 ([user/apps/settings/sound.l0](../user/apps/settings/sound.l0)) lists
-the outputs and the inputs, a check mark on the default of each. A click
+the outputs and the inputs, each by its label (`LG HDR 4K`, `Yeti
+Nano`), a check mark on the default of each. A click
 on one asks the server `default ID`, which takes effect at once and
 leaves every volume as it is, as `reload` would not; and then, when `/`
 is a volume, puts `output NAME` or `input NAME` in `/etc/audio`, in place
@@ -121,6 +125,25 @@ panel says the choice lasts until the board restarts. The panel asks
 `watch`, so a device that comes or goes, or a default another client
 sets, shows at once. `sound default ID` at the shell asks the server
 the same, and writes nothing.
+
+**Volume and gain.** Each device in the panel has a slider, an output's
+of its volume in percent, and an input's of its gain in decibels, muted
+and then -20 dB to +12 dB. The server and `/etc/audio` keep a gain in
+percent, 100 at 0 dB, and the panel shows the nearest decibel. It multiplies
+the samples each listener hears, after they are converted: 0 dB leaves
+them as they are, and +12 dB, 398%, makes a quiet microphone louder, its
+noise with it, loud peaks clamped. A slider asks the server
+`volume ID PCT` as it moves, only its last place if the server is
+behind, and half a second after it rests its `volume NAME PCT` goes in
+`/etc/audio` as a default does. A volume another client sets, such as the
+top bar, shows in the panel at once, and one set here in the top bar.
+
+**The meter and the test.** Under each input's gain is a meter of how
+loud it is now, from 60 dB below the loudest a sample can be up to that,
+after the gain, rising at once and falling 40 dB a second. The panel asks
+for `meter ID` only while it is shown and `unmeter` as another is chosen,
+so Settings has a microphone on at no other time. Each output has a Test
+button, which asks `test ID`, whether it is the default or not.
 
 **The top bar's volume** is a client's too: `wm`'s status menu
 ([desktop.md](desktop.md)) asks `watch`, `devices` and the default
@@ -137,7 +160,7 @@ attached by asking the server:
 
 | Request | Reply |
 |---|---|
-| `attach PORT NAME in\|out CHANS RATES LEAD` | `attached ID`: a device the server reaches at the driver's PORT, named NAME, taking sound in or out, of CHANS channels at the RATES, separated by commas; LEAD ms the server holds the first sound back; ID the server's number for it, never given again |
+| `attach PORT NAME in\|out CHANS RATES LEAD [LABEL...]` | `attached ID`: a device the server reaches at the driver's PORT, named NAME, taking sound in or out, of CHANS channels at the RATES, separated by commas; LEAD ms the server holds the first sound back; LABEL, the words to the end, what a person knows it by, or NAME if none, kept to 60 characters of printable ASCII without quotes, and given ` (2)`, ` (3)` if another device of its kind has it; ID the server's number for it, never given again |
 | `detach ID` | `ok`: the device gone, its streams and listeners with it; so is every device of a driver that exits |
 
 and the driver serves the server on that port:
@@ -145,7 +168,7 @@ and the driver serves the server on that port:
 | Request | Reply |
 |---|---|
 | `start ID RATE` | `audio RATE QUEUED ROOM`: output ID playing at RATE, one of its own; the frames queued and not yet played, and how many more it would take now |
-| `play ID VA FRAMES` | `played N`: up to FRAMES frames of 16-bit samples, a sample a channel, from the server's pages shared with the driver at VA there, as many as there was room for |
+| `play ID VA FRAMES` | `played N`: up to FRAMES frames of 16-bit samples, a sample a channel, from the server's pages shared with the driver at VA there, as many as there was room for; the server keeps the rest for its next, since a room notice may be older than its last `play` |
 | `stop ID` | `ok`: output ID playing out, or input ID stopped |
 | `listen ID RATE` | `format RATE CHANS SIZE`: input ID going, at RATE if it takes it or else at one it does, each sample SIZE bytes; then what it hears to the server's port |
 
@@ -158,7 +181,8 @@ may ask before it answers, as when the device just attached is the
 default output and the chime starts on it, and a driver that waits
 only for its answer is never answered. usb-audio, which attaches a
 device's streams one after another, waits so. The server names a device in the log as it comes,
-`device 1: hdmi0, out, 2 channels at 32000,44100,48000`, and as it goes.
+`device 1: hdmi0, out, 2 channels at 32000,44100,48000, LG HDR 4K`, and
+as it goes.
 
 **The chime.** The server reads `/etc/chime.wav` as it starts, unless
 the settings or `chime=off` say none, and when the default output
@@ -180,7 +204,10 @@ debug level; one that cannot be played is warned of.
 On the Pi 5, sound goes out on HDMI0, to the monitor's speakers, through
 `hdmi-audio` (`user/sbin/hdmi-audio/`), which attaches HDMI0 to the server
 as `hdmi0`, an output of two channels at 32, 44.1 or 48 kHz, and plays
-what the server feeds it. It is written from Linux's vc4, and has played
+what the server feeds it. Its label is the monitor's name, from its EDID
+(`sys/monitor.l0`), asked of the firmware as `hdmi-audio` starts, and
+again once the display is served if it had none; `HDMI` if there is
+none. It is written from Linux's vc4, and has played
 `play /etc/chime.wav` on a 4K monitor's speakers at 48 kHz, with HDMI0
 at 3840×2160 and 60 Hz. On QEMU there is no channel, and it says so and
 exits 0.
@@ -241,7 +268,11 @@ attaches each stream of each device as a device of the server's, named
 `usb-VID:PID-KIND` by the terminal at the stream's far end,
 `usb-046d:0acf-microphone` and `usb-046d:0acf-speaker` for a Blue Yeti
 Nano's two, `usb-46f4:0002-speaker` for QEMU's `usb-audio`, of its own
-channels and rates (a second of the same name gets `-2`).
+channels and rates (a second of the same name gets `-2`). Its label is
+what the device calls itself, its product's name, read from its string
+descriptors in the first language it has (`QEMU USB Audio`), or else its
+maker's; a device with neither is `USB microphone`, `USB speaker`, by the
+terminal.
 
 **A stream in** is set going at the rate the server asks, or the
 nearest it takes, and each isochronous packet is passed on as it comes,
@@ -286,6 +317,12 @@ key.
   before the server: on a Pi 5, on RP1's USB, and on QEMU, passed
   through; the server's path from it, and two listeners at once, have
   run on no board yet. QEMU's own `usb-audio` is a speaker.
+- **No test measures a microphone**: QEMU has no USB one, so the meter
+  is tested on samples alone, and was tried by hand on a Pi 5.
+- **A gain is the server's**: a microphone's own gain control, a USB
+  feature unit's, is not used, so a gain past 100 adds no detail. A
+  Settings window closed within half a second of a slider's last move
+  leaves that volume set but not kept.
 - **The mix is a sum at the device's volume**: a stream has no volume
   of its own, and nothing ducks one for another. The queue is a quarter
   second: a client that writes less often than that is heard with gaps.

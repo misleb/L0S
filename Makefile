@@ -206,12 +206,13 @@ ULIB   := $(COMMON) common/queue.l0 common/klog.l0 $(CLI) user/lib/sys/l0s.l0 us
 # A terminal's line editing, for the terminals; the virtio-mmio
 # transports and queues, for the virtio drivers; and the US keyboard's
 # layout, for the keyboards' drivers; and the Raspberry Pi 5's VideoCore
-# mailbox, for the drivers that ask its firmware; and its RP1's window,
-# made to answer, for RP1's drivers.
+# mailbox, for the drivers that ask its firmware, and its monitor's EDID,
+# asked over it; and its RP1's window, made to answer, for RP1's drivers.
 TTY    := user/lib/sys/tty.l0
 VIRTIO := user/lib/sys/virtio.l0
 KEYMAP := user/lib/sys/keymap.l0
 MAILBOX := user/lib/sys/mailbox.l0
+MONITOR := $(MAILBOX) user/lib/sys/monitor.l0
 RP1     := common/rp1.l0
 
 # The process table as ps and procmon show it.
@@ -436,7 +437,7 @@ PNGREAD    := $(INFLATE) user/lib/format/png_read.l0
 LIBS_virtio-gpu := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER)
 # hvs plays clips on the HEVC decoder: $(HEVCHW), but for its iommu.l0,
 # which is one of hvs's own files.
-LIBS_hvs        := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER) $(MAILBOX) $(HEVC) $(CLIPS) user/lib/media/hevc_hw.l0
+LIBS_hvs        := $(VIRTIO) $(RENDER) $(DISPLAY_SERVER) $(MONITOR) $(HEVC) $(CLIPS) user/lib/media/hevc_hw.l0
 LIBS_hevc-check := $(CRC32) $(MAILBOX) $(HEVC) $(HEVCHW)
 LIBS_virtio-input := $(VIRTIO) $(KEYMAP)
 LIBS_pcie       := $(PCILIB)
@@ -466,7 +467,7 @@ LIBS_agentd     := $(MODELLIB) $(AGENTLIB) $(AGENTHOME) $(RENDER) $(WMLIB) $(SVG
 LIBS_uart       := $(TTY)
 LIBS_rtc        := $(CLOCK) $(MAILBOX)
 LIBS_eeprom     := $(CLOCK) $(SHA256) $(BOOTLOADER)
-LIBS_hdmi-audio := $(AUDIODEV) $(MAILBOX)
+LIBS_hdmi-audio := $(AUDIODEV) $(MONITOR)
 LIBS_play       := $(AUDIOLIB) $(WAV)
 LIBS_playclip   := $(RECT) $(DISPLAY) $(HEVC) $(CLIPPLAY)
 LIBS_rec        := $(AUDIOLIB) $(WAV)
@@ -697,6 +698,7 @@ $(call l0_test,$(ULIB) $(VIRTIO) user/lib/sys/virtio_test.l0)
 $(call l0_test,$(ULIB) $(TTY) user/lib/sys/tty_test.l0)
 $(call l0_test,$(ULIB) $(KEYMAP) user/lib/sys/keymap_test.l0)
 $(call l0_test,$(ULIB) $(MAILBOX) user/lib/sys/mailbox_test.l0)
+$(call l0_test,$(ULIB) $(MONITOR) user/lib/sys/monitor_test.l0)
 $(call l0_test,$(ULIB) $(STARTUP) user/lib/sys/startup_test.l0)
 $(call l0_test,$(ULIB) $(STARTUP_SVCS) user/lib/sys/startup_services_test.l0)
 $(call l0_test,$(BASE) $(RP1) common/rp1_test.l0)

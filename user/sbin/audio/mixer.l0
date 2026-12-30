@@ -29,18 +29,31 @@
 ; an input's.
 (data OutBuf (OutBuf (va int) (pages int) (there int) (r IoRegion)) (NoOutBuf))
 
-; A device: its id, its name, whether it takes sound in, its channels,
+; A device: its id, its name, its label, what a person knows it by,
+; whether it takes sound in, its channels,
 ; its rates, its lead in ms, its driver's pid and port, its volume in
-; percent; the rate it is going at, 0 while it is not; an output's room
+; percent, an input's its gain; the rate it is going at, 0 while it is not; an output's room
 ; for frames and frames queued, as its driver last said; an input's
 ; format, as its driver said when it was set going; and an output's
 ; buffer.
-(data Dev (Dev (id int) (name (list int)) (input bool) (chans int) (rates (list int)) (lead int) (pid int) (port int)
+(data Dev (Dev (id int) (name (list int)) (label (list int)) (input bool) (chans int) (rates (list int)) (lead int) (pid int) (port int)
                 (volume int) (rate int) (room int) (queued int) (fmt PcmFormat) (buf OutBuf)))
 
-; A device as attach a says it, numbered id, its driver pid, at volume.
+; A device as attach a says it, numbered id, its driver pid, at volume,
+; or the most its kind may be at.
 (def dev_new ((id int) (a AudiodevAttach) (pid int) (volume int)) Dev
-  (Dev id (.name a) (.input a) (.chans a) (.rates a) (.lead a) pid (.port a) volume 0 0 0 (PcmFormat 0 0 2) (NoOutBuf)))
+  (Dev id (.name a) (.label a) (.input a) (.chans a) (.rates a) (.lead a) pid (.port a) (min volume (audio_volume_most (.input a))) 0 0 0 (PcmFormat 0 0 2) (NoOutBuf)))
+
+; label, or label (2), label (3)... if a device of ds of the kind has it
+; already, as two microphones of one model do, so that each can be told
+; from the other in a list; k is the number to try.
+(def label_apart ((ds (list Dev)) (input bool) (label (list int)) (k int)) (list int)
+  (let try (if (eq k 1) label (append label (append " (" (append (digits k) ")"))))
+    (if (label_taken ds input try) (label_apart ds input label (add k 1)) try)))
+(def label_taken ((ds (list Dev)) (input bool) (label (list int))) bool
+  (if (is_empty ds) false
+      (and (eq (.input (head ds)) input) (eq (.label (head ds)) label)) true
+      (label_taken (tail ds) input label)))
 
 ; The format an output d's queues are in: 16-bit samples at its rate of
 ; its channels.
@@ -99,16 +112,16 @@
   (if (is_empty ds) ((None Dev)) (eq (.name (head ds)) name) (Some (head ds)) (dev_named (tail ds) name)))
 
 ; What the log says of d as it comes: device ID: NAME, in or out, its
-; channels and rates.
+; channels and rates, and its label.
 (def dev_line ((d Dev)) (list int)
   (append "device " (append (digits (.id d)) (append ": " (append (.name d)
     (append (if (.input d) ", in, " ", out, ") (append (digits (.chans d))
-      (append " channels at " (join_with "," (numbers_words (.rates d)))))))))))
+      (append " channels at " (append (join_with "," (numbers_words (.rates d))) (append ", " (.label d)))))))))))
 
 ; ---------------------------------------------------------------- streams
 
 ; Where a stream's frames come from: a client's writes; or bytes of the
-; server's own, the chime's, from one byte up to another, not yet
+; server's own, the chime's or the test sound's, from one byte up to another, not yet
 ; converted into its queue.
 (data Source (FromClient) (FromBytes bytes int int))
 
@@ -224,6 +237,11 @@
       (match (stream_take (head ss) n fb)
         ((StreamTaken b s2) (streams_taken (stream_put all s2) (tail ss) n fb (cons b acc))))))
 
+; all with only k frames taken from each of ss, of fb bytes each: what is
+; left when a driver took fewer than it was offered.
+(def streams_past ((all (list Stream)) (ss (list Stream)) (k int) (fb int)) (list Stream)
+  (match (streams_taken all ss k fb (nil bytes)) ((Pieces bs all2) all2)))
+
 ; n copies of volume, after acc.
 (def volumes_of ((n int) (volume int) (acc (list int))) (list int)
   (if (le n 0) acc (volumes_of (sub n 1) volume (cons volume acc))))
@@ -232,9 +250,14 @@
 (def streams_pulled ((ss (list Stream)) (cap int)) (list Stream)
   (if (is_empty ss) ss (cons (stream_pulled (head ss) cap) (streams_pulled (tail ss) cap))))
 
-; Whether s is the server's own, the chime's: its source is bytes.
+; Whether s is the server's own, the chime's or a test sound's: its
+; source is bytes.
 (def stream_is_own ((s Stream)) bool
   (match (.src s) ((FromClient) false) ((FromBytes b i j) true)))
+
+; Whether any of ss is the server's own.
+(def streams_any_own ((ss (list Stream))) bool
+  (if (is_empty ss) false (stream_is_own (head ss)) true (streams_any_own (tail ss))))
 
 ; ss without the server's own streams that have nothing more to play.
 (def streams_spent ((ss (list Stream))) (list Stream)
@@ -267,6 +290,48 @@
 (def listeners_without_dev ((ls (list Listener)) (dev int)) (list Listener)
   (if (is_empty ls) ls (eq (.dev (head ls)) dev) (listeners_without_dev (tail ls) dev) (cons (head ls) (listeners_without_dev (tail ls) dev))))
 
+; ---------------------------------------------------------------- meters
+
+; A meter of an input: its port, its pid, the input's id, and the loudest
+; sample and the frames heard since it was last told.
+(data Meter (Meter (port int) (pid int) (dev int) (peak int) (frames int)))
+
+; How many times a second a meter is told.
+(def meters_hz () int 20)
+
+; The meters of ms on device dev, of pid, and at port; and ms without
+; those on dev, of pid, or at port.
+(def meters_on ((ms (list Meter)) (dev int)) (list Meter)
+  (if (is_empty ms) ms (eq (.dev (head ms)) dev) (cons (head ms) (meters_on (tail ms) dev)) (meters_on (tail ms) dev)))
+(def meters_of_pid ((ms (list Meter)) (pid int)) (list Meter)
+  (if (is_empty ms) ms (eq (.pid (head ms)) pid) (cons (head ms) (meters_of_pid (tail ms) pid)) (meters_of_pid (tail ms) pid)))
+(def meters_at ((ms (list Meter)) (port int)) (list Meter)
+  (if (is_empty ms) ms (eq (.port (head ms)) port) (cons (head ms) (meters_at (tail ms) port)) (meters_at (tail ms) port)))
+(def meters_without_dev ((ms (list Meter)) (dev int)) (list Meter)
+  (if (is_empty ms) ms (eq (.dev (head ms)) dev) (meters_without_dev (tail ms) dev) (cons (head ms) (meters_without_dev (tail ms) dev))))
+(def meters_without_pid ((ms (list Meter)) (pid int)) (list Meter)
+  (if (is_empty ms) ms (eq (.pid (head ms)) pid) (meters_without_pid (tail ms) pid) (cons (head ms) (meters_without_pid (tail ms) pid))))
+(def meters_without_port ((ms (list Meter)) (port int)) (list Meter)
+  (if (is_empty ms) ms (eq (.port (head ms)) port) (meters_without_port (tail ms) port) (cons (head ms) (meters_without_port (tail ms) port))))
+
+; ms with a meter of dev at port for pid, unless it is there.
+(def meter_added ((ms (list Meter)) (port int) (pid int) (dev int)) (list Meter)
+  (if (is_empty (meters_on (meters_at ms port) dev)) (cons (Meter port pid dev 0 0) ms) ms))
+
+; m having heard frames more, the loudest of them peak.
+(def meter_heard ((m Meter) (peak int) (frames int)) Meter
+  (let (p (max (.peak m) peak) n (add (.frames m) frames)) (.frames (.peak m p) n)))
+
+; The loudest sample of b, of size bytes each, from byte i up to j, at
+; gain percent: 0 to 32767.
+(def pcm_peak ((b bytes) (i int) (j int) (size int) (gain int)) int
+  (min 32767 (div (mul (pcm_peak_from b i j size 0) gain) 100)))
+(def pcm_peak_from ((b bytes) (i int) (j int) (size int) (most int)) int
+  (if (gt (add i size) j)
+      most
+      (let v (pcm_sample16_at b i size)
+        (pcm_peak_from b (add i size) j size (max most (if (lt v 0) (sub 0 v) v))))))
+
 ; ----------------------------------------------------------------- server
 
 ; The chime: none; ready, its WAV file's bytes, rate, channels and
@@ -275,14 +340,14 @@
 (data Chime (ChimeOff) (ChimeReady bytes int int int int) (ChimeHeld bytes int int int int int) (ChimeDone))
 
 ; The server: its port, the port its drivers answer on, its devices,
-; streams, listeners and watchers, the ids the next device and stream
+; streams, listeners, meters and watchers, the ids the next device and stream
 ; get, its settings and its chime.
-(data Srv (Srv (port int) (rp int) (devs (list Dev)) (streams (list Stream)) (ls (list Listener)) (watchers (list int))
+(data Srv (Srv (port int) (rp int) (devs (list Dev)) (streams (list Stream)) (ls (list Listener)) (meters (list Meter)) (watchers (list int))
                 (next_dev int) (next_stream int) (settings Settings) (chime Chime)))
 
 ; A server with nothing attached.
 (def srv_new ((port int) (rp int) (settings Settings) (chime Chime)) Srv
-  (Srv port rp (nil Dev) (nil Stream) (nil Listener) (nil int) 1 1 settings chime))
+  (Srv port rp (nil Dev) (nil Stream) (nil Listener) (nil Meter) (nil int) 1 1 settings chime))
 
 ; The default device of a kind: the one the settings name, if it is
 ; there, else the first attached; or none.
@@ -327,7 +392,7 @@
       (rev acc)
       (let d (head ds)
         (devices_lines s (tail ds)
-          (cons (append (audio_device_line (AudioDevice (.id d) (.input d) (.name d) (.chans d) (.rates d) (dev_is_default s d))) "\n") acc)))))
+          (cons (append (audio_device_line (AudioDevice (.id d) (.input d) (.name d) (.label d) (.chans d) (.rates d) (dev_is_default s d))) "\n") acc)))))
 
 ; s with d in place of the device with its id; with stream st in place
 ; of the one with its id; with its devices' volumes as its settings say.
@@ -336,7 +401,20 @@
 (def srv_volumes ((s Srv)) Srv
   (let st (.settings s) (.devs s (devs_at_volumes (.devs s) st))))
 (def devs_at_volumes ((ds (list Dev)) (st Settings)) (list Dev)
-  (if (is_empty ds) ds (cons (.volume (head ds) (settings_volume st (.name (head ds)))) (devs_at_volumes (tail ds) st))))
+  (if (is_empty ds) ds (cons (dev_at_volume (head ds) (settings_volume st (.name (head ds)))) (devs_at_volumes (tail ds) st))))
+
+; d at volume pct, or the most its kind may be at.
+(def dev_at_volume ((d Dev) (pct int)) Dev (.volume d (min pct (audio_volume_most (.input d)))))
+
+; s with device d at volume pct, and its settings saying so, by its name,
+; so that it is at it again if it goes and comes back.
+(def srv_volume ((s Srv) (d Dev) (pct int)) Srv
+  (let (st (.settings s) name (.name d) s2 (srv_dev s (dev_at_volume d pct)))
+    (.settings s2 (.volumes st (map_put (.volumes st) name pct)))))
+
+; Samples pcm, 16 bits each, that an input heard, at its gain pct.
+(def pcm_gained ((pcm bytes) (pct int)) bytes
+  (if (eq pct 100) pcm (pcm_mix (cons pcm (nil bytes)) (cons pct (nil int)) (div (bytes_len pcm) 2))))
 
 ; How long the chime is, in ms, and what the log says as it starts.
 (def chime_ms ((rate int) (chans int) (s int) (e int)) int

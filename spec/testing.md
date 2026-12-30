@@ -309,7 +309,7 @@ the bus up; `usb`, `run lsusb` listing the keyboard and the mouse
 `usbaudio` and `chime`), the audio server and `usb-audio` attaching
 QEMU's speaker to it, on which the server plays the chime, said in the
 log (`stderr`), `run sound` listing it, `1 out usb-46f4:0002-speaker 2
-48000 default`, `run play /etc/chirp.wav` playing a 16 kHz chirp
+48000 default "QEMU USB Audio"`, the name it gives itself, `run play /etc/chirp.wav` playing a 16 kHz chirp
 (`user/lib/speech/testdata`'s) through the server, brought up to 48
 kHz and fed to the speaker's isochronous OUT endpoint from a ring, and
 `rec` of a file saying there is no input; and `usbaudio_two` (with
@@ -1082,8 +1082,11 @@ volume (`root=`) with `wm`, the audio server and two of QEMU's USB
 speakers: the status menu's settings button opens Settings, and pressed
 again opens no second window; in its Sound panel a click on the second
 speaker makes it the default, as `sound` then lists; `/etc/audio` names
-it and still has the volume line written there before; and after a
-`reboot` it is the default still.
+it and still has the volume line written there before; a press on its
+volume slider sets its volume, which `/etc/audio` then has too; the first
+speaker's Test button plays a tone on the left, then one on the right, in
+the WAV QEMU writes of it (`QEMU_AUDIO_WAV`); and after
+a `reboot` it is the default still, at that volume.
 
 [tests/screenshot.sh](../tests/screenshot.sh) (`make
 screenshot-initramfs`, `tests/screenshot/etc`) boots the desktop on

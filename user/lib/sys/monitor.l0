@@ -1,0 +1,164 @@
+; monitor.l0 -- the monitor on the Raspberry Pi 5's HDMI0, as its EDID
+; says it: the EDID asked of the VideoCore firmware over the mailbox
+; (mailbox.l0), which read it over HDMI0's DDC at boot, and what its base
+; block says of who the monitor is, its name, maker and product. hvs reads
+; its timings from the same bytes (hvs/edid.l0), and hdmi-audio names its
+; sound device by it. The tags are Linux's
+; include/soc/bcm2835/raspberrypi-firmware.h, the reply's layout
+; vc4_firmware_kms.c's; the bytes' meaning is VESA's EDID 1.4. Purely,
+; but for the asking. Linked by the Makefile's MONITOR, with mailbox.l0.
+
+; ---------------------------------------------------------------- asking
+
+; RPI_FIRMWARE_GET_EDID_BLOCK, the display the firmware calls its own:
+; the block, a status word, 0 once read, and its 128 bytes; and
+; GET_EDID_BLOCK_DISPLAY: the block, the display's number, and its 128
+; bytes.
+(def tag_get_edid_block () int 196640)          ; 0x00030020
+(def tag_get_edid_block_display () int 196643)  ; 0x00030023
+
+; HDMI0 as the firmware numbers its displays: 2, as its log's "HDMI0/2"
+; and vc4_firmware_kms.c's display_number for HDMI0 have it.
+(def hdmi0_display () int 2)
+
+; Where an EDID came from: the tag and its second value word, the
+; display or the status.
+(data EdidFrom (EdidFrom int int))
+
+; What a source is, as the driver says it.
+(def edid_from_text ((f EdidFrom)) (list int)
+  (match f
+    ((EdidFrom tag second)
+      (if (eq tag (tag_get_edid_block_display))
+          (append "the firmware's display " (digits second))
+          "the firmware's own display"))))
+
+; n zeros.
+(def edid_zeros ((n int)) (list int)
+  (if (le n 0) (nil int) (cons 0 (edid_zeros (sub n 1)))))
+
+; The request for block k from f: the block, the second word, and 32
+; words for the bytes.
+(def edid_request ((f EdidFrom) (k int)) (list int)
+  (match f
+    ((EdidFrom tag second) (fw_request tag (cons k (cons second (edid_zeros 32)))))))
+
+; Its words: five of header, 34 of value, and the end.
+(def edid_request_words () int 40)
+
+; The 128 bytes in ws, the firmware's reply to a request from f, if it
+; answered and, for the tag with a status, said 0.
+(def edid_reply_bytes ((f EdidFrom) (ws (list int))) (Option bytes)
+  (match f
+    ((EdidFrom tag second)
+      (if (and (property_answered ws) (ge (length ws) 39))
+          (if (and (eq tag (tag_get_edid_block)) (not (eq (nth ws 6) 0)))
+              ((None bytes))
+              (Some (bytes_from_list (words_bytes (take (drop ws 7) 32) (nil int)))))
+          ((None bytes))))))
+
+; Words ws as their bytes, each least significant first, after the
+; reversed acc.
+(def words_bytes ((ws (list int)) (acc (list int))) (list int)
+  (if (is_empty ws)
+      (rev acc)
+      (let w (head ws)
+        (words_bytes (tail ws)
+          (cons (bit_and (bit_shr w 24) 255)
+            (cons (bit_and (bit_shr w 16) 255)
+              (cons (bit_and (bit_shr w 8) 255) (cons (bit_and w 255) acc))))))))
+
+; Block k of the EDID from f, if the firmware gave it.
+(def edid_block_from ((mb Mailbox) (f EdidFrom) (k int)) (Option bytes)
+  (match (mailbox_ask mb (edid_request f k) (edid_request_words))
+    ((None) ((None bytes)))
+    ((Some ws) (edid_reply_bytes f ws))))
+
+; The EDID read: where from, and its blocks as one; or that no tag gave it.
+(data EdidRead (EdidRead EdidFrom bytes) (NoEdid))
+
+; The sources tried, in order: HDMI0 by number, then the firmware's own.
+(def edid_sources () (list EdidFrom)
+  (cons (EdidFrom (tag_get_edid_block_display) (hdmi0_display))
+    (cons (EdidFrom (tag_get_edid_block) 0) (nil EdidFrom))))
+
+; The monitor's EDID from the first of fs to give block 0 a valid header,
+; with as many of its extensions as it names, up to three.
+(def edid_read_from ((mb Mailbox) (fs (list EdidFrom))) EdidRead
+  (if (is_empty fs)
+      (NoEdid)
+      (match (edid_block_from mb (head fs) 0)
+        ((None) (edid_read_from mb (tail fs)))
+        ((Some b0)
+          (if (edid_ok b0)
+              (EdidRead (head fs) (edid_extended mb (head fs) b0 1 (min 3 (bytes_get b0 126)) (cons b0 (nil bytes))))
+              (edid_read_from mb (tail fs)))))))
+
+; The EDID's blocks k to n from f after the reversed acc, as one; up to
+; the first the firmware does not give.
+(def edid_extended ((mb Mailbox) (f EdidFrom) (b0 bytes) (k int) (n int) (acc (list bytes))) bytes
+  (if (gt k n)
+      (bytes_concat (rev acc))
+      (match (edid_block_from mb f k)
+        ((None) (bytes_concat (rev acc)))
+        ((Some b) (edid_extended mb f b0 (add k 1) n (cons b acc))))))
+
+; The monitor's EDID.
+(def edid_read ((mb Mailbox)) EdidRead (edid_read_from mb (edid_sources)))
+
+; The monitor's name; empty if the firmware gives no EDID, or it no name.
+(def monitor_name ((mb Mailbox)) (list int)
+  (match (edid_read mb) ((NoEdid) "") ((EdidRead f b) (edid_name b))))
+
+; ------------------------------------------------------------ the base
+
+; Whether b starts with a base block: 128 bytes, the header 00 FF FF FF
+; FF FF FF 00, and summing to 0 mod 256.
+(def edid_ok ((b bytes)) bool
+  (and (not (lt (bytes_len b) 128))
+       (and (eq (edid_header_bad b 0) 0) (eq (mod (bytes_sum b 0 128 0) 256) 0))))
+
+; How many of the header's eight bytes from i are wrong.
+(def edid_header_bad ((b bytes) (i int)) int
+  (if (ge i 8)
+      0
+      (let want (if (or (eq i 0) (eq i 7)) 0 255)
+        (add (if (eq (bytes_get b i) want) 0 1) (edid_header_bad b (add i 1))))))
+
+; The bytes of b from i up to j, summed onto s.
+(def bytes_sum ((b bytes) (i int) (j int) (s int)) int
+  (if (ge i j) s (bytes_sum b (add i 1) j (add s (bytes_get b i)))))
+
+; How many blocks b holds.
+(def edid_blocks ((b bytes)) int (div (bytes_len b) 128))
+
+; The manufacturer's three letters, bytes 8 and 9 big-endian, five bits
+; each from 'A' as 1.
+(def edid_maker ((b bytes)) (list int)
+  (let v (bit_or (bit_shl (bytes_get b 8) 8) (bytes_get b 9))
+    (cons (add 64 (bit_and (bit_shr v 10) 31))
+      (cons (add 64 (bit_and (bit_shr v 5) 31)) (cons (add 64 (bit_and v 31)) (nil int))))))
+
+; The product code, bytes 10 and 11 little-endian.
+(def edid_product ((b bytes)) int (le_u16_at b 10))
+
+; The monitor's name, from the base block's descriptor tagged 0xFC, up to
+; its newline; empty if none.
+(def edid_name ((b bytes)) (list int) (edid_name_at b 54))
+
+; The name from the descriptor at off or one after it.
+(def edid_name_at ((b bytes) (off int)) (list int)
+  (if (gt off 108) ""
+      (and (eq (le_u16_at b off) 0) (eq (bytes_get b (add off 3)) 252)) (descriptor_text b (add off 5) (add off 18) (nil int))
+      (edid_name_at b (add off 18))))
+
+; A descriptor's text from i up to j, ending at a newline, after the
+; reversed acc, its trailing spaces gone.
+(def descriptor_text ((b bytes) (i int) (j int) (acc (list int))) (list int)
+  (if (or (ge i j) (eq (bytes_get b i) 10))
+      (rev (drop_spaces acc))
+      (descriptor_text b (add i 1) j (cons (bytes_get b i) acc))))
+
+; acc without the spaces at its head.
+(def drop_spaces ((acc (list int))) (list int)
+  (if (is_empty acc) acc (eq (head acc) 32) (drop_spaces (tail acc)) acc))

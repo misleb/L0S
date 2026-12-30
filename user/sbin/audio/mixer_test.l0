@@ -4,11 +4,11 @@
 
 ; HDMI0 as hdmi-audio attaches it, numbered id of pid 7.
 (def hdmi ((id int)) Dev
-  (dev_new id (AudiodevAttach 12 "hdmi0" false 2 (cons 32000 (cons 44100 (cons 48000 (nil int)))) 3000) 7 100))
+  (dev_new id (AudiodevAttach 12 "hdmi0" false 2 (cons 32000 (cons 44100 (cons 48000 (nil int)))) 3000 "LG HDR 4K") 7 100))
 
 ; The Yeti's microphone, as usb-audio attaches it.
 (def yeti_in ((id int)) Dev
-  (dev_new id (AudiodevAttach 13 "usb-046d:0acf-microphone" true 2 (cons 44100 (cons 48000 (nil int))) 0) 8 100))
+  (dev_new id (AudiodevAttach 13 "usb-046d:0acf-microphone" true 2 (cons 44100 (cons 48000 (nil int))) 0 "Yeti Nano") 8 100))
 
 ; A server with the two attached, in that order.
 (def two () Srv
@@ -54,7 +54,16 @@
 
 ; What devices answers for the two.
 (def test_devices_text () int
-  (check_str "lines" (devices_text (two)) "1 out hdmi0 2 32000,44100,48000 default\n2 in usb-046d:0acf-microphone 2 44100,48000 default\n"))
+  (check_str "lines" (devices_text (two)) "1 out hdmi0 2 32000,44100,48000 default \"LG HDR 4K\"\n2 in usb-046d:0acf-microphone 2 44100,48000 default \"Yeti Nano\"\n"))
+
+; A label another device of the kind has gets a number, the first free;
+; one only a device of the other kind has, as the Yeti's speaker and its
+; microphone share theirs, stays as it is.
+(def test_label_apart () int
+  (let ds (cons (yeti_in 2) (cons (.label (yeti_in 3) "Yeti Nano (2)") (nil Dev)))
+    (add (check_str "third" (label_apart ds true "Yeti Nano" 1) "Yeti Nano (3)")
+         (add (check_str "other kind" (label_apart ds false "Yeti Nano" 1) "Yeti Nano")
+              (check_str "free" (label_apart ds true "QEMU USB Audio" 1) "QEMU USB Audio")))))
 
 ; A device chosen: 0 the default of a kind, an id its own, and the
 ; refusals.
@@ -66,7 +75,7 @@
 
 ; The log's line for a device.
 (def test_dev_line () int
-  (check_str "line" (dev_line (hdmi 1)) "device 1: hdmi0, out, 2 channels at 32000,44100,48000"))
+  (check_str "line" (dev_line (hdmi 1)) "device 1: hdmi0, out, 2 channels at 32000,44100,48000, LG HDR 4K"))
 
 ; n 16-bit mono samples of v, as bytes.
 (def mono16 ((n int) (v int)) bytes (bytes_from_list (rev (mono_onto n v (nil int)))))
@@ -123,6 +132,53 @@
     (add (check_int "bytes" (bytes_len (.b m)) 8)
          (add (check_int "first" (pcm_sample16_at (.b m) 0 2) 750)
               (check_int "third" (pcm_sample16_at (.b m) 4 2) 500)))))
+
+; A driver that took 1 frame of the 3 offered leaves the other 2 of the 3
+; queued, the second first: samples 1, 1, 2, 2, 3, 3.
+(def test_streams_past () int
+  (let (d (hdmi_going)
+        b (bytes_from_list (rev (pcm_push16 3 (pcm_push16 3 (pcm_push16 2 (pcm_push16 2 (pcm_push16 1 (pcm_push16 1 (nil int)))))))))
+        a (.s (stream_write (stream_new 1 d 9 (PcmFormat 48000 2 2) (FromClient)) b 0 12 12000))
+        left (head (streams_past (cons a (nil Stream)) (cons a (nil Stream)) 1 4)))
+    (add (check_int "frames" (stream_frames left 4) 2)
+         (match (stream_take left 1 4) ((StreamTaken t s2) (check_int "next" (pcm_sample16_at t 0 2) 2))))))
+
+; An output is held to 100, an input's gain to 400, as a device comes and
+; as the settings are read again.
+(def test_volume_most () int
+  (let (s (.settings (two) (.volumes (settings_default) (map_put (map_put ((MapEmpty (list int) int)) "hdmi0" 300) "usb-046d:0acf-microphone" 300)))
+        ds (.devs (srv_volumes s)))
+    (add (check_int "output" (.volume (nth ds 0)) 100)
+         (add (check_int "input" (.volume (nth ds 1)) 300)
+              (check_int "new" (.volume (dev_new 5 (AudiodevAttach 12 "a" false 2 (cons 48000 (nil int)) 0 "A") 7 300)) 100)))))
+
+; A volume set is the device's, and its name's in the settings, so that
+; it is at it again if it comes back.
+(def test_srv_volume () int
+  (let s (srv_volume (two) (yeti_in 2) 250)
+    (add (check_int "device" (match (dev_at (.devs s) 2) ((Some d) (.volume d)) ((None) -1)) 250)
+         (check_int "settings" (settings_volume (.settings s) "usb-046d:0acf-microphone") 250))))
+
+; A gain of 250 on 1000 gives 2500; on 20000, 50000, clamped to 32767; and
+; 100 leaves the samples as they are.
+(def test_pcm_gained () int
+  (add (check_int "louder" (pcm_sample16_at (pcm_gained (mono16 3 1000) 250) 4 2) 2500)
+       (add (check_int "clamped" (pcm_sample16_at (pcm_gained (mono16 3 20000) 250) 0 2) 32767)
+            (check_bool "as it was" (eq (pcm_gained (mono16 3 -7) 100) (mono16 3 -7)) true))))
+
+; The loudest of samples 1000, 1000, whichever its sign, at 250%, and no
+; more than a sample can be.
+(def test_pcm_peak () int
+  (add (check_int "negative" (pcm_peak (mono16 2 -1000) 0 4 2 250) 2500)
+       (add (check_int "clamped" (pcm_peak (mono16 2 -32768) 0 4 2 100) 32767)
+            (check_int "none" (pcm_peak (mono16 2 1000) 0 0 2 100) 0))))
+
+; A port measures several inputs, each once.
+(def test_meter_added () int
+  (let ms (meter_added (meter_added (meter_added (nil Meter) 5 9 1) 5 9 2) 5 9 1)
+    (add (check_int "two" (length ms) 2)
+         (add (check_int "on 1" (length (meters_on ms 1)) 1)
+              (check_int "none at 5" (length (meters_without_port ms 5)) 0)))))
 
 ; The chime of a WAV file: ready, or why not.
 (def test_chime_of () int

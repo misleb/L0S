@@ -301,7 +301,7 @@ Scaler (SCALER6), so no pixel is copied:
    at 1920×1080, whatever the monitor and `config.txt` say, and leaves
    the HVS scanning channel 0. `hvs` reads the monitor's EDID from the
    firmware (`GET_EDID_BLOCK_DISPLAY` for display 2, HDMI0, in
-   `edid.l0`) and says its name, preferred mode, whether it offers
+   `sys/monitor.l0`; `edid.l0` reads its modes) and says its name, preferred mode, whether it offers
    3840×2160 and at what rates, and its fastest TMDS. Then it sets HDMI0
    to the preferred mode itself, through the regions L0 gives for
    HDMI0's controller, PHY, pixel valve and DDC (L0 roadmap 0120, asked

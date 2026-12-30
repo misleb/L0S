@@ -45,11 +45,12 @@ changing one thing and saying what it changed.
       US Pacific time by 0056 until this panel can change it, in
       `clock_zone_at` (`user/sbin/rtc/zone.l0`), the one place every
       client asks; other zones' rules are 0057's.
-    - **Sound:** the default output and input (done,
-      [sound.md](../spec/sound.md#the-settings)), and still to do each
-      device's volume, kept in `/etc/audio`, so the volume the status
-      menu's slider sets holds across boots; and what is playing moved
-      to a new default, which now is only for what opens next.
+    - **Sound:** the default output and input, and each device's volume
+      or gain, kept in `/etc/audio` (done,
+      [sound.md](../spec/sound.md#the-settings)); and still to do the
+      volume the status menu's slider sets kept there too, so that it
+      holds across boots; and what is playing moved to a new default,
+      which now is only for what opens next.
     - **Boot:** the boot volume's `cmdline.txt` words (the root, and
       others), and what `/etc/system` starts.
     - **Raspberry Pi** (only on a Pi 5): the bootloader's settings
@@ -111,5 +112,13 @@ To be written with the steps.
 - 2026-12-29: the status menu's settings button opens Settings, and the
   Sound panel chooses the default output and input: the audio server's
   new `default ID` makes it so at once, without the volumes a `reload`
-  would reset, and the panel keeps it in `/etc/audio`. Each device's
-  volume is still to do.
+  would reset, and the panel keeps it in `/etc/audio`.
+- 2026-12-30: the Sound panel shows each device by a label, the monitor's
+  name for HDMI and what a USB device calls itself, which the drivers
+  give the audio server as they attach; `/etc/audio` keeps the names it
+  did. Each output has a volume slider and each input one of its gain,
+  in decibels, to +12, kept in `/etc/audio` too; each input a live meter;
+  and each output a button that plays a test sound, left then right.
+  Recording that sound showed the server losing frames its driver had no
+  room for, some 0.1 s or more early in anything played, which it now
+  keeps. Tried on a Pi 5, installed with `install --net`.

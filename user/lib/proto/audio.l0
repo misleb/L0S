@@ -5,11 +5,14 @@
 ;   devices                 a line for each device: ID in|out NAME CHANS
 ;                           RATES, the rates it plays or hears
 ;                           separated by commas, then default if it is
-;                           the default of its kind: 1 out hdmi0 2
-;                           32000,44100,48000 default; nothing if there
-;                           are none
-;   volume ID [PCT]         volume PCT: device ID's volume, 0 to 100,
-;                           set first if PCT is given
+;                           the default of its kind, then its label, what
+;                           a person knows it by, in quotes: 1 out hdmi0
+;                           2 32000,44100,48000 default "LG HDR 4K";
+;                           nothing if there are none. NAME is what a
+;                           setting keeps, the label only for showing
+;   volume ID [PCT]         volume PCT: device ID's volume, 0 to 100, or
+;                           an input's gain, 0 to 400, 100 as it is
+;                           heard; set first if PCT is given
 ;   reload                  ok: /etc/audio read again, and the defaults
 ;                           and volumes as it says
 ;   default ID              ok: device ID the default of its kind, until
@@ -17,8 +20,9 @@
 ;                           listens already stays on its device
 ;   watch                   ok; then a notice to the reply port, adv: ID
 ;                           and 1, as a device is attached, 0, as one is
-;                           detached, or 2, as default makes one the
-;                           default of its kind
+;                           detached, 2, as default makes one the
+;                           default of its kind, or 3, as volume changes
+;                           one's, but not to the port that changed it
 ;   open RATE CHANS [ID]    stream N: a stream of 16-bit frames at RATE,
 ;                           8000 to 192000, of CHANS channels, 1 or 2,
 ;                           to play on output ID, or the default output;
@@ -39,6 +43,15 @@
 ;                           every 10 ms or so, whatever the device's
 ;                           own format; any number may listen to one
 ;   stop                    ok: the reply port's listening stopped
+;   meter ID                ok: input ID, heard by nobody but measured:
+;                           the reply port gets a notice lvl, ID and
+;                           PEAK, some 20 times a second: the loudest
+;                           sample since the last, 0 to 32767, at the
+;                           input's gain; a port may measure several
+;   unmeter                 ok: every meter of the reply port stopped
+;   test ID                 ok: a tone on output ID's left, then one on
+;                           its right, 1.3 s, unless the server is
+;                           playing a sound of its own there already
 ;
 ; Each is a request (l0s.l0), its words separated by spaces; the reply is
 ; as said above, or error: WHY. No sample travels in a message but a
@@ -57,14 +70,35 @@
 ; ---------------------------------------------------------------- devices
 
 ; A device as the server lists it: its id, whether it takes sound in,
-; its name, its channels, the rates it takes, and whether it is the
-; default of its kind.
-(data AudioDevice (AudioDevice (id int) (input bool) (name (list int)) (chans int) (rates (list int)) (default bool)))
+; its name, its label, its channels, the rates it takes, and whether it
+; is the default of its kind.
+(data AudioDevice (AudioDevice (id int) (input bool) (name (list int)) (label (list int)) (chans int) (rates (list int)) (default bool)))
 
 ; d's line of the devices answer, without its newline.
 (def audio_device_line ((d AudioDevice)) (list int)
-  (unwords (cons (digits (.id d)) (cons (if (.input d) "in" "out") (cons (.name d) (cons (digits (.chans d))
-    (cons (join_with "," (numbers_words (.rates d))) (if (.default d) (cons "default" (nil (list int))) (nil (list int))))))))))
+  (let quoted (cons (append "\"" (append (.label d) "\"")) (nil (list int)))
+    (unwords (cons (digits (.id d)) (cons (if (.input d) "in" "out") (cons (.name d) (cons (digits (.chans d))
+      (cons (join_with "," (numbers_words (.rates d))) (if (.default d) (cons "default" quoted) quoted)))))))))
+
+; The most an input's gain, or an output's volume, may be, in percent: a
+; gain past 100 makes a quiet microphone louder, at 400 by 12 dB.
+(def audio_volume_most ((input bool)) int (if input 400 100))
+
+; The longest label, in characters.
+(def audio_label_most () int 60)
+
+; s, a name a device gives itself, as a label: its printable ASCII
+; characters but quotes, its words one space apart, cut to the longest.
+(def audio_label_of ((s (list int))) (list int)
+  (take (unwords (split_spaces (audio_label_kept s (nil int)))) (audio_label_most)))
+
+; audio_label_of's loop: the characters of s a label may have, any other
+; a space, after the reversed acc.
+(def audio_label_kept ((s (list int)) (acc (list int))) (list int)
+  (if (is_empty s)
+      (rev acc)
+      (let (c (head s) ok (and (ge c 32) (and (lt c 127) (not (eq c 34)))))
+        (audio_label_kept (tail s) (cons (if ok c 32) acc)))))
 
 ; The devices answer text lists, a line each; a line that is no device's
 ; is passed over.
@@ -79,9 +113,11 @@
         ((None) (audio_devices_onto (tail ls) acc))
         ((Some d) (audio_devices_onto (tail ls) (cons d acc))))))
 
-; The device line says, or none.
+; The device line says, or none; its label its name if it gives none.
 (def audio_device_of ((line (list int))) (Option AudioDevice)
-  (let ws (split_spaces (strip_cr line))
+  (let (words (up_to 34 (strip_cr line))
+        label (up_to 34 (drop line (add (length words) 1)))
+        ws (split_spaces words))
     (if (or (lt (length ws) 5) (gt (length ws) 6))
         ((None AudioDevice))
         (match (audio_rates_of (nth ws 4))
@@ -89,7 +125,7 @@
           ((Some rates)
             (if (not (and (is_number (nth ws 0)) (and (is_number (nth ws 3)) (any_eq (nth ws 1) (split_spaces "in out")))))
                 ((None AudioDevice))
-                (Some (AudioDevice (int_prefix (nth ws 0) 0) (eq (nth ws 1) "in") (nth ws 2) (int_prefix (nth ws 3) 0) rates
+                (Some (AudioDevice (int_prefix (nth ws 0) 0) (eq (nth ws 1) "in") (nth ws 2) (if (is_empty label) (nth ws 2) label) (int_prefix (nth ws 3) 0) rates
                                    (and (eq (length ws) 6) (eq (nth ws 5) "default"))))))))))
 
 ; The rates w names, separated by commas, or none if one is no number.
@@ -151,13 +187,21 @@
 (def audio_pcm_at () int (add (header_len) 3))
 
 ; What a watcher is told: adv, the device's id and 1 attached or 0
-; detached, or 2 made the default; and what m says, the id and that
-; number, or none.
+; detached, 2 made the default, or 3 its volume changed; and what m
+; says, the id and that number, or none.
 (def audio_device_notice ((id int) (attached bool)) (list int)
   (append "adv" (append (u32_le id) (u32_le (if attached 1 0)))))
 (def audio_default_notice ((id int)) (list int)
   (append "adv" (append (u32_le id) (u32_le 2))))
+(def audio_volume_notice ((id int)) (list int)
+  (append "adv" (append (u32_le id) (u32_le 3))))
 (def audio_device_notice_of ((m Message)) (Option (list int)) (tagged_u32s m "adv" 2))
+
+; What a meter is told: lvl, the input's id and its loudest sample; and
+; what m says, those two, or none.
+(def audio_level_notice ((id int) (peak int)) (list int)
+  (append "lvl" (append (u32_le id) (u32_le peak))))
+(def audio_level_notice_of ((m Message)) (Option (list int)) (tagged_u32s m "lvl" 2))
 
 ; ------------------------------------------------------------------ asking
 
