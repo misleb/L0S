@@ -1,0 +1,243 @@
+; rules_test.l0 -- tests of the side-scroller's rules: a jump's height and
+; length, walls, foes, coins, falls and the end; that nothing random gets
+; the player into the ground; and one list of keys that ends the level.
+
+; ------------------------------------------------------------- fixtures
+
+; The keys, by what they do.
+(def still () Keys (Keys false false false))
+(def left () Keys (Keys true false false))
+(def right () Keys (Keys false true false))
+(def jump () Keys (Keys false false true))
+(def right_jump () Keys (Keys false true true))
+
+; The level text says, which reads.
+(def level_of ((text (list int))) Level
+  (match (level_read text)
+    ((Ok l) l)
+    ((Err why) (Level 0 0 (bytes_from_list "") (Tile 0 0) (nil Tile) (nil Tile) (Tile 0 0)))))
+
+; Its game, the player settled on the ground.
+(def game_of ((text (list int))) Game (game_step (game_new (level_of text)) (still)))
+
+; Eight rows, the player on ground 30 wide with nothing about, the end far
+; to the right.
+(def flat () (list int)
+  (append "\n\n\n\n\n\n@............................>\n" (repeat 30 35)))
+
+; The player as x y vx vy, and on if it stands.
+(def me_text ((g Game)) (list int)
+  (let m (.me g)
+    (append (unwords (numbers_words (cons (.x m) (cons (.y m) (cons (.vx m) (cons (.vy m) (nil int)))))))
+            (if (.on m) " on" ""))))
+
+; What was counted: coins taken, jumps, hurts, steps, and done if done.
+(def counts_text ((g Game)) (list int)
+  (append (unwords (numbers_words (cons (.taken g) (cons (.jumps g) (cons (.hurts g) (cons (.steps g) (nil int)))))))
+          (if (.done g) " done" "")))
+
+; ------------------------------------------------------------- running
+
+; It starts in its tile's middle, (4096 - 2560) / 2 in, and stands on the
+; ground at row 7: 7 x 4096 - 3584.
+(def test_stands () int
+  (check_str "me" (me_text (game_of (flat))) "768 25088 0 0 on"))
+
+; 16 steps to full speed go 16 x (1 + ... + 16) = 2176; then 256 a step.
+; Let go, 15 more slow it: 16 x (1 + ... + 15) = 1920.
+(def test_runs () int
+  (let g (game_steps (game_of (flat)) (right) 16)
+    (add (check_str "running" (me_text g) "2944 25088 256 0 on")
+         (check_str "stopped" (me_text (game_steps g (still) 16)) "4864 25088 0 0 on"))))
+
+; Both sides at once are neither, and it faces where it last ran.
+(def test_faces () int
+  (let g (game_steps (game_of (flat)) (right) 40)
+    (add (check_str "both" (me_text (game_steps (game_of (flat)) (Keys true true false) 9)) "768 25088 0 0 on")
+         (add (check_bool "still, right" (.right (.me (game_steps g (still) 40))) true)
+              (check_bool "left" (.right (.me (game_step g (left)))) false)))))
+
+; The level's side is a wall, and so is ground: at column 3, the box ends
+; at 3 x 4096.
+(def test_walls () int
+  (add (check_str "side" (me_text (game_steps (game_of (flat)) (left) 60)) "0 25088 0 0 on")
+       (check_str "ground" (me_text (game_steps (game_of "@..#>\n#####") (right) 60)) "9728 512 0 0 on")))
+
+; ------------------------------------------------------------- jumping
+
+; The highest the player gets, as the least y, in n steps with k held.
+(def least_y ((g Game) (k Keys) (n int) (y int)) int
+  (if (eq n 0) y (let h (game_step g k) (least_y h k (sub n 1) (min y (.y (.me h)))))))
+
+; Held, a jump rises 588 + 576 + ... + 12 = 12 x (1 + ... + 49) = 14,700.
+(def test_jump_high () int
+  (check_int "rise" (sub 25088 (least_y (game_of (flat)) (jump) 120 25088)) 14700))
+
+; Let go after a step it rises that step's 588, then 188 + 176 + ... + 8 =
+; 1568.
+(def test_jump_low () int
+  (check_int "rise" (sub 25088 (least_y (game_step (game_of (flat)) (jump)) (still) 60 25088)) 2156))
+
+; At full speed it is back at the ground's height after 99 steps, stands at
+; the 100th, 100 x 256 along, and does not jump again while the key is
+; held.
+(def test_jump_long () int
+  (let (g (game_steps (game_of (flat)) (right) 16)
+        a (game_steps g (right_jump) 99)
+        b (game_step a (right_jump)))
+    (add (check_str "99" (me_text a) "28288 25088 256 588")
+         (add (check_str "100" (me_text b) "28544 25088 256 0 on")
+              (check_int "one jump" (.jumps (game_steps b (right_jump) 9)) 1)))))
+
+; Ground above ends a rise: with one clear row over its own, the head stops
+; at row 1's top, 4096.
+(def test_jump_head () int
+  (check_int "least y" (least_y (game_of "####\n....\n@..>\n####") (jump) 60 9999) 4096))
+
+; There is no jump from the air.
+(def test_jump_air () int
+  (let g (game_steps (game_step (game_of (flat)) (jump)) (still) 5)
+    (check_int "jumps" (.jumps (game_steps g (jump) 5)) 1)))
+
+; -------------------------------------------------- foes, coins, the end
+
+; Where the first foe is after n steps, and which way it goes.
+(def foe_text ((g Game) (n int)) (list int)
+  (let f (head (.foes (game_steps g (still) n)))
+    (append (digits (.x f)) (if (.right f) " right" " left"))))
+
+; A foe on columns 2 to 4, the pit at 1 its left end: from the middle of
+; column 3, 3 x 4096 + 512, it goes 72 steps of 64 to column 2's edge,
+; turns, and goes 144 to where its right side is the wall's, 5 x 4096 -
+; 3072.
+(def test_foe_turns () int
+  (let g (game_new (level_of "@..f.#>\n#.#####"))
+    (add (check_str "at the edge" (foe_text g 72) "8192 left")
+         (add (check_str "turned" (foe_text g 73) "8192 right")
+              (check_str "at the wall" (foe_text g 217) "17408 right")))))
+
+; Touching a foe starts the player again, the coin it took still taken.
+; After k steps the player's right side is at 3328 + 2176 + 256 (k - 16)
+; and the foe, a step ahead, at 16896 - 64 (k + 1): past it first at 49.
+(def test_foe_hurts () int
+  (let (g (game_steps (game_of "@o..f..>\n########") (right) 48)
+        h (game_step g (right)))
+    (add (check_str "not yet" (counts_text g) "1 0 0 49")
+         (add (check_str "touched" (counts_text h) "1 0 1 50")
+              (check_int "at the start" (.x (.me h)) 768)))))
+
+; Falling out of the level does too, once wholly below it.
+(def test_pit_hurts () int
+  (let g (game_steps (game_of "@...>\n#....") (right) 90)
+    (check_int "hurts" (.hurts g) 1)))
+
+; The end is reached when its tile is touched, column 3's, 12288, which the
+; box's right side passes from 3328 in: 8960 more is 16 steps of 2176 and
+; 27 of 256. After it nothing moves.
+(def test_end () int
+  (let g (game_steps (game_of "@..>\n####") (right) 500)
+    (add (check_str "counts" (counts_text g) "0 0 0 44 done")
+         (check_str "no more" (counts_text (game_step g (right_jump))) "0 0 0 44 done"))))
+
+; Tiles before the level's first are negative.
+(def test_tile_of () int
+  (check_str "tiles" (unwords (numbers_words (cons (tile_of 0) (cons (tile_of 4095) (cons (tile_of 4096) (cons (add 9 (tile_of -1)) (cons (add 9 (tile_of -4097)) (nil int)))))))) "0 0 1 8 7"))
+
+; ------------------------------------------------------------ the clock
+
+; What is due, and what is owed after.
+(def due_text ((d Due)) (list int)
+  (unwords (numbers_words (cons (.steps d) (cons (.at (.pace d)) (cons (.owed (.pace d)) (nil int)))))))
+
+; A 60 Hz screen, 16,666,667 ns, is two steps, and the 40 over is kept; a
+; second in 7 looks is 120 steps' worth, none lost.
+(def test_due () int
+  (add (check_str "a screen" (due_text (steps_due (Pace 0 0) 16666667)) "2 16666667 40")
+       (add (check_str "under a step" (due_text (steps_due (Pace 5 0) 8333338)) "0 8333338 999999960")
+            (check_int "a second" (due_sum (Pace 0 0) 0 0) 120))))
+
+; The steps of a second looked at every 50 ms, after now.
+(def due_sum ((p Pace) (now int) (n int)) int
+  (if (ge now 1000000000) n
+      (let d (steps_due p (add now 50000000)) (due_sum (.pace d) (add now 50000000) (add n (.steps d))))))
+
+; A stall gives a tenth of a second's steps and forgets the rest; a clock
+; gone back gives none.
+(def test_due_stall () int
+  (add (check_str "stall" (due_text (steps_due (Pace 0 7) 5000000000)) "12 5000000000 0")
+       (check_str "back" (due_text (steps_due (Pace 100 7) 50)) "0 50 7")))
+
+; Screens at a refresh of 16 ms: each 16 after the last however the asking
+; wavers, but now once that is over 16 away; and with no refresh, now.
+(def test_screen_time () int
+  (add (check_int "early" (screen_time 1000 1005 16) 1016)
+       (add (check_int "late" (screen_time 1000 1032 16) 1016)
+            (add (check_int "a stall" (screen_time 1000 1033 16) 1033)
+                 (check_int "not known" (screen_time 1000 1005 0) 1005)))))
+
+; ------------------------------------------------------- the whole level
+
+; The bundle's level.
+(def own_level () Level
+  (match (read_whole "user/apps/scroller/Scroller.app/level.txt")
+    ((Ok b) (level_of (bytes_to_list b)))
+    ((Err why) (level_of ""))))
+
+; Keys as words, each a count of 8 steps and what is held: r right, j right
+; and jump, s nothing.
+(def played ((g Game) (ws (list (list int)))) Game
+  (if (is_empty ws)
+      g
+      (let (w (head ws)
+            c (last w)
+            n (match (word_number (drop_last w)) ((Some k) k) ((None) 0)))
+        (played (game_steps g (if (eq c 114) (right) (eq c 106) (right_jump) (still)) (mul 8 n)) (tail ws)))))
+
+; One list of keys goes from the start to the end unhurt, and so it does
+; again: 2,608 steps, 21.7 s. Found by a search, so it will need finding
+; again if the level or a measure changes.
+(def whole_keys () (list int)
+  "23r 1j 14r 1j 16r 1j 30r 2j 16r 1j 13r 1j 5r 1j 5r 1j 18r 1j 11r 1j 9r 2j 27r 2j 6r 2s 1r 1j 6r 3j 19r 1j 15r 2j 22r 1j 5r 1j 20r 1j 18r")
+(def test_whole_level () int
+  (let (g (played (game_new (own_level)) (split_spaces (whole_keys)))
+        h (played (game_new (own_level)) (split_spaces (whole_keys))))
+    (add (check_str "counts" (counts_text g) "3 19 0 2608 done")
+         (check_bool "the same again" (eq g h) true))))
+
+; --------------------------------------------------------- random games
+
+; l with the player's start at a random clear tile of its first 14 rows.
+(def started ((l Level) (s int)) Level
+  (let (a (rand_next s)
+        t (Tile (rand_below a (.w l)) (rand_below (rand_next a) 14)))
+    (if (level_solid l (.col t) (.row t)) (started l (rand_next a)) (.start l t))))
+
+; Keys at random: right half the time, left a quarter, jump half.
+(def random_keys ((s int)) Keys
+  (let (a (rand_below s 4) b (rand_below (rand_next s) 2))
+    (Keys (eq a 0) (ge a 2) (eq b 0))))
+
+; How many of n steps, the keys changed every 10, leave the player or a foe
+; in the ground.
+(def stuck_steps ((g Game) (s int) (k Keys) (n int) (bad int)) int
+  (if (eq n 0) bad
+      (let (h (game_step g k)
+            t (if (eq (mod n 10) 0) (rand_next (rand_next s)) s)
+            in (or (box_blocked (.level h) (me_box (.me h))) (foes_stuck (.level h) (.foes h))))
+        (stuck_steps h t (if (eq t s) k (random_keys t)) (sub n 1) (if in (add bad 1) bad)))))
+
+; Whether one of fs is in l's ground.
+(def foes_stuck ((l Level) (fs (list Foe))) bool
+  (if (is_empty fs) false
+      (box_blocked l (foe_box (head fs))) true
+      (foes_stuck l (tail fs))))
+
+; stuck_steps over n games of 600 steps, each from its own place.
+(def stuck_games ((l Level) (s int) (n int) (bad int)) int
+  (if (eq n 0) bad
+      (let t (rand_next (rand_next (rand_next s)))
+        (stuck_games l t (sub n 1) (stuck_steps (game_new (started l t)) t (still) 600 bad)))))
+
+; In 300 games, 25 minutes of play, the player is never in the ground.
+(def test_never_stuck () int
+  (check_int "steps in the ground" (stuck_games (own_level) 1 300 0) 0))

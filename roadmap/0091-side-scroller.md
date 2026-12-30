@@ -1,6 +1,6 @@
 # 0091: A side-scroller, a small demo game
 
-Track: Display · Status: ready · Needs: 0079 (met) · Spec: programs.md, boot.md, display.md, testing.md
+Track: Display · Status: active · Needs: 0079 (met) · Spec: programs.md, boot.md, display.md, testing.md
 
 ## Why
 
@@ -75,12 +75,12 @@ The game is an app, `user/apps/scroller`, each part a file with its tests.
 The rules come first, as they need no display; QEMU can be played before
 the Pi 5's layers are tried.
 
-- [ ] **The level** (`level.l0`): a text file in the app's bundle, a
+- [x] **The level** (`level.l0`): a text file in the app's bundle, a
   character a tile, read into its size, its ground, where the player
   starts, the foes, the coins and the end; or why it is refused, with the
   line. The one level, checked by a host test as the bundles' manifests
   are.
-- [ ] **The rules** (`rules.l0`): the state and one step of a fixed time,
+- [x] **The rules** (`rules.l0`): the state and one step of a fixed time,
   1/120 s, in whole 64ths of a pixel, from the keys held: run, jump, fall,
   stand, a foe touched, a coin taken, the end reached. The clock says how
   many steps are due, at most a few at once, so a stall slows the game and
@@ -88,37 +88,42 @@ the Pi 5's layers are tried.
   length pinned; the same keys at the same steps give the same state; in
   some hundred runs of random keys the player is never inside the ground;
   and one list of keys plays the level to its end.
-- [ ] **The screen at a moment** (`scene.l0`): the state as layers, bottom
+- [x] **The screen at a moment** (`scene.l0`): the state as layers, bottom
   first: sky, two rows of hills each slower than the last, the level's
   strip, coins, foes, the player. A strip is at most 8,192 pixels wide, so
-  a longer level is several, two of them on the screen at a time at most.
+  a longer level is several, overlapping by a screen, one shown at a time.
   Its line memory is added up, and sprites past the room are left out, the
   player never. Tests: the layers of a few moments as text, and the sum
   within bounds at every step of the run above.
-- [ ] **Its pictures** (`art.l0`): tiles, hills and sprites, drawn for this
+- [x] **Its pictures** (`art.l0`): tiles, hills and sprites, drawn for this
   and kept as text or images in the bundle, painted once into the strips
   and a sheet of sprites, enlarged and both ways round, `premult` where
   they are seen through. A `preview` of them on the host.
-- [ ] **Playable on QEMU** (`scroller.l0`): the full-screen window, its
+- [x] **Playable on QEMU** (`scroller.l0`): the full-screen window, its
   keys, Esc to pause and to end, and the scene painted by the CPU into two
   buffers shown in turn by `layers`, only what changed if the whole is too
   slow. It says at its end how many screens it showed, how long that took
   and the longest gap. Measure the rate here, and write it in the Log.
-- [ ] **By layers on the Pi 5**: where the display lists `stack`, `alpha`
+- [x] **By layers on the Pi 5**: where the display lists `stack`, `alpha`
   and `stackdone`, the scene is asked as a stack and nothing is painted,
   two screens on their way at a time as `showoff` has. If a stack is
   refused, that screen is asked again without its sprites, and it says so.
-- [ ] **Sound** (`noise.l0`): a tune and four effects (jump, coin, hurt,
+- [x] **Sound** (`noise.l0`): a tune and four effects (jump, coin, hurt,
   end) made as samples, mixed by the game into one stream of `audio`'s, as
   a stream has no volume of its own, with as little queued as does not
   break up. No sound device is no failure.
-- [ ] **The app and its test**: the bundle, its icon, the launcher, and
+- [x] **The app and its test**: the bundle, its icon, its `level.txt`
+  and `art.txt`, the launcher, and
   `tests/scroller.sh`, which starts it, holds Right, sees the level move,
   jumps, and ends it with the desktop back.
 - [ ] **A Pi 5 at 1920×1080**: the whole level at every refresh by its own
   count; how many sprites fit before a stack is refused; and, filmed, the
   time from a key to the screen and to the speaker. Then at 4K, enlarged,
-  once 0090 has been seen there.
+  once 0090 has been seen there. Done of it: the whole level at every
+  refresh at 3840×2160, not enlarged, played by a scratch copy from the
+  keys of the rules' test. Left: a person playing it, at 1920×1080 and
+  enlarged at 4K, looking at the picture and hearing the sound, and the
+  filming.
 
 Not in it: more levels, a score kept, a gamepad, two players.
 
@@ -137,3 +142,25 @@ Not in it: more levels, a score kept, a gamepad, two players.
   The two unknowns, how many sprites fit and the time from a key to the
   screen and the speaker, are measured by the last step, and the scene's
   limit on sprites is worked out from the driver's numbers until then.
+- 2026-12-30: the level and the rules, on the host. The level is 160 tiles
+  of 64 pixels by 17, so two strips, with 7 foes and 22 coins; a search
+  found every coin can be reached, and keys that end it unhurt in 2,608
+  steps, 21.7 s, which a test plays. In 300 games of random keys the
+  player is never in the ground. Chosen here: a foe or a fall starts the
+  player again with the coins kept, and costs nothing else; a foe cannot
+  be jumped on; a jump let go early is lower.
+- 2026-12-30: the rest but the Pi 5 step. On QEMU at 1280×800, all of
+  each screen painted by the CPU: 55 screens a second with the keyboard
+  and no sound, the longest gap 26 ms; 39 a second with USB input and
+  sound. So nothing is painted by parts. The strips overlap by a screen,
+  one shown at a time, not two, for the line memory.
+- 2026-12-30: the sound broke up, 219 silences in 19 s of QEMU's
+  recording, as `audio`'s `drain` counted what is queued at the output's
+  rate and not the stream's. It counts at the stream's now, and with 70 ms
+  ahead a recording of 25 s has no silence once it starts.
+- 2026-12-30: on a Pi 5 of 2 GB on a 4K monitor, its system from before
+  0090's `enlarge`, a scratch copy that plays the rules' test's keys showed
+  1,358 screens in 22.6 s, 60.0 a second, the longest gap 19 ms, under two
+  refreshes, and no stack was refused: the level never has more sprites
+  than fit. The picture was not looked at by anyone, since a stack cannot
+  be captured, nor the sound listened to.

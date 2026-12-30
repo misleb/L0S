@@ -6,11 +6,11 @@
 # Terminal's program and icon and a manifest of its own, and checks, by
 # QEMU's screendump, that the launcher shows it once it is opened again:
 #
-#   1. the launcher opened: Terminal's icon in the tenth cell, the
-#      second of the second row, and none where Extra's will be
+#   1. the launcher opened: Terminal's icon in the eleventh cell, the
+#      third of the second row, and none where Extra's will be
 #   2. Esc closes it; Extra.app is installed from the shell
 #   3. Applications opens it again: another app, Extra, in the fourth
-#      cell, with Terminal's icon, and Terminal in the eleventh, the third
+#      cell, with Terminal's icon, and Terminal in the twelfth, the fourth
 #      of the second row
 #   4. a click on Extra starts it: run windows lists its window, titled
 #      /, its shell's folder, in front, and the top bar names the front
@@ -134,16 +134,16 @@ shows() {
 }
 
 # The geometry is launcher.sh's. The apps, About, Agent, Disks, Files,
-# Fonts, Installer, System Monitor, Settings, Slideshow, Terminal, To Do and
-# Widgets, are cells 136 wide, eight a row, (1280 - 2 * 48) / 136, from
+# Fonts, Installer, System Monitor, Scroller, Settings, Slideshow, Terminal,
+# To Do and Widgets, are cells 136 wide, eight a row, (1280 - 2 * 48) / 136, from
 # (1280 - 8 * 136) / 2 = 96, so the second cell starts at 232, its icon,
 # 48 square, 44 in, at 276, and its pixel 268, 138 is the page's;
-# Terminal, the tenth, second in the second row, a cell's 104 lower, at
-# 232 across and 200 down, has its icon at 276, 212, so 308, 242, 32 in
+# Terminal, the eleventh, third in the second row, a cell's 104 lower, at
+# 368 across and 200 down, has its icon at 412, 212, so 444, 242, 32 in
 # and 30 down, is on its screen, 241f31. Another app, the volume's
 # listing being sorted by name, About, Agent, Disks, Extra, Files, Fonts,
-# Installer, System Monitor, Settings, Slideshow, Terminal..., puts Terminal
-# third in the second row, at 368 across, its icon at 412, 212, so 444, 242 is
+# Installer, System Monitor, Scroller, Settings, Slideshow, Terminal..., puts
+# Terminal fourth in the second row, at 504 across, its icon at 548, 212, so 580, 242 is
 # on it. Extra's cell is 504 across, its icon, Terminal's, at 548, so
 # 580, 138 is on it; and 1030, 138, between Installer's icon, 956 to
 # 1004, and System Monitor's, 1092 to 1140, is the page's.
@@ -158,7 +158,7 @@ shows "closed, at the start" "40 16 0 0 0" "0 32 $desk"
 
 click 60 16
 shows "opened: Terminal's icon, and none at the second cell's edge" \
-  "0 32 $page" "308 242 $screen" "268 138 $page"
+  "0 32 $page" "444 242 $screen" "268 138 $page"
 
 monitor "sendkey esc"
 shows "Esc closed it" "40 16 0 0 0" "0 32 $desk"
@@ -172,8 +172,8 @@ typed "append /Applications/Extra.app/manifest icon icon.ppm"
 echo "ok - launcher-install: Extra.app installed from the shell"
 
 click 60 16
-shows "opened again: Extra's icon in the fourth cell, Terminal's in the eleventh" \
-  "0 32 $page" "580 138 $screen" "444 242 $screen" "1030 138 $page"
+shows "opened again: Extra's icon in the fourth cell, Terminal's in the twelfth" \
+  "0 32 $page" "580 138 $screen" "580 242 $screen" "1030 138 $page"
 
 click 572 150
 window

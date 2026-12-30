@@ -1,0 +1,128 @@
+; scroller_test.l0 -- tests of the side-scroller's player: how it uses a
+; display, what its keys do, when it asks a screen, what it counts, and
+; what it says.
+
+; ------------------------------------------------------------- fixtures
+
+; A game of a flat level about to be played at time 0, silent; and the
+; keys' codes.
+(def flat () Level
+  (match (level_read "@........>\n##########") ((Ok l) l) ((Err why) (Level 1 1 (bytes_from_list "0") (Tile 0 0) (nil Tile) (nil Tile) (Tile 0 0)))))
+(def art_none () Art
+  (let s (Sheet 0 0 (array_new 0 (bytes_from_list "")) (array_new 0 (nil Run)))
+    (Art s s s s s s ((MapEmpty (list int) Pic)))))
+(def fresh () Play (play_new (flat) (art_none) (Silent) 0))
+(def esc () int 1)
+(def space () int 57)
+
+; p with key code down, or up.
+(def down ((p Play) (code int)) Play (play_key p (KeyEvent code 1 0 0) 500))
+(def up ((p Play) (code int)) Play (play_key p (KeyEvent code 0 0 0) 500))
+
+; What p's keys are, as letters: left, right, jump, and tapped.
+(def keys_text ((p Play)) (list int)
+  (let k (.keys p)
+    (append (if (.left k) "l" "") (append (if (.right k) "r" "") (append (if (.jump k) "j" "") (if (.tapped p) "t" ""))))))
+
+; p's state: paused, over, or on.
+(def state_text ((p Play)) (list int) (if (is_some (.over p)) "over" (.paused p) "paused" "on"))
+
+; A screen that stacks, or paints.
+(def screen_with ((stack bool)) Screen
+  (Screen (NoCompositor "") 0 (NoDisplay "") 0 7 1920 1080 1 stack 16000000 (array_new 0 (canvas_new 1 1 0))))
+
+; ------------------------------------------------------------- the display
+
+; Stacked only where all three are listed; enlarged only at 2560 by 1440
+; or more; and painted, its refresh is not known.
+(def test_use () int
+  (let can (split_spaces "stack alpha stackdone enlarge")
+    (add (check_bool "1080" (eq (use_of 1920 1080 60000 can) (Use true 1 16666666)) true)
+         (add (check_bool "4K" (eq (use_of 3840 2160 59940 can) (Use true 2 16683350)) true)
+              (check_bool "no ticket" (eq (use_of 3840 2160 60000 (split_spaces "stack alpha enlarge")) (Use false 1 0)) true)))))
+
+; A layer goes to the display as large as its part, whole and unfiltered.
+(def test_stack_of () int
+  (check_bool "one" (eq (stack_of (cons (Shown 4 -10 20 64 64 128 0) (nil Shown)))
+                        (cons (StackedFine (Stacked 4 -10 20 64 64 4095 128 0 64 64) -1 -1 0 0) (nil StackedFine))) true))
+
+; ---------------------------------------------------------------- the keys
+
+; Held while down, both sets of keys; repeats change nothing.
+(def test_held () int
+  (let p (down (down (fresh) 106) (space))
+    (add (check_str "right and jump" (keys_text p) "rjt")
+         (add (check_str "let go" (keys_text (up (up p 106) (space))) "t")
+              (check_str "a repeat" (keys_text (play_key (fresh) (KeyEvent 30 2 0 0) 0)) "")))))
+
+; Esc pauses, and ends it from there; Space goes on, and is no jump.
+(def test_pause () int
+  (let p (down (fresh) (esc))
+    (add (check_str "Esc" (append (state_text p) (append " " (state_text (down p (esc))))) "paused over")
+         (check_str "Space" (append (state_text (down p (space))) (keys_text (down p (space)))) "on"))))
+
+; At the end Space begins again, and Esc ends it.
+(def test_end_keys () int
+  (let p (.game (fresh) (.taken (.done (game_new (flat)) true) 3))
+    (add (check_int "again" (.taken (.game (down p (space)))) 0)
+         (check_str "Esc" (state_text (down p (esc))) "over"))))
+
+; A jump pressed and let go between two screens is still made: 2 steps of
+; 1/120 s in 17 ms.
+(def test_tapped () int
+  (let (p (.game (fresh) (game_step (game_new (flat)) (Keys false false false)))
+        q (play_stepped (up (down p (space)) (space)) 17000000 0))
+    (add (check_int "jumped" (.jumps (.game q)) 1)
+         (add (check_int "steps" (.steps (.game q)) 3) (check_bool "once" (.tapped q) false)))))
+
+; Paused, no step is made.
+(def test_paused_still () int
+  (check_int "steps" (.steps (.game (play_stepped (.paused (fresh) true) 50000000 0))) 0))
+
+; ------------------------------------------------------------ the screens
+
+; Two stacks on their way are enough; painted, one, and its buffer must be
+; back: buffer 1 first, then 2.
+(def test_room () int
+  (let (s (screen_with true) q (screen_with false) p (fresh) one (.asked p 1) two (.asked p 2))
+    (add (check_bool "stacks" (and (play_room s one) (not (play_room s two))) true)
+         (add (check_bool "painted" (and (play_room q p) (not (play_room q one))) true)
+              (check_bool "its buffer" (and (play_room q (.held (.seen one 1) (cons 1 (nil int)))) (not (play_room q (.held (.seen one 1) (cons 2 (nil int)))))) true)))))
+
+; A first ticket of 41 is one screen on its way, as if 40 were seen.
+(def test_ticket () int
+  (let p (play_ticket (fresh) (StackAccepted 41 40))
+    (check_int "on its way" (sub (.asked p) (.seen p)) 1)))
+
+; What is told only counts if it is new and was asked.
+(def test_seen () int
+  (let p (.asked (.seen (fresh) 4) 6)
+    (add (check_int "one" (.screens (.count (play_seen p 5 100 0))) 1)
+         (check_int "old, or never asked" (add (.screens (.count (play_seen p 4 100 0))) (.screens (.count (play_seen p 7 100 0)))) 0))))
+
+; At 16 ms a refresh: the first, one 16 after, two in 32, and one after 50,
+; which missed two.
+(def test_count () int
+  (let (p 16000000
+        c (count_seen (count_seen (count_seen (count_seen (Count 0 -1 0 0 0 0 0) 1 100 p) 1 16000100 p) 2 48000100 p) 1 98000100 p))
+    (add (check_int "screens" (.screens c) 5)
+         (add (check_int "missed" (.missed c) 2) (check_int "longest" (.longest c) 50000000)))))
+
+; ---------------------------------------------------------------- the words
+
+; What it says of a play: 98 ms and 5 screens are 51 a second.
+(def test_count_line () int
+  (add (check_str "count" (count_line (Count 5 0 0 50000000 2 98000000 0) (.taken (fresh_game) 3) 16000000)
+         "5 screens in 0.0 s, 51.0 a second, the longest gap 50 ms, 2 refreshes missed, 0 without sprites; coins 3, jumps 0, hurts 0")
+       (add (check_str "no period" (count_line (Count 5 0 0 50000000 0 98000000 1) (fresh_game) 0)
+              "5 screens in 0.0 s, 51.0 a second, the longest gap 50 ms, 1 without sprites; coins 0, jumps 0, hurts 0")
+            (check_str "screen" (screen_line (screen_with true)) "1920 by 1080, by the display's layers"))))
+(def fresh_game () Game (game_new (flat)))
+
+; A bundle that is not there is said by its file.
+(def test_no_files () int
+  (match (scroller_files "nowhere") ((Ok f) (fail_because "files" "it read some")) ((Err why) (check_bool "named" (starts_with why "nowhere/level.txt: ") true))))
+
+; Under an operating system there is no compositor, and no bundle.
+(def test_no_compositor () int
+  (check_int "fails" (scroller) 1))

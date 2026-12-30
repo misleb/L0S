@@ -1,0 +1,137 @@
+; noise.l0 -- the side-scroller's sound (roadmap 0091): a tune, over and
+; over, and four effects, a jump, a coin, a hurt and the end, each made as
+; it is played, from whole numbers alone, and mixed into one stream of
+; 16-bit samples, one channel. Pure: who sends them is scroller.l0.
+
+; Samples a second.
+(def noise_rate () int 24000)
+
+; ----------------------------------------------------------------- waves
+
+; Two waves at phase p, in rate-ths of a turn, 0 up to noise_rate, from
+; -1000 to 1000: a triangle, soft, and a square, harsh.
+(def wave_triangle ((p int)) int
+  (let half (div (noise_rate) 2)
+    (sub 1000 (div (mul (abs_of (sub p half)) 2000) half))))
+(def wave_square ((p int)) int (if (lt p (div (noise_rate) 2)) 1000 -1000))
+
+; The phase t samples into a sound of f Hz; and into one that goes evenly
+; from f to g Hz over n samples.
+(def phase_of ((f int) (t int)) int (mod (mul f t) (noise_rate)))
+(def phase_swept ((f int) (g int) (n int) (t int)) int
+  (let turns (add (mul f t) (div (mul (mul (sub g f) t) t) (mul 2 n)))
+    (mod turns (noise_rate))))
+
+; Sample v, t samples into a sound of n: up from nothing over its first 64
+; and down evenly to nothing at its end, so that it does not click.
+(def shaped ((v int) (t int) (n int)) int
+  (div (mul (mul v (min t 64)) (sub n t)) (mul 64 n)))
+
+; --------------------------------------------------------------- the tune
+
+; A step of the tune, in samples, an eighth of a second; and its notes, in
+; Hz, a step each, 0 for none, over a bass of a note each four steps.
+(def tune_step () int 3000)
+(def tune_notes () (array int)
+  (hz_array "523 0 659 784 0 659 523 0 587 0 698 880 0 698 587 0 659 0 784 988 0 784 659 784 698 659 587 494 523 0 392 0 523 659 784 1047 0 784 659 0 698 880 1047 880 0 698 587 0 784 0 659 523 587 0 494 392 523 494 523 659 523 0 0 0"))
+(def bass_notes () (array int)
+  (hz_array "131 196 147 220 165 247 196 196 131 165 175 220 131 196 131 98"))
+
+; The numbers text says.
+(def hz_array ((text (list int))) (array int)
+  (match (word_numbers (split_spaces text)) ((Some ns) (array_from ns 0)) ((None) (array_new 1 0))))
+
+; The tunes as they are played: their notes, made once.
+(data Tune (Tune (high (array int)) (low (array int))))
+(def tune_new () Tune (Tune (tune_notes) (bass_notes)))
+
+; Sample t of the tune, which goes round.
+(def tune_at ((n Tune) (t int)) int
+  (add (note_at (.high n) (tune_step) 2600 t) (note_at (.low n) (mul 4 (tune_step)) 3000 t)))
+
+; Sample t of notes, each step samples long, as loud as loud.
+(def note_at ((notes (array int)) (step int) (loud int) (t int)) int
+  (let (i (mod (div t step) (array_len notes))
+        f (array_get notes i)
+        u (mod t step))
+    (if (eq f 0) 0 (div (mul (shaped (wave_triangle (phase_of f u)) u step) loud) 1000))))
+
+; ------------------------------------------------------------ the effects
+
+; The effects: a jump, a coin, a hurt, and the end.
+(data Effect (Jumped) (Coined) (Hurt) (Ended))
+
+; How many samples e is.
+(def effect_len ((e Effect)) int
+  (match e ((Jumped) 2880) ((Coined) 5760) ((Hurt) 7200) ((Ended) 21600)))
+
+; Sample t of e: a sweep up; two notes; a harsh sweep down; and four notes
+; up, the last held.
+(def effect_at ((e Effect) (t int)) int
+  (match e
+    ((Jumped) (mul 6 (shaped (wave_triangle (phase_swept 280 760 2880 t)) t 2880)))
+    ((Coined) (if (lt t 1440) (mul 5 (shaped (wave_triangle (phase_of 988 t)) t 1920))
+                  (mul 5 (shaped (wave_triangle (phase_of 1319 t)) (sub t 1440) 4320))))
+    ((Hurt) (mul 4 (shaped (wave_square (phase_swept 420 80 7200 t)) t 7200)))
+    ((Ended) (let (i (min 3 (div t 2880)) u (sub t (mul i 2880)))
+      (mul 7 (shaped (wave_triangle (phase_of (if (eq i 0) 523 (eq i 1) 659 (eq i 2) 784 1047) t)) u (if (eq i 3) 12960 2880)))))))
+
+; ------------------------------------------------------------- the mixing
+
+; An effect being played, and the sample it is at.
+(data Playing (Playing (effect Effect) (at int)))
+
+; What is being played: the tune, the sample it is at, and whether it is
+; on; and the effects, the last begun first.
+(data Noise (Noise (tune Tune) (at int) (on bool) (effects (list Playing))))
+(def noise_new () Noise (Noise (tune_new) 0 true (nil Playing)))
+
+; The most effects at once: the oldest past them is cut off.
+(def effects_most () int 3)
+
+; n with effect e begun.
+(def noise_with ((n Noise) (e Effect)) Noise
+  (.effects n (take (cons (Playing e 0) (.effects n)) (effects_most))))
+
+; n with what happened from game a to game b begun; the tune stops at the
+; end.
+(def noise_heard ((n Noise) (a Game) (b Game)) Noise
+  (let (n1 (if (gt (.jumps b) (.jumps a)) (noise_with n (Jumped)) n)
+        n2 (if (gt (.taken b) (.taken a)) (noise_with n1 (Coined)) n1)
+        n3 (if (gt (.hurts b) (.hurts a)) (noise_with n2 (Hurt)) n2))
+    (if (and (.done b) (not (.done a))) (.on (noise_with n3 (Ended)) false) n3)))
+
+; Whether n has nothing more to play.
+(def noise_quiet ((n Noise)) bool (and (not (.on n)) (is_empty (.effects n))))
+
+; The next k samples of n, two bytes each, and n past them.
+(data Mixed (Mixed (samples bytes) (noise Noise)))
+(def noise_mixed ((n Noise) (k int)) Mixed
+  (let b (bytes_from_list (rev (mixed_onto n 0 k (nil int))))
+    (Mixed b (.effects (.at n (if (.on n) (add (.at n) k) (.at n))) (played_on (.effects n) k)))))
+
+; Samples i up to k of n, onto the reversed bytes acc.
+(def mixed_onto ((n Noise) (i int) (k int) (acc (list int))) (list int)
+  (if (ge i k) acc
+      (let (v (effects_at (.effects n) i (if (.on n) (tune_at (.tune n) (add (.at n) i)) 0))
+            w (bit_and (max -32768 (min 32767 v)) 65535))
+        (mixed_onto n (add i 1) k (cons (div w 256) (cons (mod w 256) acc))))))
+
+; acc and the sample i further of each of es that lasts so long.
+(def effects_at ((es (list Playing)) (i int) (acc int)) int
+  (if (is_empty es) acc
+      (let (p (head es) t (add (.at p) i))
+        (effects_at (tail es) i (if (lt t (effect_len (.effect p))) (add acc (effect_at (.effect p) t)) acc)))))
+
+; es k samples on, without those over.
+(def played_on ((es (list Playing)) (k int)) (list Playing)
+  (if (is_empty es) es
+      (let (p (head es) t (add (.at p) k))
+        (if (ge t (effect_len (.effect p))) (played_on (tail es) k) (cons (.at p t) (played_on (tail es) k))))))
+
+; How many samples to add to queued so that the sound lasts until the next
+; screen's: 70 ms of it, or two of the last gaps between screens, gap ns,
+; if longer, up to 150 ms.
+(def noise_due ((queued int) (gap int)) int
+  (let ns (max 70000000 (min 150000000 (mul 2 gap)))
+    (max 0 (sub (div (mul (div ns 1000) (noise_rate)) 1000000) queued))))

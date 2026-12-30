@@ -1,0 +1,441 @@
+; scroller.l0 -- a side-scroller, a game over the whole screen (roadmap
+; 0091): a full-screen window of the compositor's (wm.l0), whose keys and
+; the display's notices come to one port. The game is rules.l0's, stepped
+; as the clock says, and what is on the screen scene.l0's.
+;
+; Where the display lists stack, alpha and stackdone, as the Pi 5's hvs
+; does, the pictures are drawn once into buffers, and each screen is asked
+; as a stack of parts of them: nothing is painted as it plays. Two are on
+; their way at a time, so that one is there at every refresh. Elsewhere, as
+; on QEMU, each screen is painted into one of two buffers, whichever the
+; display has given back, and shown by layers. The sound is noise.l0's, one
+; stream of the audio server's; with no server, or no output, it is silent.
+;
+; Left and Right, or A and D, run; Space, Up or W jumps; Esc pauses, and
+; then ends it, and Space goes on. It says at its end how many screens it
+; showed, and the longest wait between two.
+
+; Says why on the log: 1.
+(def complain ((why (list int))) int (fail_as "scroller" why))
+
+; Where its bundle is.
+(def scroller_dir () (list int) "/Applications/Scroller.app")
+
+; ------------------------------------------------------------- its files
+
+; What the bundle holds, read: the level and the pictures.
+(data Files (Files (level Level) (pics (Map (list int) Pic))))
+
+; dir's level.txt and art.txt, or why not, naming the file.
+(def scroller_files ((dir (list int))) (Result Files (list int))
+  (match (text_read (append dir "/level.txt"))
+    ((Err why) ((Err Files (list int)) why))
+    ((Ok lt)
+      (match (text_read (append dir "/art.txt"))
+        ((Err why) ((Err Files (list int)) why))
+        ((Ok at) (files_of dir (level_read lt) (art_read at)))))))
+(def files_of ((dir (list int)) (level (Result Level (list int))) (art (Result (Map (list int) Pic) (list int)))) (Result Files (list int))
+  (match level
+    ((Err why) ((Err Files (list int)) (append dir (append "/level.txt: " why))))
+    ((Ok l)
+      (match art
+        ((Err why) ((Err Files (list int)) (append dir (append "/art.txt: " why))))
+        ((Ok pics)
+          (let why (art_lacks pics)
+            (if (is_empty why) ((Ok Files (list int)) (Files l pics))
+                ((Err Files (list int)) (append dir (append "/art.txt: " why))))))))))
+
+; The text of the file at path, or why not, naming it.
+(def text_read ((path (list int))) (Result (list int) (list int))
+  (match (read_whole path)
+    ((Err why) ((Err (list int) (list int)) (append path (append ": " why))))
+    ((Ok b) ((Ok (list int) (list int)) (bytes_to_list b)))))
+
+; ------------------------------------------------------------- the screen
+
+; The screen: the compositor, its window's id, and the display there; the
+; port the notices come to, and who sends them; the view's size, and how
+; many of the screen's pixels each of its is, 1 or 2; whether the display
+; stacks; a refresh, in ns, 0 if not known; and the canvases painted as it
+; plays, two whole screens, or the panel alone of a stack.
+(data Screen
+  (Screen (c Compositor) (id int) (d Display) (note int) (pid int) (w int) (h int) (scale int) (stack bool) (period int) (canvases (array Canvas))))
+
+; How a display of a screen w by h is used, what it can do being can and
+; its refresh mhz thousandths of a Hz: whether as a stack, at what scale,
+; and its refresh in ns.
+(data Use (Use (stack bool) (scale int) (period int)))
+(def use_of ((w int) (h int) (mhz int) (can (list (list int)))) Use
+  (let stack (and (any_eq "stack" can) (and (any_eq "alpha" can) (any_eq "stackdone" can)))
+    (if (not stack) (Use false 1 0)
+        (Use true (if (and (any_eq "enlarge" can) (and (ge w 2560) (ge h 1440))) 2 1) (if (gt mhz 0) (div 1000000000000 mhz) 0)))))
+
+; d's use for a screen w by h.
+(def use_asked ((d Display) (w int) (h int)) Use
+  (match (display_abilities d)
+    ((None) (Use false 1 0))
+    ((Some a) (use_of w h (.mhz a) (.can a)))))
+
+; Buffer id of d made, w by h, its pixels with alpha if premult, and what
+; paints it, all of it clear; or why not.
+(def buffer_made ((d Display) (id int) (w int) (h int) (premult bool)) (Result Canvas (list int))
+  (let n (pages_for (mul (mul w h) 4))
+    (match (shm_region n "a picture")
+      ((NoShmRegion why) ((Err Canvas (list int)) why))
+      ((ShmRegion va q)
+        (match (shm_share_to va n (display_pid d) "the display")
+          ((Err why) ((Err Canvas (list int)) why))
+          ((Ok there)
+            (let why (if premult (display_premult_at d id w h w there n) (display_buffer_at d id w h w there n))
+              (if (is_empty why) ((Ok Canvas (list int)) (Canvas q w h 0)) ((Err Canvas (list int)) why)))))))))
+
+; Picture pic, w pixels of sheet s from x on, painted in a buffer of its
+; own, which is then given up here but for the display; empty, or why not.
+(def picture_given ((d Display) (pic int) (s Sheet) (x int) (w int)) (list int)
+  (match (buffer_made d pic w (.h s) true)
+    ((Err why) why)
+    ((Ok c)
+      (let (c2 (sheet_on c s x 0 0 0 w (.h s))
+            e (display_damage d pic (Rect 0 0 w (.h s)))
+            k (canvas_closed c2))
+        e))))
+
+; The region c is over closed: 0.
+(def canvas_closed ((c Canvas)) int
+  (match c ((Canvas fb w h top) (close_region fb)) ((ArrayCanvas px w h top) 0)))
+
+; Every picture of a given to d for a view w wide, the level in strips; and
+; the panel's canvas, or why not.
+(def pictures_given ((d Display) (a Art) (w int)) (Result Canvas (list int))
+  (let why (first_why (picture_given d (pic_sky) (.sky a) 0 w)
+             (first_why (picture_given d (pic_far) (.far a) 0 (.w (.far a)))
+               (first_why (picture_given d (pic_near) (.near a) 0 (.w (.near a)))
+                 (first_why (picture_given d (pic_sprites) (.sprites a) 0 (.w (.sprites a)))
+                   (strips_given d (.level a) w 0)))))
+    (if (is_empty why) (buffer_made d (pic_panel) (panel_w) (panel_h) false) ((Err Canvas (list int)) why))))
+(def first_why ((a (list int)) (b (list int))) (list int) (if (is_empty a) b a))
+
+; Strips i on of the level s, for a view w wide, given to d; empty, or why
+; not.
+(def strips_given ((d Display) (s Sheet) (w int) (i int)) (list int)
+  (if (ge i (strips_n (.w s) w)) ""
+      (let (x (mul i (strip_step w))
+            why (picture_given d (add (pic_strip) i) s x (min (strip_w) (sub (.w s) x))))
+        (if (is_empty why) (strips_given d s w (add i 1)) why))))
+
+; The two canvases whole screens w by h are painted on, buffers 1 and 2 of
+; d, or why not.
+(def canvases_made ((d Display) (w int) (h int)) (Result (array Canvas) (list int))
+  (match (buffer_made d 1 w h false)
+    ((Err why) ((Err (array Canvas) (list int)) why))
+    ((Ok a)
+      (match (buffer_made d 2 w h false)
+        ((Err why) ((Err (array Canvas) (list int)) why))
+        ((Ok b) ((Ok (array Canvas) (list int)) (array_set (array_new 2 a) 1 b)))))))
+
+; ------------------------------------------------------------- the sound
+
+; The sound: none; or the server, the buffer samples go through, the
+; stream, and what is playing.
+(data Sound (Silent) (Sound (a Audio) (b AudioBuf) (n int) (noise Noise)))
+
+; The sound begun, if there is an audio server now, with an output.
+(def sound_begun () Sound
+  (match (name_lookup "audio")
+    ((NotFound) (Silent))
+    ((Found port)
+      (let a (audio_open)
+        (match (audio_stream a (noise_rate) 1 0)
+          ((Err why) (sound_ended (append "silent: " why)))
+          ((Ok n)
+            (match (audio_buffer a 2)
+              ((NoAudioBuf why) (sound_ended (append "silent: " why)))
+              ((AudioBuf va pages there r) (Sound a (AudioBuf va pages there r) n (noise_new))))))))))
+
+; Said why, and no sound from now on.
+(def sound_ended ((why (list int))) Sound (let z (info_as "scroller" why) (Silent)))
+
+; s with what went on from game a to game b heard, and as much of it sent
+; as lasts to the next screen, the last gap between two being gap.
+(def sound_fed ((s Sound) (a Game) (b Game) (gap int)) Sound
+  (match s
+    ((Silent) s)
+    ((Sound au buf n noise)
+      (let now (noise_heard noise a b)
+        (if (noise_quiet now) (Sound au buf n now)
+            (match (audio_drain au n)
+              ((Err why) (sound_ended (append "no more sound: " why)))
+              ((Ok queued) (sound_sent au buf n (noise_mixed now (noise_due queued gap))))))))))
+
+; m's samples sent to stream n.
+(def sound_sent ((a Audio) (b AudioBuf) (n int) (m Mixed)) Sound
+  (match (if (eq (bytes_len (.samples m)) 0) ((Ok int (list int)) 0) (audio_write a b n (.samples m) 0 (bytes_len (.samples m)) 2))
+    ((Err why) (sound_ended (append "no more sound: " why)))
+    ((Ok k) (Sound a b n (.noise m)))))
+
+; Whether s has nothing more to play; and its stream closed: 0.
+(def sound_quiet ((s Sound)) bool (match s ((Silent) true) ((Sound a b n noise) (noise_quiet noise))))
+(def sound_closed ((s Sound)) int
+  (match s ((Silent) 0) ((Sound a b n noise) (let why (audio_close a n) 0))))
+
+; s with a new game's tune.
+(def sound_anew ((s Sound)) Sound (match s ((Silent) s) ((Sound a b n noise) (Sound a b n (noise_new)))))
+
+; ------------------------------------------------------------- the play
+
+; What is counted: the screens shown; when the first was and the last, -1
+; before it and after a pause; the last gap between two, and the longest;
+; the refreshes that showed nothing new; the time played, in ns; and the
+; screens shown without their sprites.
+(data Count (Count (screens int) (last int) (gap int) (longest int) (missed int) (ns int) (bare int)))
+
+; c after n more screens, seen at now, at a refresh of period ns.
+(def count_seen ((c Count) (n int) (now int) (period int)) Count
+  (let (gap (if (lt (.last c) 0) 0 (sub now (.last c)))
+        missed (if (eq period 0) 0 (max 0 (sub (div (add gap (div period 2)) period) n))))
+    (Count (add (.screens c) n) now gap (max (.longest c) gap) (add (.missed c) missed) (add (.ns c) gap) (.bare c))))
+
+; The game as it is played: the game; its pace, and the time its last
+; screen was for; the keys held, and whether jump was pressed since that
+; screen; whether it is paused, what the panel says, and whether the screen
+; at rest has been asked; why it is to end, if it is, "" for no fault; the
+; screens asked and seen; the buffers the display has not given back; what
+; is counted; the sheets; and the sound.
+(data Play
+  (Play (game Game) (pace Pace) (t int) (keys Keys) (tapped bool) (paused bool) (panel Panel) (rested bool)
+        (over (Option (list int))) (asked int) (seen int) (held (list int)) (count Count) (art Art) (sound Sound)))
+
+; Level l about to be played at now.
+(def play_new ((l Level) (art Art) (sound Sound) (now int)) Play
+  (Play (game_new l) (Pace now 0) now (Keys false false false) false false (NoPanel) false
+        ((None (list int))) 0 0 (nil int) (Count 0 -1 0 0 0 0 0) art sound))
+
+; Whether p's screen changes no more: paused, or ended and its last sound
+; over.
+(def play_resting ((p Play)) bool
+  (or (.paused p) (and (.done (.game p)) (sound_quiet (.sound p)))))
+
+; p going on at now, from a pause or a new game; the clock starts again,
+; and the key that did it is not a jump.
+(def play_on ((p Play) (now int)) Play
+  (let c (.last (.count p) -1)
+    (.count (.t (.pace (.rested (.paused (.tapped (.keys p (.jump (.keys p) false)) false) false) false) (Pace now 0)) now) c)))
+
+; What key code is to the game.
+(data Key (KeyLeft) (KeyRight) (KeyJump) (KeyBack) (KeyGo) (KeyOther))
+(def key_of ((code int)) Key
+  (if (or (eq code 105) (eq code 30)) (KeyLeft)
+      (or (eq code 106) (eq code 32)) (KeyRight)
+      (or (eq code 57) (or (eq code 103) (eq code 17))) (KeyJump)
+      (eq code 1) (KeyBack)
+      (eq code 28) (KeyGo)
+      (KeyOther)))
+
+; p after key event e at now.
+(def play_key ((p Play) (e KeyEvent) (now int)) Play
+  (if (eq (.value e) 2) p
+      (let down (eq (.value e) 1)
+        (match (key_of (.code e))
+          ((KeyLeft) (.keys p (.left (.keys p) down)))
+          ((KeyRight) (.keys p (.right (.keys p) down)))
+          ((KeyJump) (if (and down (play_waits p)) (play_go p now)
+                         (.tapped (.keys p (.jump (.keys p) down)) (or down (.tapped p)))))
+          ((KeyGo) (if (and down (play_waits p)) (play_go p now) p))
+          ((KeyBack) (if (not down) p (play_waits p) (.over p (Some "")) (.paused p true)))
+          ((KeyOther) p)))))
+
+; Whether p waits to be told to go on: paused, or at its end; and p told:
+; it goes on, or begins again.
+(def play_waits ((p Play)) bool (or (.paused p) (.done (.game p))))
+(def play_go ((p Play) (now int)) Play
+  (if (.paused p) (play_on p now)
+      (let (l (.level (.game p)) s (sound_anew (.sound p)))
+        (play_on (.sound (.game p (game_new l)) s) now))))
+
+; p after message m at now, on screen s: a key, or the window asked to
+; close; a screen seen; or a buffer given back.
+(def play_heard ((s Screen) (p Play) (m Message) (now int)) Play
+  (match m
+    ((RecvFailed) (.over p (Some "its port is gone")))
+    ((Message from b)
+      (if (not (eq from (.pid s))) p
+          (match (win_notice_of m)
+            ((WinNotice id at)
+              (if (is_close_notice_at m at) (.over p (Some ""))
+                  (match (key_event_at m at) ((None) p) ((Some e) (play_key p e now)))))
+            ((NoWinNotice)
+              (let (back (display_release_of m)
+                    n (if (.stack s) (display_stack_done_of m (l0s_pid)) (ge (display_frame_of m) 0) (.asked p) -1))
+                (if (ge back 0) (.held p (without_int (.held p) back)) (play_seen p n now (.period s))))))))))
+
+; p with the screens up to n seen at now, if any of them is new.
+(def play_seen ((p Play) (n int) (now int) (period int)) Play
+  (if (or (le n (.seen p)) (gt n (.asked p))) p
+      (let c (count_seen (.count p) (sub n (.seen p)) now period)
+        (.count (.seen p n) c))))
+
+; ns without n.
+(def without_int ((ns (list int)) (n int)) (list int)
+  (if (is_empty ns) ns (eq (head ns) n) (without_int (tail ns) n) (cons (head ns) (without_int (tail ns) n))))
+
+; Whether another screen may be asked: two at most on their way as stacks;
+; painted, one, and the buffer it would be painted in given back.
+(def play_room ((s Screen) (p Play)) bool
+  (let out (sub (.asked p) (.seen p))
+    (if (.stack s) (lt out 2) (and (eq out 0) (not (any_eq (next_buffer p) (.held p)))))))
+(def next_buffer ((p Play)) int (add 1 (mod (.asked p) 2)))
+
+; ------------------------------------------------------------ one screen
+
+; p stepped to the time its next screen is for, asked at now.
+(def play_stepped ((p Play) (now int) (period int)) Play
+  (if (play_waits p) (.t p now)
+      (let (t (screen_time (.t p) now period)
+            due (steps_due (.pace p) t)
+            k (.keys p)
+            g (game_steps (.game p) (if (.tapped p) (.jump k true) k) (.steps due)))
+        (.t (.pace (.tapped (.game p g) (and (.tapped p) (eq (.steps due) 0))) (.pace due)) t))))
+
+; What p's panel is to say.
+(def play_panel ((p Play)) Panel (if (.paused p) (PausedPanel) (.done (.game p)) (EndPanel) (NoPanel)))
+
+; p with its panel drawn, if what it says changed, and given to the display
+; where that stacks it.
+(def panel_drawn ((s Screen) (p Play)) Play
+  (let want (play_panel p)
+    (if (eq want (.panel p)) p
+        (let (a (art_panel (.art p) want (.game p))
+              z (if (and (.stack s) (not (eq want (NoPanel))))
+                    (let c (sheet_on (array_get (.canvases s) 0) (.panel a) 0 0 0 0 (panel_w) (panel_h))
+                      (display_damage (.d s) (pic_panel) (Rect 0 0 (panel_w) (panel_h)))) ""))
+          (.panel (.art p a) want)))))
+
+; p with its next screen asked at now, and its sound sent.
+(def play_shown ((s Screen) (p0 Play) (now int)) Play
+  (let (rest (play_resting p0)
+        g0 (.game p0)
+        p (panel_drawn s (play_stepped p0 now (.period s)))
+        ls (scene_of (.game p) (.w s) (.h s) (not (eq (.panel p) (NoPanel))))
+        p2 (if (.stack s) (play_stacked s p (if (eq (.scale s) 2) (scene_enlarged ls) ls)) (play_painted s p ls))
+        sound (if rest (.sound p2) (sound_fed (.sound p2) g0 (.game p2) (.gap (.count p2)))))
+    (.rested (.sound p2 sound) rest)))
+
+; ls painted in the next buffer, and that shown.
+(def play_painted ((s Screen) (p Play) (ls (list Shown))) Play
+  (let (id (next_buffer p)
+        c (scene_on (array_get (.canvases s) (sub id 1)) (.art p) (.w s) ls)
+        e (display_damage (.d s) id (Rect 0 0 (.w s) (.h s)))
+        why (first_why e (display_layers (.d s) (cons (Placed id 0 0 0) (nil Placed)))))
+    (if (is_empty why) (.held (.asked p (add (.asked p) 1)) (cons id (.held p)))
+        (.over p (Some (append "the display: " why))))))
+
+; ls asked as a stack; and if that is refused, without its sprites, which
+; is said the first time.
+(def play_stacked ((s Screen) (p Play) (ls (list Shown))) Play
+  (match (stack_asked s ls)
+    ((Ok k) (play_ticket p k))
+    ((Err why)
+      (match (stack_asked s (scene_without ls (pic_sprites)))
+        ((Err why2) (.over p (Some (append "the display: " why2))))
+        ((Ok k)
+          (let (z (if (eq (.bare (.count p)) 0) (info_as "scroller" (append "a screen without its sprites, " (append (digits (length ls)) (append " layers refused: " why)))) 0)
+                c (.count p))
+            (play_ticket (.count p (.bare c (add (.bare c) 1))) k)))))))
+
+; ls asked of the display as a numbered stack.
+(def stack_asked ((s Screen) (ls (list Shown))) (Result StackAccepted (list int))
+  (display_stack_numbered (.d s) (.note s) (stack_of ls) false))
+
+; p with the stack k accepted: the tickets go up by one but where another
+; program asked between, so the first is where counting starts.
+(def play_ticket ((p Play) (k StackAccepted)) Play
+  (.asked (if (eq (.asked p) (.seen p)) (.seen p (sub (.ticket k) 1)) p) (.ticket k)))
+
+; ls as a stack's layers, each whole and as large as its part.
+(def stack_of ((ls (list Shown))) (list StackedFine)
+  (if (is_empty ls) (nil StackedFine)
+      (let s (head ls)
+        (cons (StackedFine (Stacked (.pic s) (.x s) (.y s) (.w s) (.h s) 4095 (.sx s) (.sy s) (.w s) (.h s)) -1 -1 0 0) (stack_of (tail ls))))))
+
+; ------------------------------------------------------------- the loop
+
+; p played on s until it is over: the messages waiting heard, and then a
+; screen asked if there is room and it is not at rest, or the next message
+; waited for.
+(def play ((s Screen) (p0 Play)) Play
+  (let p (play_drained s p0)
+    (if (is_some (.over p)) p
+        (and (play_room s p) (not (and (.rested p) (play_resting p)))) (play s (play_shown s p (clock_ns)))
+        (let m (port_receive (.note s)) (play s (play_heard s p m (clock_ns)))))))
+(def is_some ((o (Option (list int)))) bool (match o ((None) false) ((Some x) true)))
+
+; p after every message waiting.
+(def play_drained ((s Screen) (p Play)) Play
+  (let m (port_try_receive (.note s))
+    (if (eq m (RecvFailed)) p (play_drained s (play_heard s p m (clock_ns))))))
+
+; ------------------------------------------------------------ the program
+
+; The game, from the desktop to its end.
+(def scroller () int
+  (match (scroller_files (scroller_dir))
+    ((Err why) (complain why))
+    ((Ok f)
+      (let (c (compositor_open) note (port_new))
+        (match c
+          ((NoCompositor why) (complain why))
+          ((Compositor port rp pid scale)
+            (match (window_fullscreen c note "Scroller")
+              ((WindowNotFull why) (complain why))
+              ((WindowFull id screen) (scroller_ended c id (scroller_on f c id note (display_at_port screen)))))))))))
+
+; Window id closed, and why said if there is one: the status.
+(def scroller_ended ((c Compositor) (id int) (why (list int))) int
+  (let e (window_close c id)
+    (if (not (is_empty why)) (complain why) (is_empty e) 0 (complain e))))
+
+; The game played on the screen d of window id: empty, or why not.
+(def scroller_on ((f Files) (c Compositor) (id int) (note int) (d Display)) (list int)
+  (match (display_info d)
+    ((NoInfo why) (append "the screen: " why))
+    ((Info d1 i)
+      (let (d2 (display_at_scale d1 1)
+            u (use_asked d2 (.w i) (.h i))
+            w (div (.w i) (.scale u))
+            h (div (.h i) (.scale u))
+            a (art_new (.pics f) (.level f) w h)
+            e (display_frames d2 note)
+            made (if (.stack u) (match (pictures_given d2 a w) ((Err why) ((Err (array Canvas) (list int)) why)) ((Ok p) ((Ok (array Canvas) (list int)) (array_new 1 p)))) (canvases_made d2 w h)))
+        (match made
+          ((Err why) (append "its pictures: " why))
+          ((Ok cs)
+            (if (is_empty e)
+                (scroller_played (Screen c id (display_at_scale d2 (.scale u)) note (display_pid d2) w h (.scale u) (.stack u) (.period u) cs) (.level f) a)
+                (append "the display's notices: " e))))))))
+
+; Level l played on s to its end, and how it went said: empty, or why it
+; ended if that was a fault.
+(def scroller_played ((s Screen) (l Level) (a Art)) (list int)
+  (let (z (info_as "scroller" (screen_line s))
+        sound (sound_begun)
+        p (play s (play_new l a sound (clock_ns)))
+        k (sound_closed (.sound p))
+        z2 (info_as "scroller" (count_line (.count p) (.game p) (.period s))))
+    (match (.over p) ((None) "") ((Some why) why))))
+
+; How s is shown on, in words.
+(def screen_line ((s Screen)) (list int)
+  (append (digits (.w s)) (append " by " (append (digits (.h s))
+    (append (if (eq (.scale s) 2) ", enlarged twice" "") (if (.stack s) ", by the display's layers" ", painted"))))))
+
+; What was counted, in words, the refreshes missed only where a refresh's
+; period, in ns, is known.
+(def count_line ((c Count) (g Game) (period int)) (list int)
+  (append (digits (.screens c)) (append " screens in " (append (tenths_text (div (.ns c) 100000000)) (append " s, "
+    (append (tenths_text (if (eq (.ns c) 0) 0 (div (mul (.screens c) 10000000000) (.ns c)))) (append " a second, the longest gap "
+      (append (digits (div (.longest c) 1000000)) (append " ms, " (append (if (eq period 0) "" (append (digits (.missed c)) " refreshes missed, "))
+        (append (digits (.bare c)) (append " without sprites; coins " (append (digits (.taken g)) (append ", jumps " (append (digits (.jumps g))
+          (append ", hurts " (append (digits (.hurts g)) (if (.done g) ", ended" ""))))))))))))))))))
+
+; n tenths as a number with one decimal.
+(def tenths_text ((n int)) (list int) (append (digits (div n 10)) (append "." (digits (mod n 10)))))

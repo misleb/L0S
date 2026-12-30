@@ -55,6 +55,7 @@ summary A terminal in a window, with its own shell
 | `Slideshow.app` | `slideshow` | Slideshow |
 | `ToDo.app` | `todo` | To Do |
 | `Settings.app` | `settings` | Settings |
+| `Scroller.app` | `scroller` | Scroller; its level and pictures, `level.txt` and `art.txt`, are in the bundle too |
 | `Calc.app` | `calc` | Calculator, in a release's system only, not the initramfs (the Makefile's `RELEASE_APPS`) |
 
 A bundle's name is one word, as the shell and the inittab split at

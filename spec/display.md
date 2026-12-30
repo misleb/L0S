@@ -684,9 +684,14 @@ and the matrix's factors are worked out here.
 ## Limits
 
 - **Only `hvs` places, fades and scales**, on D0 alone: `virtio-gpu` lists
-  none of the abilities. One
-  program, `showoff`, asks for them, and without them cuts from slide to
-  slide ([slideshow.md](slideshow.md#limits)).
+  none of the abilities. Two
+  programs ask for them: `showoff`, which without them cuts from slide to
+  slide ([slideshow.md](slideshow.md#limits)), and the game `scroller`
+  ([programs.md](programs.md)), which without them paints its screens.
+- **Many small layers have run in one game**: `scroller`'s level at
+  3840×2160, a stack of the sky, the hills, the level's strip and up to 20
+  sprites of one buffer, was shown at every refresh for 22.6 s, none
+  refused, its picture seen by no one. `enlarge` was not in that `hvs`.
 - **`hvs` has run the desktop on one Pi 5**, a D0, at 1920×1080 and
   3840×2160, for some minutes each: five windows dragged and
   resized by hand for about a minute at each size, and moved by a program

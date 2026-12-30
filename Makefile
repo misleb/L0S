@@ -490,6 +490,9 @@ LIBS_open       := $(RECT) $(WMLIB)
 LIBS_widgets    := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
 LIBS_todo       := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
 LIBS_slideshow  := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(PATHS)
+LIBS_scroller   := $(RENDER) $(WMLIB) $(DISPLAY) $(AUDIOLIB)
+# Its preview alone needs the toolkit, which paints previews.
+PREVIEW_LIBS_scroller := $(UI_CORE)
 LIBS_settings   := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(PATHS) $(STARTUP_SVCS)
 LIBS_calc       := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW)
 LIBS_chat       := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(AGENTLIB) $(SPEECHLIB) $(PATHS) $(PNGREAD)
@@ -513,7 +516,8 @@ LIBS_files      := $(RENDER) $(WMLIB) $(UI_CORE) $(UI_WINDOW) $(PATHS) $(APPLIB)
 # directory user/apps/NAME/APP.app, holding its manifest and its icon:
 # icon.svg, the app's own GNOME icon, or icon.draw, drawing commands,
 # which tools/mkicon draws as its icon.ppm. BUNDLE_NAME is the bundle's
-# name, and ICON_NAME its icon's source.
+# name, and ICON_NAME its icon's source; any NAME.txt beside them is the
+# app's own, and goes in its bundle as it is.
 BIN      := $(notdir $(wildcard user/bin/*))
 SBIN     := $(notdir $(wildcard user/sbin/*))
 APPS     := $(notdir $(wildcard user/apps/*))
@@ -609,7 +613,7 @@ l0_test = $(eval $(call L0_TEST,$(1)))
 
 $(call l0_check,$(KERNEL) kernel/main.l0)
 $(foreach p,$(PROGRAMS),$(call l0_check,$(ULIB) $(LIBS_$(p)) $(SRCS_$(p)) $(DIR_$(p))/main.l0))
-$(foreach p,$(PREVIEW_APPS),$(call l0_check,$(ULIB) $(LIBS_$(p)) $(SRCS_$(p)) $(UI_PREVIEW) $(DIR_$(p))/preview.l0))
+$(foreach p,$(PREVIEW_APPS),$(call l0_check,$(ULIB) $(LIBS_$(p)) $(PREVIEW_LIBS_$(p)) $(SRCS_$(p)) $(UI_PREVIEW) $(DIR_$(p))/preview.l0))
 $(call l0_check,$(L0SDOC) tools/l0sdoc/main.l0)
 $(call l0_check,$(MKFS) tools/mkfs/main.l0)
 $(call l0_check,$(MKEEPROM) tools/mkeeprom/main.l0)
@@ -997,7 +1001,7 @@ preview: $(STRIKES) $(ICON_FACE)
 	@if [ -z "$(APP)" ] || [ ! -f "user/apps/$(APP)/preview.l0" ]; then \
 	  echo "make preview APP=NAME, NAME an app with a preview.l0: $(PREVIEW_APPS)"; exit 2; fi
 	@mkdir -p $(PREVIEW_DIR)
-	@$(L0) build $(ULIB) $(LIBS_$(APP)) $(SRCS_$(APP)) $(UI_PREVIEW) user/apps/$(APP)/preview.l0 -o $(PREVIEW_DIR)/preview
+	@$(L0) build $(ULIB) $(LIBS_$(APP)) $(PREVIEW_LIBS_$(APP)) $(SRCS_$(APP)) $(UI_PREVIEW) user/apps/$(APP)/preview.l0 -o $(PREVIEW_DIR)/preview
 	@$(PREVIEW_DIR)/preview $(PREVIEW_DIR) $(BUILD)
 
 $(BUILD)/test/user/lib/ui/preview_test.l0.ok: $(STRIKES) $(ICON_FACE)
@@ -1039,6 +1043,7 @@ define STAGE_APP
 mkdir -p $(2)/Applications/$(BUNDLE_$(1)) && \
 install -m 755 $(BUILD)/bin/$(1).img $(2)/Applications/$(BUNDLE_$(1))/$(1) && \
 install -m 644 $(DIR_$(1))/$(BUNDLE_$(1))/manifest $(2)/Applications/$(BUNDLE_$(1))/manifest && \
+$(foreach f,$(wildcard $(DIR_$(1))/$(BUNDLE_$(1))/*.txt),install -m 644 $(f) $(2)/Applications/$(BUNDLE_$(1))/$(notdir $(f)) &&) \
 install -m 644 $(BUILD)/icons/$(1).ppm $(2)/Applications/$(BUNDLE_$(1))/icon.ppm && \
 install -m 644 $(BUILD)/icons/$(1)2x.ppm $(2)/Applications/$(BUNDLE_$(1))/icon2x.ppm && \
 $(if $(filter %.svg,$(ICON_$(1))),install -m 644 $(BUILD)/icons/$(1).face $(2)/Applications/$(BUNDLE_$(1))/icon.face,install -m 644 $(ICON_$(1)) $(2)/Applications/$(BUNDLE_$(1))/icon.draw)
@@ -1339,7 +1344,7 @@ showoff-initramfs: images root
 # is built first, as the tests that make disks would each build it, and
 # the chime, which usbaudio's cases play. The screen tests are listed
 # longest first, so the last to start are short.
-SCREEN_TESTS := vt files launch slideshow fullscreen responsive disks-create resize status-menu screenshot procmon disks launcher launcher-install \
+SCREEN_TESTS := vt files launch slideshow fullscreen scroller responsive disks-create resize status-menu screenshot procmon disks launcher launcher-install \
                 installer agent showoff sdhci fontview partitions big-volume usb fat hidpi widgets keyboard gpu-screen todo
 
 e2e: images root initramfs screen-initramfs screenshot-initramfs usb-initramfs vt-initramfs disks-initramfs launcher-install-initramfs installer-initramfs agent-screen-initramfs showoff-initramfs $(BUILD)/showoff.img $(BUILD)/mkfs $(CHIME) $(PROXY_VENV)/.installed

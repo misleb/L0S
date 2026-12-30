@@ -52,7 +52,7 @@ move independently, so several can be active at once.
 | [0087](0087-ssh-server.md) An SSH server: a shell on the board from another machine | Network | active | 6/7 | 0071's libraries (met) | network.md, programs.md, pi5.md, testing.md |
 | [0088](0088-shows-over-the-network.md) Shows sent to a Pi 5 over the network | Pi 5 | active | 1/5 | 0087 (its server is in) | slideshow.md, network.md, programs.md, pi5.md, testing.md |
 | [0090](0090-hvs-scales-packed-pixels.md) The HVS scales packed pixels, and a 1080p show plays at 4K | Display | active | 4/5 | 0079 (met) | display.md, slideshow.md, programs.md, testing.md |
-| [0091](0091-side-scroller.md) A side-scroller, a small demo game | Display | ready | 0/9 | 0079 (met) | programs.md, boot.md, display.md, testing.md |
+| [0091](0091-side-scroller.md) A side-scroller, a small demo game | Display | active | 8/9 | 0079 (met) | programs.md, boot.md, display.md, testing.md |
 | [0092](0092-key-releases-not-lost.md) No key release is lost between the keyboard and a program | Desktop | idea | – | 0076 (met) | devices.md, desktop.md, sound.md |
 
 ## Ready
@@ -125,8 +125,9 @@ which can be done now.
 [0090](0090-hvs-scales-packed-pixels.md), packed pixels scaled, is
 active: `hvs` enlarges every kind of buffer and `showoff` plays a 1080p
 show at 4K by it, on the host's bench alone; a Pi 5 at 3840×2160 is next.
-[0091](0091-side-scroller.md), a side-scroller, is ready: first its level
-and its rules, on the host.
+[0091](0091-side-scroller.md), a side-scroller, is active: it plays on
+QEMU and, by the display's layers, on a Pi 5; what is left is a person
+playing it on the Pi 5, at 1920×1080 and enlarged at 4K, and filming it.
 Every other goal left is an `idea`, without steps. On the display,
 [0050](0050-hvs-crowded-lines.md) (crowded lines and the whole-screen
 flash at 4K) follows from 0038's runs.
