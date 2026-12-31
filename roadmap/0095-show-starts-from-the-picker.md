@@ -1,6 +1,6 @@
 # 0095: A show starts from the slideshows screen, not from black
 
-Track: Display · Status: active · Needs: 0074 (met) · Spec: slideshow.md
+Track: Display · Status: done · Needs: 0074 (met) · Spec: slideshow.md
 
 ## Why
 
@@ -48,9 +48,9 @@ So what was seen is not yet known.
 - [x] **The message**, drawn once as the menu's text is, over the chosen
   show's picture from 250 ms on.
 - [x] **Leaving early**: Esc, a refused show and a show with no slide left.
-- [ ] **The first second**: the times of a first slide's first stacks said,
+- [x] **The first second**: the times of a first slide's first stacks said,
   and the stutter found or ruled out.
-- [ ] The Pi 5.
+- [x] The Pi 5.
 
 ## Spec changes
 
@@ -68,3 +68,12 @@ photograph is kept.
 - 2026-12-31: by a review, no page is opened while many replies nobody wants
   are to come, the serial line is asked again after a show that cannot be
   opened, and the message goes at once when Esc leaves for a page not read.
+- 2026-12-31: done, on the Pi 5 at 3840×2160: ten shows begun from the
+  screen, by a person who saw no black and no stutter. Six had their first
+  photograph read in time, and four said `loading` first; every buffer was
+  given back after each. In the first second of the zooms the second stack
+  was asked 18 to 31 ms after the first and the rest 17 ms apart, and the
+  longest gap between frames shown was 22 ms, but for one frame missed as a
+  slide ended. So the stutter seen before was not seen again, nor its cause
+  found. Esc while `Loading` was up was not tried there: host tests alone
+  cover it.

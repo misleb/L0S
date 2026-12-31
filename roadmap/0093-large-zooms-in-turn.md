@@ -65,3 +65,7 @@ refused later in a slide still ends the show.
 - 2026-12-31: by a review, a first stack refused with the last frame of the
   clip before in it is asked for again without at once: refused twice, it
   ended the show.
+- 2026-12-31: on the Pi 5 at 3840×2160 the show played all six slides, the
+  third among them, and began again: 93 s, 5,611 frames, no screen refused
+  and every buffer given back. It was left 3 s into its second round, so
+  the last step, twice round, is still to do.
