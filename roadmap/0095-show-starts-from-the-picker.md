@@ -72,7 +72,7 @@ photograph is kept.
   screen, by a person who saw no black and no stutter. Six had their first
   photograph read in time, and four said `loading` first; every buffer was
   given back after each. In the first second of the zooms the second stack
-  was asked 18 to 31 ms after the first and the rest 17 ms apart, and the
+  was asked with the first, the third 18 to 31 ms after, and the rest 17 ms apart, and the
   longest gap between frames shown was 22 ms, but for one frame missed as a
   slide ended. So the stutter seen before was not seen again, nor its cause
   found. Esc while `Loading` was up was not tried there: host tests alone

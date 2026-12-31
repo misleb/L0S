@@ -37,9 +37,9 @@
     ((PanBy x0 y0 x1 y1 ms fine)
       (let (mx (mul 100 (max 0 (sub pw w))) my (mul 100 (max 0 (sub ph h))))
         (PanBy (min x0 mx) (min y0 my) (min x1 mx) (min y1 my) ms fine)))
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way)
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way)
       (let z (ZoomBy (edge_clamp x0 pw) (edge_clamp y0 ph) (edge_clamp r0 pw) (edge_clamp b0 ph)
-                     (edge_clamp x1 pw) (edge_clamp y1 ph) (edge_clamp r1 pw) (edge_clamp b1 ph) ms way)
+                     (edge_clamp x1 pw) (edge_clamp y1 ph) (edge_clamp r1 pw) (edge_clamp b1 ph) ms steady way)
         (zoom_way z w h)))
     ((ZoomHeld x y r b way)
       (ZoomHeld (max 0 (min x (mul 64 pw))) (max 0 (min y (mul 64 ph))) (max 0 (min r (mul 64 pw))) (max 0 (min b (mul 64 ph))) way))
@@ -51,11 +51,11 @@
 ; by whole pixels filtered only if any rounded frame is scaled.
 (def zoom_way ((p Pan) (w int) (h int)) Pan
   (match p
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way)
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way)
       (match way
         ((ZoomPixels) p)
-        ((ZoomParts) (if (is_empty (zoom_scan p w h 0)) p (zoom_way (ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms (ZoomFiltered)) w h)))
-        ((ZoomFiltered) (if (zoom_has_scaled p w h) p (ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms (ZoomPixels))))))
+        ((ZoomParts) (if (is_empty (zoom_scan p w h 0)) p (zoom_way (ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady (ZoomFiltered)) w h)))
+        ((ZoomFiltered) (if (zoom_has_scaled p w h) p (ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady (ZoomPixels))))))
     ((PanNone) p)
     ((PanBy x0 y0 x1 y1 ms fine) p)
     ((PanHeld x y fine) p)
@@ -69,7 +69,7 @@
     ((PanNone) p)
     ((PanBy x0 y0 x1 y1 ms f) (PanBy x0 y0 x1 y1 ms fine))
     ((PanHeld x y f) (PanHeld x y fine))
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms u) (ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms (zoom_way_for fine parts)))
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady u) (ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady (zoom_way_for fine parts)))
     ((ZoomHeld x y r b u) (ZoomHeld x y r b (zoom_way_for fine parts)))))
 
 ; How a zoom goes on a display that filters, if fine, and takes parts of
@@ -90,13 +90,42 @@
 (def pan_place ((a int) (b int) (k int) (n int) (fine bool)) int
   (if fine (pan_nearest a b k n 64) (mul 64 (pan_pixel a b k n))))
 
+; A steady zoom changes its part's size by the same ratio each frame. How
+; far its edges are along their ways, of steady_all, once its width has gone
+; k into n of the time from w0 to w1: with r = w1 / w0 the width is then w0
+; times r to the k / n, which is (r^(k/n) - 1) / (r - 1) of the way. All four
+; edges go that far, so the part keeps its shape and its middle a straight
+; line. One that keeps its width goes evenly.
+(def steady_all () int 1073741824)
+(def steady_part ((w0 int) (w1 int) (k int) (n int)) int
+  (let (t (max 0 (min k n)) l (ratio_log w0 w1))
+    (if (or (le (min w0 w1) 0) (eq w0 w1)) (div (mul (steady_all) t) n)
+        (float_to_int (float_add 0.5 (float_mul (float_from_int (steady_all))
+          (float_div (grown (float_div (float_mul l (float_from_int t)) (float_from_int n))) (grown l))))))))
+
+; The natural logarithm of w1 / w0, both more than 0 and neither over some 3
+; times the other: twice the sum of z^i / i for odd i, z = (w1 - w0) / (w1 +
+; w0). At a half, z^41 / 41 is 1e-14.
+(def ratio_log ((w0 int) (w1 int)) float
+  (let z (float_div (float_from_int (sub w1 w0)) (float_from_int (add w1 w0)))
+    (float_mul 2.0 (log_terms (float_mul z z) z 1 0.0))))
+(def log_terms ((zz float) (zi float) (i int) (acc float)) float
+  (if (gt i 41) acc (log_terms zz (float_mul zi zz) (add i 2) (float_add acc (float_div zi (float_from_int i))))))
+
+; e to the x, less 1, x within 1.1 of 0: the sum of x^i / i! from i = 1.
+(def grown ((x float)) float (grown_terms x x 1 0.0))
+(def grown_terms ((x float) (xi float) (i int) (acc float)) float
+  (if (gt i 22) acc (grown_terms x (float_div (float_mul xi x) (float_from_int (add i 1))) (add i 1) (float_add acc xi))))
+
 ; Pan p stopped where it is k thirds of a ms in. A zoom's four edges are
 ; each rounded once, to a 64th or a whole pixel.
-(def pan_at ((p Pan) (k int)) Pan
+(def pan_at ((p Pan) (k0 int)) Pan
   (match p
-    ((PanBy x0 y0 x1 y1 ms fine) (PanHeld (pan_place x0 x1 k (mul 3 ms) fine) (pan_place y0 y1 k (mul 3 ms) fine) fine))
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way)
-      (let (n (mul 3 ms) parts (eq way (ZoomParts)))
+    ((PanBy x0 y0 x1 y1 ms fine) (PanHeld (pan_place x0 x1 k0 (mul 3 ms) fine) (pan_place y0 y1 k0 (mul 3 ms) fine) fine))
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way)
+      (let (parts (eq way (ZoomParts))
+            n (if steady (steady_all) (mul 3 ms))
+            k (if steady (steady_part (sub r0 x0) (sub r1 x1) k0 (mul 3 ms)) k0))
         (ZoomHeld (pan_place x0 x1 k n parts) (pan_place y0 y1 k n parts) (pan_place r0 r1 k n parts) (pan_place b0 b1 k n parts) way)))
     ((PanNone) p)
     ((PanHeld x y fine) p)
@@ -110,28 +139,28 @@
     ((PanHeld x y fine) x)
     ((PanBy x0 y0 x1 y1 ms fine) (pan_place x0 x1 0 1 fine))
     ((ZoomHeld x y r b way) x)
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way) (pan_x (pan_at p 0)))))
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way) (pan_x (pan_at p 0)))))
 (def pan_y ((p Pan)) int
   (match p
     ((PanNone) 0)
     ((PanHeld x y fine) y)
     ((PanBy x0 y0 x1 y1 ms fine) (pan_place y0 y1 0 1 fine))
     ((ZoomHeld x y r b way) y)
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way) (pan_y (pan_at p 0)))))
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way) (pan_y (pan_at p 0)))))
 
 ; The zoom's part, in 64ths of a pixel: its width, and its height. 0 when
 ; the part is as large as the place it is shown at.
 (def pan_sw ((p Pan)) int
   (match p
     ((ZoomHeld x y r b way) (sub r x))
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way) (pan_sw (pan_at p 0)))
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way) (pan_sw (pan_at p 0)))
     ((PanNone) 0)
     ((PanBy x0 y0 x1 y1 ms fine) 0)
     ((PanHeld x y fine) 0)))
 (def pan_sh ((p Pan)) int
   (match p
     ((ZoomHeld x y r b way) (sub b y))
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way) (pan_sh (pan_at p 0)))
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way) (pan_sh (pan_at p 0)))
     ((PanNone) 0)
     ((PanBy x0 y0 x1 y1 ms fine) 0)
     ((PanHeld x y fine) 0)))
@@ -143,13 +172,13 @@
     ((PanNone) false)
     ((PanHeld x y fine) fine)
     ((PanBy x0 y0 x1 y1 ms fine) fine)
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way) (eq way (ZoomParts)))
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way) (eq way (ZoomParts)))
     ((ZoomHeld x y r b way) (eq way (ZoomParts)))))
 
 ; Whether p is a zoom by whole pixels whose 1:1 frame is asked filtered.
 (def zoom_unity ((p Pan)) bool
   (match p
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way) (eq way (ZoomFiltered)))
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way) (eq way (ZoomFiltered)))
     ((ZoomHeld x y r b way) (eq way (ZoomFiltered)))
     ((PanNone) false)
     ((PanBy x0 y0 x1 y1 ms fine) false)
@@ -160,7 +189,7 @@
 ; the screen can still have a frame between them that does not.
 (def zoom_has_scaled ((p Pan) (w int) (h int)) bool
   (match p
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way) (zoom_scaled_from p w h 0))
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way) (zoom_scaled_from p w h 0))
     ((ZoomHeld x y r b way) (not (zoom_sized p w h)))
     ((PanNone) false)
     ((PanBy x0 y0 x1 y1 ms fine) false)
@@ -170,7 +199,7 @@
 ; w by h. k and the pan's time are thirds of a ms.
 (def zoom_scaled_from ((p Pan) (w int) (h int) (k int)) bool
   (match p
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way)
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way)
       (let n (mul 3 ms)
         (if (not (zoom_sized (pan_at p k) w h)) true
             (ge k n) false
@@ -187,7 +216,7 @@
 ; Whether p zooms.
 (def pan_zooms ((p Pan)) bool
   (match p
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way) true)
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way) true)
     ((ZoomHeld x y r b way) true)
     ((PanNone) false)
     ((PanBy x0 y0 x1 y1 ms fine) false)
@@ -200,7 +229,7 @@
     ((PanHeld x y fine) 0)
     ((PanBy x0 y0 x1 y1 ms fine) (mul ms 1000000))
     ((ZoomHeld x y r b way) 0)
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way) (mul ms 1000000))))
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way) (mul ms 1000000))))
 
 ; Whether showing src pixels across dst is a ratio the display serves:
 ; dst/src at least 2/3 and at most 2.
@@ -216,7 +245,7 @@
 ; a frame apart.
 (def zoom_scan ((p Pan) (w int) (h int) (k int)) (list int)
   (match p
-    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms way)
+    ((ZoomBy x0 y0 r0 b0 x1 y1 r1 b1 ms steady way)
       (let (n (mul 3 ms) held (pan_at p k))
         (match held
           ((ZoomHeld x y r b u)
@@ -226,7 +255,7 @@
           ((PanNone) "")
           ((PanBy a b c d t fine) "")
           ((PanHeld a b fine) "")
-          ((ZoomBy a b c d e f g i t u) ""))))
+          ((ZoomBy a b c d e f g i t steady u) ""))))
     ((PanNone) "")
     ((PanBy x0 y0 x1 y1 ms fine) "")
     ((PanHeld x y fine) "")
