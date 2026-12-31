@@ -74,7 +74,7 @@ and each item:
 | `durationMs` | how long it is shown; 0, until a key |
 | `transition` | `{"kind": "cut"}`; `{"kind": "fade", "durationMs": MS}`; or `{"kind": "push", "durationMs": MS, "direction": D, "easing": "smooth"}`, D `left`, `right`, `up` or `down`; MS at most 10,000 |
 | `caption` | `{"image": ASSET, "x": X, "y": Y}`: an image with its text drawn in it, and where on the screen its top left goes, off the edge if it says so |
-| `panSource` | `{"image": ASSET, "from": VIEW, "to": VIEW, "durationMs": MS, "easing": "linear"}`: a larger photograph, and the part of it on the screen as the slide begins and once MS have gone, a VIEW being `x`, `y`, `width` and `height` in its pixels with at most two decimals. Views the size of the screen pan; others zoom |
+| `panSource` | `{"image": ASSET, "from": VIEW, "to": VIEW, "durationMs": MS, "easing": E}`: a larger photograph, and the part of it on the screen as the slide begins and once MS have gone, a VIEW being `x`, `y`, `width` and `height` in its pixels with at most two decimals. Views the size of the screen pan; others zoom. E is `linear`, the view's edges going evenly, or `steady`, its size changing by the same ratio each frame |
 | `kind` | `"video"` for an item that may have a clip; nothing else is asked of it |
 | `clip` | a video's clip, [below](#clips) |
 
@@ -210,6 +210,12 @@ a zoom:
   screen's shape, or the picture is stretched, and keep it inside the
   photograph, or it is cut to it. The photograph takes at most 40 MiB, its
   rows rounded up to 32 bytes: 5760 by 4072 fits.
+- **A zoom longer than one photograph has room for** is several slides cut
+  to in turn, each with a photograph of its own, cut from the one large
+  picture at its own scale. Give each `steady`, the same `durationMs` as
+  its slide, a `to` that is the next one's `from` in the picture, and the
+  same ratio between the two, and it goes in as one. A player from before
+  `steady` shows each such slide still.
 - **A grid's pages** are pictures of the screen's size with every tile
   drawn, and any title: the player adds only the gold box. Tiles go in the
   order of `shows`, row by row, and there are exactly as many pages as they
@@ -227,7 +233,7 @@ said on the `PLAYER ` lines, with why. A `transition`, `caption` or
 `panSource` whose JSON is wrong is only left out, with no line. So check
 these before writing:
 
-- a push has `"easing": "smooth"`, a `panSource` `"easing": "linear"`;
+- a push has `"easing": "smooth"`, a `panSource` `"easing": "linear"` or `"steady"`;
 - whole numbers are written so, `800` and not `800.0`, everywhere but in a
   VIEW; there, at most two decimals, no exponent and nothing below 0, so
   round what was computed;
@@ -282,6 +288,15 @@ that, the reading is given up. A show whose first photograph is not ready
 meanwhile goes back to the page, as does a show that cannot be opened, or
 none of whose slides can be shown, and `show refused: WHY` is said.
 
+A slide cut to, with no clip, from one whose pan or zoom goes on to the
+end of its time is joined to it: its first frame is shown where the next
+of that would be, and it is as far into its own pan as that is past the
+time, so a zoom goes on from one photograph to the next. So it is only if
+its photograph has been read by then, and where the display serves
+`stackdone`. A caption that is up stays up across the join if both slides
+have it in the same place. Any other slide is asked for once the time of
+the one before is up, two or three frames after it.
+
 Three photographs' buffers and three captions' are made once, 40 MiB and 2
 MB each, and shared with the driver: the slide on the screen, the one just
 left, which the driver may still be reading, and the next, read ahead.
@@ -323,6 +338,9 @@ those missed, reckoned at 60 a second, and
   second, asked and shown apart:` and, for each screen of its first slide's
   first second, how long after the one before it was asked and how much
   further into the slide it is, in tenths of a ms, as `167/167`;
+- `slide: K of N, FILE, for MS ms, joined, MS ms after the frame before` for
+  a slide joined to the one before. Lines wait while slides are joined, as a
+  pan would wait for the serial line, and past 4,000 characters are left out;
 - `clip: K of N, FILE, begun MS ms into its slide`, and after it how many
   of its frames were shown, how many had no picture, and the longest time
   between two refreshes told; and `clip left out:`, with why;
