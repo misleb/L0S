@@ -14,18 +14,25 @@
 ; A page being read, as a slide's photograph is.
 (data Read (Read (page int) (slot int) (file int) (out int) (head bytes) (pic (Option Picture)) (st Stream) (t0 int)))
 
-; What stays while the slideshows screen is up.
+; A show read ahead: its tile, and what it will be played with and as.
+(data Pre (Pre (tile int) (e Env) (p Play)))
+
+; What stays while the slideshows screen is up; msg is the message that a
+; show is loading, if it could be made.
 (data BEnv
   (BEnv (d Display) (note int) (keys int) (line int) (alarm int) (rd int) (fsp int) (con int)
         (o Opts) (cat Catalog) (raw GridRaw) (g Grid) (yuv bool) (client int) (can (list (list int))) (t (array int))
-        (hbars (array Mem)) (vbars (array Mem)) (slides SlideSets)))
+        (hbars (array Mem)) (vbars (array Mem)) (slides SlideSets) (msg (Option Mem))))
 
 ; The box, the two page buffers, and what is being read. line_held is a
 ; serial read already asked, so the next one is not asked over it; clip
-; is the number of the last clip a show asked the display for.
+; is the number of the last clip a show asked the display for. pre is the
+; show read ahead, whose the file replies are while there is one; rest_at
+; when the one the box is on may be; tried the tile that could not be.
 (data View
   (View (tile int) (on int) (box int) (slots (array PageSlot)) (load (Option Read)) (stale (list bool))
-        (busy int) (need int) (keypid int) (key_at int) (status int) (why (list int)) (intro int) (line_held bool) (kept int) (clip int)))
+        (busy int) (need int) (keypid int) (key_at int) (status int) (why (list int)) (intro int) (line_held bool) (kept int) (clip int)
+        (pre (Option Pre)) (rest_at int) (tried int)))
 
 ; Whether the player opens the slideshows screen. Empty when it does.
 ; "selected" plays the selected show and says nothing. Any other text is a
@@ -198,7 +205,9 @@
   (let (s (array_get (.slots v) i) pic (match (.pic s) ((Some p) p) ((None) (Picture 0 0 false 0 (Plane 0 0 0 0 0) (Plane 0 0 0 0 0)))))
     (match (box_ask e (box_layers (.g e) (.tile v) (page_id i) (.w pic) (.h pic)))
       ((Err why) (.why (.status v 1) (append "the display refused the page: " why)))
-      ((Ok ticket) (.need (.busy (.box (.on (box_said e v fresh) i) (.tile v)) 1) ticket)))))
+      ((Ok ticket)
+        (let rest (if (eq (.box v) (.tile v)) (.rest_at v) (add (clock_ns) (rest_ns)))
+          (.rest_at (.need (.busy (.box (.on (box_said e v fresh) i) (.tile v)) 1) ticket) rest))))))
 
 ; The slot holding a finished page, or -1.
 (def slot_ready ((v View) (page int) (i int)) int
@@ -226,6 +235,11 @@
         late (stale_for (lt (.file r) 0) (.out r) (nil bool))
         s (array_get (.slots v) (.slot r)))
     (.load (.stale (page_put v (.slot r) (.pic (.page (.hold s 0) -1) ((None Picture)))) (append (.stale v) late)) ((None Read)))))
+
+; Whether a page may be opened: not while replies nobody wants, a show's
+; left or a page's, are so many that the file server might refuse one more,
+; which it says at once, before it answers those.
+(def page_may_open ((v View)) bool (le (length (.stale v)) (stale_most)))
 
 ; A read of page into slot i begun.
 (def read_open ((e BEnv) (v View) (page int) (i int)) View
@@ -270,8 +284,14 @@
         late (append (.stale v) (stale_for false (.out r) (nil bool))))
     (.load (.stale (page_put v (.slot r) (.pic (.page (.hold s 0) (.page r)) (Some pic))) late) ((None Read)))))
 
-; One reply of the file server.
+; One reply of the file server: the show's that is read ahead, or a page's.
 (def read_reply ((e BEnv) (v View) (m Message)) View
+  (match (.pre v)
+    ((Some x) (.pre v (Some (.p x (play_replied (.e x) (.p x) m)))))
+    ((None) (page_reply e v m))))
+
+; One reply for a page.
+(def page_reply ((e BEnv) (v View) (m Message)) View
   (match (fs_read_of m)
     ((FsRead w b i j)
       (if (not (is_empty (.stale v)))
@@ -501,26 +521,140 @@
                     shown (if (ge i 0) (box_show e v2 i) v2))
                 (browse_go e shown)))))))
 
-; The show the box is on, then the screen again, unless the show ended the player.
+; v after its show, which left its page up or not: the page asked for
+; again either way, off the screen its buffers the client's.
+(def view_after ((v View) (up bool)) View
+  (if up (.box v -1) (.box (.on (slots_owned v 0) -1) -1)))
+
+; The show the box is on, then the screen again, unless the show ended the
+; player. The page stays up until the show's first slide takes its place,
+; with the message over it if that takes loading_ns.
 (def browse_enter ((e BEnv) (v0 View)) int
-  (let dropped (match (.load v0) ((Some r) (read_drop e v0 r)) ((None) v0))
-    (match (view_clear e dropped)
-      ((Cleared v held)
-        (if (eq (.status v) 1) (browse_freed e v held 1 (.why v))
-            (let id (show_named (.shows (.cat e)) (.tile v))
-              (match (bundle_open_id (.dir (.o e)) id)
-                ((Err why)
-                  (let z (told (cons "show refused: " (cons why (nil (list int)))))
-                    (browse_go e (.status v -1))))
-                ((Ok b)
-                  (let why3 (size_refused (.width b) (.height b) (.w (.slides e)) (.h (.slides e)))
-                    (if (not (is_empty why3))
-                        (let z (told (cons "show refused: " (cons why3 (nil (list int)))))
-                          (browse_go e (.status v -1)))
-                        (match (player_show (.back (.o e) true) b id (.d e) (.can e) (.slides e) (show_in_of e v))
-                          ((ShowOut s kp line late clip)
-                            (if (not (eq s 4)) (browse_free e v s held)
-                                (browse_back e (.clip (show_back v kp line late) clip)))))))))))))))
+  (let (t0 (clock_ns)
+        v1 (match (.load v0) ((Some r) (read_drop e v0 r)) ((None) v0))
+        v (if (pre_is v1 (.tile v1)) v1 (pre_dropped v1)))
+    (match (match (.pre v) ((Some x) ((Ok Pre (list int)) x)) ((None) (pre_made e v)))
+      ((Err why)
+        (let z (told (cons "show refused: " (cons why (nil (list int)))))
+          (browse_go e (b_line e (.status v -1)))))
+      ((Ok x)
+        (let (under (browse_under e (if (lt (.box v) 0) v (.tile v (.box v))))
+              over (if (is_empty under) (nil StackedFine) (loading_layers e v))
+              in (show_in_of e v)
+              p (.wait_at (.p x) (if (is_empty over) -1 (add t0 (loading_ns)))))
+          (match (show_begun (.waiting (.page (.e x) under) over) (any_eq "background" (.can e)) p in)
+            ((ShowOut s kp line late clip up)
+              (let v2 (view_after (.pre v ((None Pre))) up)
+                (if (not (eq s 4)) (browse_free e v2 s (nil int))
+                    (let (v3 (.clip (show_back v2 kp line late) clip)
+                          z (if (and up (lt (enter_slot e v) 0)) (page_bared e under) 0))
+                      (browse_back e (if up (.intro v3 1) v3))))))))))))
+
+; The page that is up, under, asked for again without the message: 0. For
+; when the page to come next is still to be read.
+(def page_bared ((e BEnv) (under (list StackedFine))) int
+  (match (box_ask e under)
+    ((Ok ticket) 0)
+    ((Err why) (told (cons "the page could not be shown bare: " (cons why (nil (list int))))))))
+
+; ---------------------------------------------------------------- reading ahead
+
+; How long the box rests on a show before its first photograph is read, and
+; how long after Enter a show still loading says so.
+(def rest_ns () int 300000000)
+(def loading_ns () int 250000000)
+
+; The show the box is on opened, nothing of it read yet; or why it cannot
+; be played.
+(def pre_made ((e BEnv) (v View)) (Result Pre (list int))
+  (let id (show_named (.shows (.cat e)) (.tile v))
+    (match (bundle_open_id (.dir (.o e)) id)
+      ((Err why) ((Err Pre (list int)) why))
+      ((Ok b)
+        (let (why (size_refused (.width b) (.height b) (.w (.slides e)) (.h (.slides e))) in (show_in_of e v))
+          (if (not (is_empty why)) ((Err Pre (list int)) why)
+              ((Ok Pre (list int)) (Pre (.tile v) (show_env (.back (.o e) true) b id (.d e) (.can e) (.slides e) in) (play_of in)))))))))
+
+; Whether the show read ahead is tile's.
+(def pre_is ((v View) (tile int)) bool (match (.pre v) ((None) false) ((Some x) (eq (.tile x) tile))))
+
+; v with nothing read ahead: a file being read closed, and its replies
+; still to come nobody's.
+(def pre_dropped ((v View)) View
+  (match (.pre v)
+    ((None) v)
+    ((Some x)
+      (let p (match (.load (.p x)) ((None) (.p x)) ((Some l) (load_left (.e x) (.p x) l)))
+        (.pre (.stale v (owed_opens (.owed p))) ((None Pre)))))))
+
+; When the show the box is on is to be read ahead, or -1: once it has rested
+; there, unless it is being read, or could not be.
+(def pre_due ((v View)) int
+  (if (or (not (eq (.box v) (.tile v))) (or (eq (.tried v) (.tile v)) (match (.pre v) ((None) false) ((Some x) true)))) -1 (.rest_at v)))
+
+; The page is up and there is nothing to do for it: the show the box is on
+; opened, or more of its first photograph asked for, or a message waited for.
+(def pre_step ((e BEnv) (v View) (now int)) View
+  (match (.pre v)
+    ((None)
+      (let due (pre_due v)
+        (if (or (lt due 0) (lt now due)) (view_wait e v now)
+            (match (pre_made e v)
+              ((Err why) (.tried v (.tile v)))
+              ((Ok x) (.stale (.pre v (Some x)) (nil bool)))))))
+    ((Some x)
+      (if (ge (.status (.ending (.p x))) 0) (.tried (pre_dropped v) (.tile x))
+          (pre_asks (.p x)) (let env (.e x) (.pre v (Some (.p x (pre_asked env (.p x) now)))))
+          (view_wait e v now)))))
+
+; Whether there is something to ask for of p's first photograph: its file,
+; or more of it, with few enough replies on their way.
+(def pre_asks ((p Play)) bool
+  (and (owed_room (.owed p))
+       (match (.ready p)
+         ((Some r) false)
+         ((None) (match (.load p) ((None) true) ((Some l) (and (ge (.h l) 0) (lt (.out l) (reads_ahead)))))))))
+
+; That asked for.
+(def pre_asked ((e Env) (p Play) (now int)) Play
+  (match (.load p) ((None) (play_begun e p (.want p))) ((Some l) (play_piece e p l now))))
+
+; ---------------------------------------------------------------- the message
+
+; The buffer that says a show is loading, and its size and its letters'
+; place, in its own pixels.
+(def loading_id () int 305)
+(def loading_w () int 174)
+(def loading_h () int 51)
+
+; That buffer made, or none, and why said: a show then loads without it.
+(def loading_made ((d Display)) (Option Mem)
+  (match (buf_share d (pages_for (packed_bytes (menu_w) (loading_h))) "buffer 305")
+    ((Err why) (loading_missed why))
+    ((Ok m)
+      (let (z (menu_fill (.q m) (menu_stride) (loading_h)) z2 (paint_text (.q m) (menu_stride) "Loading" 24 15))
+        (match (buf_register d m (loading_id) (menu_w) (loading_h) (menu_stride))
+          ((BufListed m2) (Some m2))
+          ((BufRefused why kept) (loading_missed why)))))))
+(def loading_missed ((why (list int))) (Option Mem)
+  (let z (told (cons "no loading message: " (cons why (nil (list int))))) ((None Mem))))
+
+; The message as it is laid over the page: in the middle of the picture of
+; the show chosen, or of the screen if the page on it is another's; twice as
+; large on a screen of twice as many rows, where the display resizes.
+(def loading_layers ((e BEnv) (v View)) (list StackedFine)
+  (match (.msg e)
+    ((None) (nil StackedFine))
+    ((Some m)
+      (let (g (.g e) s (grid_spot g (.tile v))
+            in (if (eq (.box v) (.tile v)) (Rect (.x s) (.y s) (.width g) (.height g)) (Rect 0 0 (.width (.cat e)) (.height (.cat e))))
+            k (if (any_eq "resize" (.can e)) (max 1 (div (.height (.cat e)) 1080)) 1))
+        (cons (loading_layer in k) (nil StackedFine))))))
+
+; That layer, k times its size, in the middle of in.
+(def loading_layer ((in Rect) (k int)) StackedFine
+  (let (w (mul k (loading_w)) h (mul k (loading_h)))
+    (StackedFine (Stacked (loading_id) (add (.x in) (div (sub (.w in) w) 2)) (add (.y in) (div (sub (.h in) h) 2)) w h 4095 0 0 (loading_w) (loading_h)) -1 -1 0 0)))
 
 ; Buffer id given up, or kept and said. held are the ones the display
 ; has not released. 1 if the pages stay, 0 if they were unmapped.
@@ -537,8 +671,9 @@
         c (one_freed (.d e) (gold_left) (array_get (.vbars e) 0) held)
         d (one_freed (.d e) (gold_right) (array_get (.vbars e) 1) held)
         f (one_freed (.d e) (page_id 0) (.mem (array_get (.slots v) 0)) held)
-        g (one_freed (.d e) (page_id 1) (.mem (array_get (.slots v) 1)) held))
-    (add a (add b (add c (add d (add f g)))))))
+        g (one_freed (.d e) (page_id 1) (.mem (array_get (.slots v) 1)) held)
+        l (match (.msg e) ((None) 0) ((Some m) (one_freed (.d e) (loading_id) m held))))
+    (add a (add b (add c (add d (add f (add g l))))))))
 
 ; The slideshows screen's result, with how many buffers were kept.
 (def browse_result ((status int) (why (list int)) (kept int)) int
@@ -568,7 +703,7 @@
 ; The player ended from the slideshows screen. The screen is cleared
 ; first. A buffer the display kept is not unmapped. The result is said here.
 (def browse_finish ((e BEnv) (v0 View) (status int) (why (list int))) int
-  (let v1 (match (.load v0) ((Some r) (read_drop e v0 r)) ((None) v0))
+  (let v1 (pre_dropped (match (.load v0) ((Some r) (read_drop e v0 r)) ((None) v0)))
     (match (view_clear e v1)
       ((Cleared v held)
         (let bad (and (ge (.status v) 1) (not (menu_end (.status v))))
@@ -577,8 +712,10 @@
 ; What the screen should do now, then one message if there is nothing else.
 (def browse_step ((e BEnv) (v0 View) (now int)) View
   (let v (view_drain e (view_keyed e v0 now))
-    (if (and (ge (.status v) 0) (eq (.busy v) 0)) v
+    (if (eq (.status v) 5) (if (eq (enter_turn e v) 2) (box_show e v (enter_slot e v)) (eq (enter_turn e v) 1) (view_wait e v now) v)
+        (and (ge (.status v) 0) (eq (.busy v) 0)) v
         (ge (.status v) 0) (view_wait e v now)
+        (and (match (.pre v) ((None) false) ((Some x) true)) (not (pre_is v (.tile v)))) (pre_dropped v)
         (match (.load v)
           ((Some r)
             (if (not (eq (.page r) (.page (grid_spot (.g e) (.tile v))))) (read_drop e v r)
@@ -588,11 +725,24 @@
             (let page (.page (grid_spot (.g e) (.tile v)))
               (let ready (slot_ready v page 0)
                 (if (ge ready 0)
-                    (if (or (gt (.busy v) 0) (and (eq (.on v) ready) (eq (.box v) (.tile v)))) (view_wait e v now)
+                    (if (gt (.busy v) 0) (view_wait e v now)
+                        (and (eq (.on v) ready) (eq (.box v) (.tile v))) (pre_step e v now)
                         (box_show e v ready))
                     (let free (page_free v 0)
-                      (if (and (ge free 0) (eq (.busy v) 0)) (read_open e v page free)
+                      (if (and (page_may_open v) (and (ge free 0) (eq (.busy v) 0))) (read_open e v page free)
                           (view_wait e v now)))))))))))
+
+; What is left to do once Enter is taken, before its show is entered: 0
+; nothing; 1 a message to wait for, as a stack is on its way or a page's
+; release, which the show would not know; 2 the box to be asked for where
+; it was as Enter came, if its page is read.
+(def enter_turn ((e BEnv) (v View)) int
+  (if (or (gt (.busy v) 0) (not (is_empty (leaving_ids v 0)))) 1
+      (and (ge (.on v) 0) (and (not (eq (.box v) (.tile v))) (ge (enter_slot e v) 0))) 2
+      0))
+
+; The slot that holds the page of the show the box is on, or -1.
+(def enter_slot ((e BEnv) (v View)) int (slot_ready v (.page (grid_spot (.g e) (.tile v))) 0))
 
 ; The slot that was on the screen is leaving, once a different one is asked for.
 (def leave_on ((v View) (i int)) View
@@ -610,7 +760,9 @@
 
 ; A message waited for. The keyboard is looked for again on its own time.
 (def view_wait ((e BEnv) (v View) (now int)) View
-  (let t (if (eq (.keypid v) (no_keyboard)) (max (.key_at v) (add now 1000000)) (add now 60000000000))
+  (let (t0 (if (eq (.keypid v) (no_keyboard)) (max (.key_at v) (add now 1000000)) (add now 60000000000))
+        due (pre_due v)
+        t (if (lt due 0) t0 (min t0 (max due (add now 1000000)))))
     (if (not (eq (alarm_at (.alarm e) t) 0)) (.why (.status v 1) "no alarm could be set")
         (match (port_receive_set)
           ((SetRecvFailed) (.why (.status v 1) "the ports were closed"))
@@ -618,7 +770,8 @@
 
 ; The screen, until it ends or a show is entered.
 (def browse_go ((e BEnv) (v View)) int
-  (if (eq (.status v) 5) (browse_enter e v)
+  (if (and (eq (.status v) 5) (eq (enter_turn e v) 0)) (browse_enter e v)
+      (eq (.status v) 5) (browse_go e (browse_step e v (clock_ns)))
       (eq (.status v) (menu_asked)) (browse_go e (browse_menu e (.status v -1)))
       (ge (.status v) 0) (browse_finish e v (.status v) (.why v))
       (browse_go e (browse_step e v (clock_ns)))))
@@ -676,11 +829,11 @@
         kp (stage_keyed (.stage o) keys)
         con (if (.serial o) (match (name_wait "console" 1000000000) ((Found c) c) ((NotFound) -1)) -1)
         fsp (fs_path_port (.dir o))
-        e (BEnv d note keys line alarm rd fsp con o cat raw g yuv client can (crc32_table) bars sides slides)
+        e (BEnv d note keys line alarm rd fsp con o cat raw g yuv client can (crc32_table) bars sides slides (loading_made d))
         set (b_set e)
         v0 (View (show_at (.shows cat) (.selected cat) 0) -1 -1
                 (array_set (array_set (array_new 2 (slot_new (array_get pages 0))) 0 (slot_new (array_get pages 0))) 1 (slot_new (array_get pages 1)))
-                ((None Read)) (nil bool) 0 0 (if (lt kp 0) (no_keyboard) kp) 0 -1 "" 0 false 0 0)
+                ((None Read)) (nil bool) 0 0 (if (lt kp 0) (no_keyboard) kp) 0 -1 "" 0 false 0 0 ((None Pre)) 0 -1)
         v (act_done e (b_line e v0) (browse_first o)))
     (if (not (is_empty set)) (let z (picker_back d bars sides pages) (failed_start set))
         (eq fsp 0) (let z (picker_back d bars sides pages) (failed_start (append "no file server for " (.dir o))))

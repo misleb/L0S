@@ -1,6 +1,6 @@
 # 0095: A show starts from the slideshows screen, not from black
 
-Track: Display · Status: ready · Needs: 0074 (met) · Spec: slideshow.md, testing.md
+Track: Display · Status: active · Needs: 0074 (met) · Spec: slideshow.md
 
 ## Why
 
@@ -20,7 +20,7 @@ So what was seen is not yet known.
 ## Done when
 
 - The slideshows screen stays up from Enter until the first slide's first
-  stack takes its place, with no black between, by a screen test.
+  stack takes its place, with no black between.
 - A show whose first slide is not ready 250 ms after Enter has `Loading`
   over its picture until it is; one ready sooner never shows it.
 - The first photograph of the show the box rests on is read before Enter,
@@ -32,30 +32,39 @@ So what was seen is not yet known.
   that screen up and usable, without the message.
 - Every buffer of the slideshows screen is given back or used again, as
   now, by the player's own count.
+- Host tests cover each of these; QEMU's display serves no `stack`, so it
+  never shows the slideshows screen, and what is seen is seen on a Pi 5.
 - On a Pi 5 at 3840×2160 a show of zooms starts so, and its first second
   has been looked at for the stutter, with the times of its stacks.
 
 ## Steps
 
-- [ ] **The screen kept**: the show is opened and its first photograph read
+- [x] **The screen kept**: the show is opened and its first photograph read
   before anything is cleared; its first stack replaces the slideshows
   screen, whose buffers' releases the show takes in and hands back.
-- [ ] **Read ahead**: once the box has rested on a show for a moment, and no
+- [x] **Read ahead**: once the box has rested on a show for a moment, and no
   page is being read, that show is opened and its first photograph read
   into a slide's buffer, which Enter takes over, read or still being read.
-- [ ] **The message**, drawn once as the menu's text is, over the chosen
+- [x] **The message**, drawn once as the menu's text is, over the chosen
   show's picture from 250 ms on.
-- [ ] **Leaving early**: Esc, a refused show and a show with no slide left.
+- [x] **Leaving early**: Esc, a refused show and a show with no slide left.
 - [ ] **The first second**: the times of a first slide's first stacks said,
   and the stutter found or ruled out.
-- [ ] The screen test, and the Pi 5.
+- [ ] The Pi 5.
 
 ## Spec changes
 
-- slideshow.md: what is on the screen while a show loads, and its keys.
-- testing.md: what the screen test checks.
+Made: slideshow.md says what is on the screen while a show loads, what is
+read before Enter, the lines said, and in its Limits that one show's first
+photograph is kept.
 
 ## Log
 
 - 2026-12-31: written, from a show started on a Pi 5 with a BenQ PD2705UA
   at 3840×2160.
+- 2026-12-31: the first four steps, by host tests alone. The first slide is
+  cut to: a fade would have begun with the page gone. The times of the
+  first second's stacks are said at a show's end; no board has said them.
+- 2026-12-31: by a review, no page is opened while many replies nobody wants
+  are to come, the serial line is asked again after a show that cannot be
+  opened, and the message goes at once when Esc leaves for a page not read.

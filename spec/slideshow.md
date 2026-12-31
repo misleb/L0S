@@ -273,6 +273,15 @@ the **slideshows screen**: a page of the grid with a gold box on a tile.
 Enter plays the show boxed, and Esc from it comes back. Otherwise the
 selected show plays.
 
+That page stays up while the show loads, until its first slide takes its
+place in one step, cut to, whatever its transition. Once the box has
+rested on a show for 300 ms, and the page is read, the show's first
+photograph is read, so that Enter then plays it at once; moved on before
+that, the reading is given up. A show whose first photograph is not ready
+250 ms after Enter has `Loading` laid over its picture until it is. Esc
+meanwhile goes back to the page, as does a show that cannot be opened, or
+none of whose slides can be shown, and `show refused: WHY` is said.
+
 Three photographs' buffers and three captions' are made once, 40 MiB and 2
 MB each, and shared with the driver: the slide on the screen, the one just
 left, which the driver may still be reading, and the next, read ahead.
@@ -310,6 +319,10 @@ those missed, reckoned at 60 a second, and
   staying up while the fitted photograph is read;
 - `slide left out: the display refused K of N, FILE: WHY` for a slide with
   no pan whose first screen it refused, left out from then on;
+- `loading`, as that is laid over the page; and at a show's end `the first
+  second, asked and shown apart:` and, for each screen of its first slide's
+  first second, how long after the one before it was asked and how much
+  further into the slide it is, in tenths of a ms, as `167/167`;
 - `clip: K of N, FILE, begun MS ms into its slide`, and after it how many
   of its frames were shown, how many had no picture, and the longest time
   between two refreshes told; and `clip left out:`, with why;
@@ -480,6 +493,8 @@ a change to the player with no board, not for seeing a show.
 
 ## Limits
 
+- **A show's first photograph is read again** each time the box comes back
+  to it, and only one show's is kept.
 - **On QEMU slides are cut**, with no captions, pans, slideshows screen or
   menu, and on black whatever `background` says: `virtio-gpu` lists none
   of the abilities they need.

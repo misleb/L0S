@@ -36,11 +36,13 @@
 ; 64ths, zoom; the screen's size; the show, its number of
 ; items, its captions and fades, and the options; the slide sets, made once
 ; for the player; the CRC table; and the player's PID for numbered
-; completion notices, -1 when using legacy frame notices; and the clips'
-; input areas, none if no clip plays.
+; completion notices, -1 when using legacy frame notices; the clips'
+; input areas, none if no clip plays; and what is on the screen as the show
+; begins, the slideshows screen's page, which stays until the first slide,
+; and what is laid over it if that is long in coming.
 (data Env
   (Env (d Display) (note int) (keys int) (line int) (alarm int) (rd int) (fsp int) (con int) (yuv bool) (fades bool) (zoom bool) (w int) (h int)
-       (show Bundle) (n int) (x Extras) (opts Opts) (slides SlideSets) (t (array int)) (stack_client int) (areas (array Mem))))
+       (show Bundle) (n int) (x Extras) (opts Opts) (slides SlideSets) (t (array int)) (stack_client int) (areas (array Mem)) (page (list StackedFine)) (waiting (list StackedFine))))
 
 ; A photograph or its caption being read: its item, the buffer slot it goes
 ; to, its file's handle, -1 until the file server gives it, how many replies
@@ -77,19 +79,21 @@
 ; by it; the fade's pace; what is counted; the keyboard driver's pid, or
 ; what is known of it (no_keyboard, keyboard_asked, keyboard_refused), and
 ; when it is next looked for; the items whose pan cannot be shown; the file
-; server's replies still to come, in order (owed.l0); the clips; and how it
-; ends.
+; server's replies still to come, in order (owed.l0); the clips; how it
+; ends; whether a serial read is waiting; when Env's waiting is laid over
+; its page, -1 for never; and the stacks of the first slide's first second,
+; as early_noted keeps them.
 (data Play
   (Play (pool Pool) (load (Option Load)) (ready (Option Ready)) (cur int) (want int) (dir int) (want_due int)
         (bad (Map int bool)) (clock Clock) (on (Option Still)) (from (Option Still)) (push Push) (len int) (cap_at int)
         (frames Frames) (held (Map int bool)) (line (list int)) (pace Paced) (c Tallied)
-        (keypid int) (key_at int) (nopan (Map int bool)) (owed (list Owed)) (films Films) (ending Ending) (line_held bool)))
+        (keypid int) (key_at int) (nopan (Map int bool)) (owed (list Owed)) (films Films) (ending Ending) (line_held bool) (wait_at int) (early (list int))))
 
 ; A show about to start: item 0 wanted.
 (def play_new () Play
   (Play (pool_new (slot_ids 0 (sets_n))) ((None Load)) ((None Ready)) -1 0 1 -1
         ((MapEmpty int bool)) (clock_idle) ((None Still)) ((None Still)) (Push 0 0) 0 -1
-        (Frames (nil StackedFine) 0 0 0 0 0) ((MapEmpty int bool)) "" (paced_new 0) (Tallied 0 0 0 0 0 0 0) (no_keyboard) 0 ((MapEmpty int bool)) (nil Owed) (films_new 0 0) (Ending -1 "" 0) false))
+        (Frames (nil StackedFine) 0 0 0 0 0) ((MapEmpty int bool)) "" (paced_new 0) (Tallied 0 0 0 0 0 0 0) (no_keyboard) 0 ((MapEmpty int bool)) (nil Owed) (films_new 0 0) (Ending -1 "" 0) false -1 (nil int)))
 
 ; In place of the keyboard driver's pid: none has registered yet; one has
 ; been asked to send its keys, and has not answered; and one would not.
@@ -132,8 +136,23 @@
 ; The show played to its end: the messages waiting taken in, then one thing
 ; done, over and over.
 (def play ((e Env) (p0 Play)) Play
-  (let p (play_keyed e (play_drained e p0) (clock_ns))
+  (let p (play_loading e (play_keyed e (play_drained e p0) (clock_ns)) (clock_ns))
     (if (ge (.status (.ending p)) 0) p (play e (play_step e p (clock_ns))))))
+
+; What says a show is loading laid over the slideshows screen's page, once,
+; if it is time and no slide is on the screen or ready for it.
+(def play_loading ((e Env) (p Play) (now int)) Play
+  (if (or (lt (.wait_at p) 0) (or (lt now (.wait_at p)) (ge (.status (.ending p)) 0))) p
+      (match (.on p)
+        ((Some s) (.wait_at p -1))
+        ((None)
+          (match (.ready p)
+            ((Some r) (.wait_at p -1))
+            ((None)
+              (let (ls (append (scene_sent (display_scale (.d e)) (.page e) (nil StackedFine)) (.waiting e))
+                    why (if (scene_fine ls) (display_stack_fine (.d e) ls) (display_stack (.d e) (scene_whole ls)))
+                    z (told (cons (if (is_empty why) "loading" (append "loading, not shown: " why)) (nil (list int)))))
+                (.wait_at (if (is_empty why) (.held p (held_by (.waiting e) (.held p))) p) -1))))))))
 
 ; The keyboard looked for, if none has registered yet and it is time, and
 ; asked, once, to send its keys. Its answer comes on e's port for keys, so
@@ -312,8 +331,27 @@
         t (play_time p0 now)
         k (play_frame p0 t)
         p2 (.frames p (.mark (.finished (.sent (.sent_t (.asked (.accepted (.frames p) ticket) now) t) ls) (max (.finished (.frames p)) through)) mark))
-        p3 (.held p2 (held_by ls (.held p2))))
+        p3 (early_noted (.held p2 (held_by ls (.held p2))) now t))
     (.films p3 (.cur (.films p3) (film_admitted (.cur (.films p3)) k ticket)))))
+
+; p with one more stack of its first slide's first second kept: when it was
+; asked, now, and for what time into the slide, t; the last first.
+(def early_noted ((p Play) (now int) (t int)) Play
+  (if (or (gt (.shown (.c p)) 1) (ge t 1000000000)) p
+      (.early p (cons t (cons now (.early p))))))
+
+; Those stacks, to be said: for each, how long after the one before it was
+; asked, and how much further into the slide it is, in tenths of a ms. A
+; slide that moves evenly has the second even. Empty if there are few.
+(def early_said ((es (list int))) (list int)
+  (if (lt (length es) 8) "" (append "the first second, asked and shown apart:" (early_steps (rev es) ""))))
+
+; early_said's words, es the first first, each stack its t after its now,
+; onto acc.
+(def early_steps ((es (list int)) (acc (list int))) (list int)
+  (if (lt (length es) 4) acc
+      (let (now (nth es 0) t (nth es 1) now2 (nth es 2) t2 (nth es 3))
+        (early_steps (drop_n es 2) (append acc (join_with "" (cons " " (cons (digits (div (sub now2 now) 100000)) (cons "/" (cons (digits (div (sub t2 t) 100000)) (nil (list int))))))))))))
 
 ; The fade or push over, or cut short by a key: the slide alone from now on,
 ; and how it went added to the line to say.
@@ -399,8 +437,9 @@
         t2 (if (gt (play_out p) 0) (min t1 (add (.asked (.frames p)) (add (told_ns) 1000000))) t1)
         t3 (if (and runs (and (ge (.cap_at p) 0) (gt to_cap 0))) (min t2 (add now to_cap)) t2)
         t4 (if (and runs (and (eq (play_out p) 0) (or (play_fading p) (play_moves p now)))) (min t3 (add now 2000000)) t3)
-        t5 (if (eq (.keypid p) (no_keyboard)) (min t4 (max (.key_at p) (add now 1000000))) t4))
-    (if (not (eq (alarm_at (.alarm e) t5) 0))
+        t5 (if (eq (.keypid p) (no_keyboard)) (min t4 (max (.key_at p) (add now 1000000))) t4)
+        t6 (if (ge (.wait_at p) 0) (min t5 (max (.wait_at p) (add now 1000000))) t5))
+    (if (not (eq (alarm_at (.alarm e) t6) 0))
         (play_over p 1 "no alarm could be set")
         (match (port_receive_set)
           ((SetRecvFailed) (play_over p 1 "the ports were closed"))
@@ -660,7 +699,8 @@
 ; p with photograph r the slide on the screen from now on, its stack still
 ; to be asked for: alone, or the start of a fade over the slide before, or
 ; a push of it, as it last was, over the last frame of its clip; or why r's
-; buffer may not be shown. While paused it is cut to.
+; buffer may not be shown. While paused it is cut to, and so is the first
+; slide over the slideshows screen's page.
 (def play_turned ((e Env) (p Play) (r Ready) (over (Option StackedFine)) (now int)) (Result Play (list int))
   (match (pool_ask (.pool p) (.slot r))
     ((PoolRefused q why) ((Err Play (list int)) why))
@@ -671,7 +711,7 @@
             s (Still (.slot r) at0 (.cap r) pan ((None StackedFine)))
             t (play_time p now)
             d (item_ms e (.k r))
-            len (if (and (.fades e) (not (.paused (.clock p)))) (fade_len (array_get (.fades (.x e)) (.k r)) d) 0)
+            len (if (and (.fades e) (and (not (.paused (.clock p))) (not (play_cuts_in e p)))) (fade_len (array_get (.fades (.x e)) (.k r)) d) 0)
             from (if (gt len 0) (Some (match (.on p) ((None) (still_none)) ((Some o) (.over (still_at o t) over)))) ((None Still)))
             u (push_of (array_get (.ways (.x e)) (.k r)) (.w e) (.h e))
             at (match (.cap r) ((NoCap) -1) ((CapAt w h x y) (cap_at_key (.delay (.x e)) len d (.paused (.clock p)))))
@@ -681,6 +721,11 @@
             p1 (.ready (.want (.cur (.pool (if (is_empty how) p (play_noted p how)) q) (.k r)) -1) ((None Ready))))
         ((Ok Play (list int))
           (.clock (.frames (.cap_at (.len (.push (.from (.on p1 (Some s)) from) u) (mul len 1000000)) (if (lt at 0) -1 (mul at 1000000))) (.mark (.frames p1) mark)) c))))))
+
+; Whether the next slide takes the slideshows screen's place, with none of
+; the show's before it: a fade would begin with that screen gone.
+(def play_cuts_in ((e Env) (p Play)) bool
+  (and (not (is_empty (.page e))) (match (.on p) ((None) true) ((Some s) false))))
 
 ; Whether the slide on the screen pans or zooms by 64ths.
 (def play_pans_fine ((p Play)) bool
@@ -734,24 +779,35 @@
 ; display stopped telling. The sets stay. The player gives them back once,
 ; when it leaves. Going back to the picker stays when every owed release
 ; has come. A release still out is named, and the show ends as a photograph
-; still out ends it. The result is said. The status.
+; still out ends it. The result is said. The status. A show gone back from,
+; or refused, before its first slide leaves the slideshows screen's page up.
 (def player_ended ((e Env) (p0 Play)) ShowOut
   (let (p1 (match (.load p0) ((Some l) (play_dropped e p0 l)) ((None) p0))
         p (if (eq (.status (.ending p0)) 3) p1 (films_ended e (.line p1 "")))
         z5 (if (or (eq (.status (.ending p0)) 3) (is_empty (.line p))) 0 (told (cons (.line p) (nil (list int)))))
-        why (if (eq (.status (.ending p)) 3) "left as it is" (display_layers (.d e) (nil Placed)))
-        p2 (if (is_empty why) (show_released e (.pool p (shown_leave (.pool p) 0)) (add (clock_ns) (told_ns))) p)
+        up (play_unbegun e p)
+        why (if (or up (eq (.status (.ending p)) 3)) "left as it is" (display_layers (.d e) (nil Placed)))
+        p2 (if up (.held p ((MapEmpty int bool)))
+               (is_empty why) (show_released e (.pool p (shown_leave (.pool p) 0)) (add (clock_ns) (told_ns))) p)
         owed (releases_owed p2)
         kept (add (length owed) (areas_back e p2 0))
-        status (ended_status (.status (.ending p)) p2)
+        status (ended_status (if up 4 (.status (.ending p))) p2)
         c (.c p)
         z0 (if (is_empty (pan_said p0)) 0 (told (cons (pan_said p0) (nil (list int)))))
         z (told (cons "buffers: " (cons (pool_text (.pool p2)) (nil (list int)))))
         z2 (told (cons "reading: " (cons (digits (.loads c)) (cons " photographs, " (cons (ms_text (div (.load_sum c) (max 1 (.loads c))))
              (cons " each, the longest " (cons (ms_text (.load_max c)) (nil (list int)))))))))
+        z6 (if (is_empty (early_said (.early p))) 0 (told (cons (early_said (.early p)) (nil (list int)))))
+        z7 (if (and up (eq (.status (.ending p)) 1)) (told (cons "show refused: " (cons (.why (.ending p)) (nil (list int))))) 0)
         z4 (if (is_empty owed) 0 (told (cons (releases_text owed) (nil (list int)))))
         z3 (play_result status (.why (.ending p)) c (add kept (.kept (.ending p)))))
-    (ShowOut status (.keypid p) (.line_held p) (owed_opens (.owed p)) (.last (.films p)))))
+    (ShowOut status (.keypid p) (.line_held p) (owed_opens (.owed p)) (.last (.films p)) up)))
+
+; Whether p has ended, by going back or by failing, with no slide of its
+; own shown yet, over the slideshows screen's page.
+(def play_unbegun ((e Env) (p Play)) bool
+  (and (not (is_empty (.page e)))
+       (and (match (.on p) ((None) true) ((Some s) false)) (or (eq (.status (.ending p)) 4) (eq (.status (.ending p)) 1)))))
 
 ; The line a show's end says. Going back to the slideshows screen is not
 ; the player's result.
