@@ -305,7 +305,11 @@ those missed, reckoned at 60 a second, and
   early or has more after its pixels, a size larger than the screen. It is
   left out from then on, and the slide before stays up meanwhile;
 - `caption left out:` and `pan left out:` the same way, the slide shown
-  without;
+  without; and `pan left out: the display refused K of N, FILE: WHY` for a
+  pan or a zoom whose first screen the display refused, the slide before
+  staying up while the fitted photograph is read;
+- `slide left out: the display refused K of N, FILE: WHY` for a slide with
+  no pan whose first screen it refused, left out from then on;
 - `clip: K of N, FILE, begun MS ms into its slide`, and after it how many
   of its frames were shown, how many had no picture, and the longest time
   between two refreshes told; and `clip left out:`, with why;
@@ -487,6 +491,9 @@ a change to the player with no board, not for seeing a show.
   any of it, so no test but a board's sees a change break it.
 - **Slideshow plays one volume's show**, the first it finds, and offers no
   other's. It says that a player failed, not why.
+- **A screen the display refuses later in a slide ends the show**, once
+  the last frame of a clip has been left out of it. Only a slide's first
+  screen refused is gone on from.
 - **A zoom past 2/3 or twice a photograph's size is left out**: the slide
   shows its fitted photograph, still.
 - **A zoom moves by whole pixels of the photograph** where the driver does

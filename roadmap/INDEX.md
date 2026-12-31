@@ -54,6 +54,7 @@ move independently, so several can be active at once.
 | [0090](0090-hvs-scales-packed-pixels.md) The HVS scales packed pixels, and a 1080p show plays at 4K | Display | active | 4/5 | 0079 (met) | display.md, slideshow.md, programs.md, testing.md |
 | [0091](0091-side-scroller.md) A side-scroller, a small demo game | Display | active | 8/9 | 0079 (met) | programs.md, boot.md, display.md, testing.md |
 | [0092](0092-key-releases-not-lost.md) No key release is lost between the keyboard and a program | Desktop | idea | – | 0076 (met) | devices.md, desktop.md, sound.md |
+| [0093](0093-large-zooms-in-turn.md) Large zooms one after another at 4K, and a refused slide that does not end the show | Display | active | 2/3 | 0078 (met), 0074 (met) | display.md, slideshow.md |
 
 ## Ready
 
@@ -128,6 +129,10 @@ show at 4K by it, on the host's bench alone; a Pi 5 at 3840×2160 is next.
 [0091](0091-side-scroller.md), a side-scroller, is active: it plays on
 QEMU and, by the display's layers, on a Pi 5; what is left is a person
 playing it on the Pi 5, at 1920×1080 and enlarged at 4K, and filming it.
+[0093](0093-large-zooms-in-turn.md), large zooms one after another, is
+active: `hvs` keeps the line buffer's free units together and `showoff` goes on
+after a slide is refused, by host tests; the show that ended on a Pi 5 at
+3840×2160, played round there, is next.
 Every other goal left is an `idea`, without steps. On the display,
 [0050](0050-hvs-crowded-lines.md) (crowded lines and the whole-screen
 flash at 4K) follows from 0038's runs.
@@ -178,6 +183,8 @@ graph LR
   0007 --> 0009
   0079 --> 0090[0090 HVS scales packed pixels]
   0079 --> 0091[0091 side-scroller]
+  0078 --> 0093[0093 large zooms in turn]
+  0074 --> 0093
   0076[0076 USB input holds up] --> 0092[0092 key releases]
   0074 --> 0081[0081 finer zooms]
   0078 --> 0081

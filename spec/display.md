@@ -379,7 +379,11 @@ Scaler (SCALER6), so no pixel is copied:
    its units and handle, and any other takes free ones, out of all 1,024
    units and 32 handles. Two such lists may share an allocation only if it
    is the same one, the same units and handle, and in the line buffer
-   (LBM), which photographs take, the same layer's.
+   (LBM), which photographs take, the same layer's. A layer new to the
+   line buffer is given units at the outer end of the smallest free piece
+   that holds it (`lbm_free_at`), so that what is free stays in large
+   pieces: photographs shown in turn, each beside the one before alone,
+   always fit while each takes at most half of it, 512 units.
    **Forgotten pages wait for the lists.** As a restack's reply no
    longer means the list before it is no longer read, a `forget` (or a
    buffer given again under its id in other pages, or the wallpaper
