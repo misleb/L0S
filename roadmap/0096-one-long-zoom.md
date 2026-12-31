@@ -1,6 +1,6 @@
 # 0096: One long zoom, across several photographs
 
-Track: Display · Status: active · Needs: 0081 (met) · Spec: slideshow.md
+Track: Display · Status: done · Needs: 0081 (met) · Spec: slideshow.md
 
 ## Why
 
@@ -42,7 +42,10 @@ the view the one before ended at and cut to. Two things show the joins:
   frame asked behind that one's last, not once it has been told.
 - [x] **The join said**: how long after the last frame of the one before the
   first was shown.
-- [ ] The Pi 5, with a show of ten times.
+- [x] The Pi 5, with a show of ten times.
+- [x] **The caption stays**: a slide joined to one with the same caption in
+  the same place keeps it up, not off for the caption's delay.
+- [x] The Pi 5 again, in and back out, a caption up throughout.
 
 ## Spec changes
 
@@ -56,3 +59,14 @@ how to make a long zoom.
 - 2026-12-31: the first three steps, by host tests alone. Whether two views
   are the same cannot be told, as each is in its own photograph's pixels, so
   any slide cut to after a pan that goes on to its end is joined.
+- 2026-12-31: on a Pi 5 at 3840×2160, a zoom of 9.3 times over six
+  photographs of 5572×3136, 15 s each. Each began 16 ms after the last
+  frame of the one before, the longest gap within one 17 ms, and a person
+  who watched it saw no join.
+- 2026-12-31: on the same board, the same six photographs in and then back
+  out, 12 slides of 15 s under one caption, for two rounds. The 12 joins
+  said, the turn and the start of the second round among them, each came
+  16 or 17 ms after the frame before with the caption up at 0 ms; the
+  longest gap within a zoom was 20 ms. The rest of the second round's lines
+  were past what the player keeps to say. It was watched and looked right.
+  Done.

@@ -293,8 +293,9 @@ end of its time is joined to it: its first frame is shown where the next
 of that would be, and it is as far into its own pan as that is past the
 time, so a zoom goes on from one photograph to the next. So it is only if
 its photograph has been read by then, and where the display serves
-`stackdone`. Any other slide is asked for once the time of the one before
-is up, two or three frames after it.
+`stackdone`. A caption that is up stays up across the join if both slides
+have it in the same place. Any other slide is asked for once the time of
+the one before is up, two or three frames after it.
 
 Three photographs' buffers and three captions' are made once, 40 MiB and 2
 MB each, and shared with the driver: the slide on the screen, the one just

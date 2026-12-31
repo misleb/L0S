@@ -56,7 +56,6 @@ move independently, so several can be active at once.
 | [0092](0092-key-releases-not-lost.md) No key release is lost between the keyboard and a program | Desktop | idea | – | 0076 (met) | devices.md, desktop.md, sound.md |
 | [0093](0093-large-zooms-in-turn.md) Large zooms one after another at 4K, and a refused slide that does not end the show | Display | active | 2/3 | 0078 (met), 0074 (met) | display.md, slideshow.md |
 | [0094](0094-network-data-shared.md) Network data stays bytes, in shared memory, from the card to the program | Network | ready | 0/5 | – | network.md, programs.md, testing.md |
-| [0096](0096-one-long-zoom.md) One long zoom, across several photographs | Display | active | 3/4 | 0081 (met) | slideshow.md |
 
 ## Ready
 
@@ -138,9 +137,6 @@ after a slide is refused, by host tests; the show that ended on a Pi 5 at
 [0094](0094-network-data-shared.md), network data kept as bytes and in
 shared memory, is ready: a file reaches a Pi 5 at 1.3 MB/s now, and first
 `inet` keeps a segment's data as bytes, not a list.
-[0096](0096-one-long-zoom.md), a long zoom made of several, is active: a
-zoom may go in at a steady rate, and one begins where the one before ends,
-by host tests; a Pi 5 is next.
 Every other goal left is an `idea`, without steps. On the display,
 [0050](0050-hvs-crowded-lines.md) (crowded lines and the whole-screen
 flash at 4K) follows from 0038's runs.
@@ -274,6 +270,7 @@ graph LR
 | [0086](0086-settings-startup.md) Settings' Startup panel: what boot starts, changed safely from inside L0S | Desktop | 2026-12-28 |
 | [0089](0089-larger-volumes.md) L0FS version 3: volumes of up to 256 GB, and version 2's upgraded in place | Storage | 2026-12-28 |
 | [0095](0095-show-starts-from-the-picker.md) A show starts from the slideshows screen, not from black | Display | 2026-12-31 |
+| [0096](0096-one-long-zoom.md) One long zoom, across several photographs | Display | 2026-12-31 |
 
 ## Template
 
