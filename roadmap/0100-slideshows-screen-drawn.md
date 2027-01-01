@@ -20,6 +20,10 @@ It has them now ([0097](0097-player-text-from-font.md)).
   which of them is its cover. The player draws the screen from title and
   cover: covers in rows, each with its title beneath, as many rows as the
   shows need.
+- It looks as the pages do now: four covers across, in the catalog's order,
+  with a title alone under each. Where there are more rows, the top of the
+  next one shows at the bottom edge, and a small faint triangle, up or down,
+  says there is more that way. There is no scroll bar.
 - Moving the box past the last row seen scrolls the rows smoothly, by the
   display moving what is already drawn. What is near the screen is read and
   drawn ahead of it; the shows further off cost no memory for pictures.
@@ -71,6 +75,9 @@ place of `Loading`.
 
 ## Left for later: a show played in its cover's place
 
+[0103](0103-favorites-and-order.md) has this, with favorites and other
+orders.
+
 The box resting on a show, or a key, would play it there, quickly and small:
 a few slides, half a second or so each. The photographs as they are will not
 do for it, as one for a 4K screen takes a third of a second or more to read
@@ -100,5 +107,7 @@ and the player would lay them over the cover one after another.
 
 ## Log
 
+- 2027-01-01: the look settled: as now, scrolled, the next row just seen
+  and a triangle for more.
 - 2026-12-31: written. Nothing tried. Read times are a Pi 5's, from the
   player's own lines: 9.3 MB in 0.56 s.

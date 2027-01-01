@@ -59,7 +59,7 @@ move independently, so several can be active at once.
 | [0099](0099-one-show-one-file.md) One show as one file, to give and to take in | Display | idea | – | 0100 | slideshow.md, programs.md, testing.md |
 | [0100](0100-slideshows-screen-drawn.md) The slideshows screen, drawn from each show's cover and title, and scrolled | Display | ready | 0/6 | 0097 (met) | slideshow.md, programs.md, testing.md |
 | [0101](0101-pi5-power-button.md) The Pi 5's power button | Pi 5 | idea | – | – | pi5.md, devices.md, slideshow.md |
-| [0102](0102-settings-menu-in-a-show.md) A settings menu in a show, and settings that are kept | Display | active | 3/4 | 0098 (met) | slideshow.md, programs.md, pi5.md, testing.md |
+| [0103](0103-favorites-and-order.md) Favorites, other orders, and a show played small on the slideshows screen | Display | idea | – | 0100 | slideshow.md, programs.md, testing.md |
 
 ## Ready
 
@@ -143,9 +143,6 @@ shared memory, is active: on a Pi 5 plain TCP comes at 24 MB/s, and a file
 over SSH reaches `tmp` at 22 to 26 and comes back at 13, and reaches the
 card at 5.6 to 7.8, which alone takes 9 to 11.8; the card's own speed is
 next, and then a show sent.
-[0102](0102-settings-menu-in-a-show.md), a settings menu in a show, is
-active: the menu, its choices and the file that keeps them are built and
-have run on a Pi 5; the menu over a long zoom there is next.
 [0100](0100-slideshows-screen-drawn.md), the slideshows screen drawn from
 each show's cover and title, is ready: first what a show says of itself.
 Every other goal left is an `idea`, without steps. On the display,
@@ -210,6 +207,7 @@ graph LR
   0097 --> 0098[0098 settings while a show plays]
   0097 --> 0100[0100 slideshows screen drawn]
   0100 --> 0099[0099 one show one file]
+  0100 --> 0103[0103 favorites and order]
   0098 --> 0102[0102 settings menu in a show]
   0073 --> 0083[0083 H.265 decoder]
   0078 --> 0083
@@ -290,6 +288,7 @@ graph LR
 | [0096](0096-one-long-zoom.md) One long zoom, across several photographs | Display | 2026-12-31 |
 | [0097](0097-player-text-from-font.md) The player's own text is drawn from the font service | Display | 2026-12-31 |
 | [0098](0098-settings-while-a-show-plays.md) Settings changed while a show plays | Display | 2027-01-01 |
+| [0102](0102-settings-menu-in-a-show.md) A settings menu in a show, and settings that are kept | Display | 2027-01-01 |
 
 ## Template
 

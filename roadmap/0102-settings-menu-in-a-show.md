@@ -1,6 +1,6 @@
 # 0102: A settings menu in a show, and settings that are kept
 
-Track: Display · Status: active · Needs: 0098 (met) · Spec: slideshow.md, programs.md, pi5.md, testing.md
+Track: Display · Status: done · Needs: 0098 (met) · Spec: slideshow.md, programs.md, pi5.md, testing.md
 
 ## Why
 
@@ -60,7 +60,7 @@ kept in a small file the player is told of, never in a show.
   repeat, and what each does to a show.
 - [x] **The menu**, by keys and by the remote.
 - [x] **Kept**: the file, read as the player starts, written when it may be.
-- [ ] The whole of it on a Pi 5 at 3840×2160, by the remote.
+- [x] The whole of it on a Pi 5 at 3840×2160, by the remote.
 
 ## Spec changes
 
@@ -90,3 +90,6 @@ kept in a small file the player is told of, never in a show.
   changed jumped as the next slide faded in over it, 364 pixels down to 243
   in the test that now shows it: fixed. The settings are not written while a
   clip's first screen is on its way.
+- 2027-01-01: done. On a Pi 5 at 3840×2160 the menu was opened over a show of
+  joined zooms, whose slide time was changed as it went: 8 zooms, 95 s, and
+  no frame missed, the longest gap 18 ms.
