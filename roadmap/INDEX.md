@@ -58,6 +58,7 @@ move independently, so several can be active at once.
 | [0094](0094-network-data-shared.md) Network data stays bytes, in shared memory, from the card to the program | Network | active | 4/9 | – | network.md, syscalls.md, programs.md, testing.md |
 | [0097](0097-player-text-from-font.md) The player's own text is drawn from the font service | Display | active | 3/4 | 0019 (met), 0095 (met) | slideshow.md, programs.md, pi5.md, testing.md |
 | [0098](0098-settings-while-a-show-plays.md) Settings changed while a show plays | Display | blocked | 0/8 | 0097 | slideshow.md, devices.md, programs.md, testing.md |
+| [0099](0099-one-show-one-file.md) One show as one file, to give and to take in | Display | idea | – | 0097 | slideshow.md, programs.md, testing.md |
 
 ## Ready
 
@@ -207,6 +208,7 @@ graph LR
   0019 --> 0097[0097 player text from font]
   0095 --> 0097
   0097 --> 0098[0098 settings while a show plays]
+  0097 --> 0099[0099 one show one file]
   0073 --> 0083[0083 H.265 decoder]
   0078 --> 0083
   0083 --> 0084[0084 slideshow clips]
