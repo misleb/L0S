@@ -6,9 +6,10 @@
 ; handed and not yet taken back, by CPU; each pid handed out, with where;
 ; when each CPU was last handed a thread or gave one back, by CPU, -1 for
 ; never; and how long each pid's thread was last out, from its hand-off
-; to its trap, by pid, for those that have come back; and what usage.l0
-; counts of the CPUs' use.
-(data Cpus (Cpus (count int) (held (array int)) (placed (Map int OnCpu)) (act (array int)) (ran (Map int int)) (usage Usage)))
+; to its trap, by pid, for those that have come back; what usage.l0
+; counts of the CPUs' use; and the pids that are heavy (cpus_heavy_ns),
+; each with when it stops being.
+(data Cpus (Cpus (count int) (held (array int)) (placed (Map int OnCpu)) (act (array int)) (ran (Map int int)) (usage Usage) (heavy (Map int int))))
 
 ; Where a pid's thread is: its CPU, the deadline its slice ends at,
 ; whether it was killed while out, to be ended once it comes back, and
@@ -23,13 +24,13 @@
 ; from now, the kernel's boot.
 (def cpus_from ((count int) (now int)) Cpus
   (Cpus (max count 1) (array_new (max count 1) 0) ((MapEmpty int OnCpu))
-        (array_new (max count 1) -1) ((MapEmpty int int)) (usage_new count now)))
+        (array_new (max count 1) -1) ((MapEmpty int int)) (usage_new count now) ((MapEmpty int int))))
 
 ; The CPU pid is on, if it is out on one, else the one it last ran on;
 ; -1 if it has not run.
 (def cpus_where ((c Cpus) (pid int)) int
   (match c
-    ((Cpus n held placed act ran use)
+    ((Cpus n held placed act ran use heavy)
       (match (map_get placed pid)
         ((Some p) (.cpu p))
         ((None) (usage_last use pid))))))
@@ -51,9 +52,9 @@
 ; and those out on the CPUs (usage_tick).
 (def cpus_tick ((c Cpus) (now int) (ready int)) Cpus
   (match c
-    ((Cpus n held placed act ran use)
+    ((Cpus n held placed act ran use heavy)
       (let out (map_size placed)
-        (Cpus n held placed act ran (usage_tick use now (add ready out)))))))
+        (Cpus n held placed act ran (usage_tick use now (add ready out)) heavy)))))
 
 ; How many threads the kernel hands one CPU at once: one running and one
 ; to start as soon as it traps, of the at least 2 the host takes.
@@ -63,23 +64,23 @@
 (def cpus_many ((c Cpus)) bool (gt (.count c) 1))
 
 ; How many threads CPU i holds.
-(def cpus_held ((c Cpus) (i int)) int (match c ((Cpus n held placed act ran use) (array_get held i))))
+(def cpus_held ((c Cpus) (i int)) int (match c ((Cpus n held placed act ran use heavy) (array_get held i))))
 
 ; Whether pid's thread is out on a CPU.
-(def cpus_out ((c Cpus) (pid int)) bool (match c ((Cpus n held placed act ran use) (map_has placed pid))))
+(def cpus_out ((c Cpus) (pid int)) bool (match c ((Cpus n held placed act ran use heavy) (map_has placed pid))))
 
 ; How many threads the CPUs hold, handed and not yet taken back.
-(def cpus_out_count ((c Cpus)) int (match c ((Cpus n held placed act ran use) (map_size placed))))
+(def cpus_out_count ((c Cpus)) int (match c ((Cpus n held placed act ran use heavy) (map_size placed))))
 
 ; Whether any CPU holds a thread.
-(def cpus_busy ((c Cpus)) bool (match c ((Cpus n held placed act ran use) (gt (map_size placed) 0))))
+(def cpus_busy ((c Cpus)) bool (match c ((Cpus n held placed act ran use heavy) (gt (map_size placed) 0))))
 
 ; When CPU i was last handed a thread or gave one back; -1 if never.
-(def cpus_active_at ((c Cpus) (i int)) int (match c ((Cpus n held placed act ran use) (array_get act i))))
+(def cpus_active_at ((c Cpus) (i int)) int (match c ((Cpus n held placed act ran use heavy) (array_get act i))))
 
 ; How long pid's thread was last out; -1 if it has not come back yet.
 (def cpus_last_run ((c Cpus) (pid int)) int
-  (match c ((Cpus n held placed act ran use) (match (map_get ran pid) ((None) -1) ((Some t) t)))))
+  (match c ((Cpus n held placed act ran use heavy) (match (map_get ran pid) ((None) -1) ((Some t) t)))))
 
 ; How recently a CPU must have been active, and how briefly each thread
 ; it holds last ran, for cpus_pick to queue a thread behind them: 500 µs
@@ -128,7 +129,7 @@
 (def cpus_chatty ((c Cpus) (i int) (since int)) bool
   (if (ge (cpus_held c i) (cpus_depth)) false
       (lt (cpus_active_at c i) since) false
-      (match c ((Cpus n held placed act ran use) (cpus_brief_on c i (map_keys placed))))))
+      (match c ((Cpus n held placed act ran use heavy) (cpus_brief_on c i (map_keys placed))))))
 
 ; Whether each of pids out on CPU i last ran within cpus_brief_ns.
 (def cpus_brief_on ((c Cpus) (i int) (pids (list int))) bool
@@ -139,12 +140,13 @@
 ; Whether pid is not out on CPU i, or last ran within cpus_brief_ns.
 (def cpus_brief_pid ((c Cpus) (i int) (pid int)) bool
   (match c
-    ((Cpus n held placed act ran use)
+    ((Cpus n held placed act ran use heavy)
       (match (map_get placed pid)
         ((None) true)
         ((Some p)
           (if (eq (.cpu p) i)
-              (let t (cpus_last_run c pid) (and (not (lt t 0)) (le t (cpus_brief_ns))))
+              (let t (cpus_last_run c pid)
+                (and (not (map_has heavy pid)) (and (not (lt t 0)) (le t (cpus_brief_ns)))))
               true))))))
 
 ; The rest of cpus_pick's second choice: CPUs from i on, best the best so
@@ -185,13 +187,40 @@
 ; was long may be computing, and goes to another CPU, and so does one
 ; that has not run yet, which may: a desktop's programs starting
 ; together, each drawing at first, reached the screen in 1.3 s started
-; on CPU 0, as on one CPU, and in 1.0 s started on CPUs of their own.
+; on CPU 0, as on one CPU, and in 1.0 s started on CPUs of their own. Nor
+; is a heavy one kept, however brief its last run.
 (def cpus_keeps ((c Cpus) (pid int)) bool
-  (match c ((Cpus n held placed act ran use) (cpus_brief_in ran pid))))
+  (match c ((Cpus n held placed act ran use heavy) (cpus_brief_in ran heavy pid))))
 
-; Whether ran, runs by pid, keeps one within cpus_keep_ns for pid.
-(def cpus_brief_in ((ran (Map int int)) (pid int)) bool
-  (match (map_get ran pid) ((None) false) ((Some t) (le t (cpus_keep_ns)))))
+; Whether ran, runs by pid, keeps one within cpus_keep_ns for pid, and
+; heavy does not have it.
+(def cpus_brief_in ((ran (Map int int)) (heavy (Map int int)) (pid int)) bool
+  (match (map_get ran pid) ((None) false) ((Some t) (and (le t (cpus_keep_ns)) (not (map_has heavy pid))))))
+
+; How far into a process's turn on CPU 0 a device's interrupt makes it
+; heavy, 1 ms, and for how long, 50 ms from that, or from its last run
+; of 1 ms or more on another CPU. It computes between its messages, as
+; sshd deciphers 32 KB of a file in 1.6 ms on a Pi 5, so its last run is
+; often brief and says nothing of its next; and while it computes there,
+; what the device woke waits, and the kernel answers no one. An upload to
+; the Pi 5's card had CPU 0 busy and the rest idle so. A long turn alone
+; says too little: one of many calls is long, and processes that wait on
+; each other in turn lose by being handed out. Making every turn of 1 ms
+; heavy took install on QEMU from 3.0 s to 3.8, and install --boot from
+; 5.8 to 8.2; an interrupt 500 µs in, to 3.2 and 6.3; 1 ms in, neither.
+(def cpus_heavy_ns () int 1000000)
+(def cpus_heavy_for_ns () int 50000000)
+
+; heavy after a run of t ns by pid on another CPU, which ended at now: if
+; it has pid, that is kept longer for a run of cpus_heavy_ns or more, and
+; taken out once its time is up; else as it was.
+(def cpus_weighed ((heavy (Map int int)) (pid int) (t int) (now int)) (Map int int)
+  (match (map_get heavy pid)
+    ((None) heavy)
+    ((Some until)
+      (if (ge t (cpus_heavy_ns)) (map_put heavy pid (add now (cpus_heavy_for_ns)))
+          (ge now until) (map_remove heavy pid)
+          heavy))))
 
 ; Whether pid's thread runs on CPU 0 when waiting says whether another
 ; process is ready: if cpus_keeps keeps it; or, though its last run was
@@ -201,22 +230,23 @@
 ; how long anything woken meanwhile waits for it.
 (def cpus_here ((c Cpus) (pid int) (waiting bool)) bool
   (match c
-    ((Cpus n held placed act ran use)
-      (or (cpus_brief_in ran pid) (and (not waiting) (eq (map_size placed) 0))))))
+    ((Cpus n held placed act ran use heavy)
+      (or (cpus_brief_in ran heavy pid) (and (not waiting) (and (eq (map_size placed) 0) (not (map_has heavy pid))))))))
 
 ; Whether any of the ready pids front and back is one cpus_keeps does not
 ; keep on CPU 0 while a CPU from 1 has room for it: one the kernel would
 ; hand out. With no thread out, every CPU has room.
 (def cpus_spreads ((c Cpus) (front (list int)) (back (list int))) bool
   (match c
-    ((Cpus n held placed act ran use)
-      (and (or (cpus_any_out ran front) (cpus_any_out ran back))
+    ((Cpus n held placed act ran use heavy)
+      (and (or (cpus_any_out ran heavy front) (cpus_any_out ran heavy back))
            (if (eq (map_size placed) 0) (gt n 1) (cpus_room c))))))
 
-; Whether any of pids is one cpus_brief_in does not keep, by ran.
-(def cpus_any_out ((ran (Map int int)) (pids (list int))) bool
+; Whether any of pids is one cpus_brief_in does not keep, by ran and
+; heavy.
+(def cpus_any_out ((ran (Map int int)) (heavy (Map int int)) (pids (list int))) bool
   (if (is_empty pids) false
-      (cpus_brief_in ran (head pids)) (cpus_any_out ran (tail pids))
+      (cpus_brief_in ran heavy (head pids)) (cpus_any_out ran heavy (tail pids))
       true))
 
 ; Whether a CPU from 1 has room for another thread.
@@ -249,33 +279,34 @@
 ; running from now, for usage.l0, if the CPU held none.
 (def cpus_place ((c Cpus) (i int) (pid int) (deadline int) (now int)) Cpus
   (match c
-    ((Cpus n held placed act ran use)
+    ((Cpus n held placed act ran use heavy)
       (let was (array_get held i)
         (Cpus n (array_set held i (add was 1))
               (map_put placed pid (OnCpu i deadline false now)) (array_set act i now) ran
-              (usage_placed use i now (eq was 0)))))))
+              (usage_placed use i now (eq was 0)) heavy)))))
 
 ; c with pid, out on a CPU, to be ended once its thread comes back; as it
 ; was if pid is not out.
 (def cpus_doom ((c Cpus) (pid int)) Cpus
   (match c
-    ((Cpus n held placed act ran use)
+    ((Cpus n held placed act ran use heavy)
       (match (map_get placed pid)
         ((None) c)
         ((Some p)
           (match p
             ((OnCpu i deadline doomed at)
-              (Cpus n held (map_put placed pid (OnCpu i deadline true at)) act ran use))))))))
+              (Cpus n held (map_put placed pid (OnCpu i deadline true at)) act ran use heavy))))))))
 
 ; A thread taken back: c without it, and where it was; or c as it was if
 ; its pid was not out.
 (data CpuBack (CpuBack Cpus OnCpu) (CpuNotOut Cpus))
 
 ; pid's thread taken back at now, as CpuBack says: its CPU active then,
-; how long it was out kept for pid, and its run counted (usage_back).
+; how long it was out kept for pid, and weighed (cpus_weighed), and its
+; run counted (usage_back).
 (def cpus_back ((c Cpus) (pid int) (now int)) CpuBack
   (match c
-    ((Cpus n held placed act ran use)
+    ((Cpus n held placed act ran use heavy)
       (match (map_get placed pid)
         ((None) (CpuNotOut c))
         ((Some p)
@@ -284,12 +315,21 @@
               (CpuBack (Cpus n (array_set held i (max 0 (sub (array_get held i) 1)))
                              (map_remove placed pid) (array_set act i now)
                              (map_put ran pid (max 0 (sub now at)))
-                             (usage_back use pid i at now))
+                             (usage_back use pid i at now)
+                             (cpus_weighed heavy pid (sub now at) now))
                        p))))))))
 
 ; c without what it kept of pid's runs, once pid has ended.
 (def cpus_forget ((c Cpus) (pid int)) Cpus
-  (.ran c (map_remove (.ran c) pid)))
+  (let c2 (.ran c (map_remove (.ran c) pid))
+    (.heavy c2 (map_remove (.heavy c2) pid))))
+
+; c with pid, whose turn on CPU 0 a device interrupted at now, t ns in,
+; heavy if t is cpus_heavy_ns or more, and another CPU can take it.
+(def cpus_interrupted ((c Cpus) (pid int) (t int) (now int)) Cpus
+  (if (or (lt t (cpus_heavy_ns)) (not (cpus_many c)))
+      c
+      (.heavy c (map_put (.heavy c) pid (add now (cpus_heavy_for_ns))))))
 
 ; ---------------------------------------------------------- what came back
 

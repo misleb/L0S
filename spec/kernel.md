@@ -46,7 +46,13 @@ back, which on QEMU costs more than the call. Each pass of
    ready together run together; and so does one that has not run yet,
    or whose last run was longer, which may be computing, unless it is
    the only one ready and no other CPU holds a process, when nothing
-   waits for CPU 0 and it runs there too (`cpus_here`). A turn the
+   waits for CPU 0 and it runs there too (`cpus_here`). A process whose
+   turn on CPU 0 a device interrupts 1 ms or more in is heavy
+   (`cpus_heavy_ns`): it computes between its messages, as `sshd`
+   deciphering a file does, while what the device woke waits. It goes to
+   another CPU, however brief its last run and whatever else is ready,
+   until 50 ms have passed since that or since its last run of 1 ms or
+   more there. A turn the
    timer ends counts as the process's run, so one that computes on CPU
    0 is handed out at its next pass. Each
    other CPU holds at most two processes, one running and one to start
@@ -446,8 +452,7 @@ exhausted` and 38 MB free behind a reserve of 32 MB.
   when it comes back, within its slice. L0's `cpu_wait` gives back a
   CPU's trap before a device's interrupt, so a kernel kept busy by traps
   takes interrupts late. Several CPUs have run on QEMU's aarch64 board
-  and the Pi 5, whose four booted with processes on three before CPU 0
-  ran brief processes too; the Pi 5 has not booted since that change.
+  and the Pi 5.
   L0 starts no other CPU on the riscv64 board.
 - **On QEMU, more CPUs gain only where processes compute.** A call made
   on another CPU is a trip through the rings to CPU 0 and back, which
