@@ -313,18 +313,26 @@ notices, and no byte is written to one that is not the player's.
 | Esc, a remote's Back | the slideshows screen, if it opened the show (so does a remote's Home), or the menu | the menu | close it |
 | Q, or F11 from the desktop | end | end | end |
 | 1 | captions shown, or left out | | |
+| 2, 3 | slides shorter, longer | | |
 | 7 | the show goes round, or ends after its last slide | | |
 
 The serial line takes the same as words, a line each: `next`, `prev`,
 `pause`, `quit`, `up`, `down`, `left`, `right`, `enter`, `esc`,
-`captions` (the key 1) and `repeat` (7). The menu is Back to Raspberry Pi
+`captions` (the key 1), `shorter` (2), `longer` (3) and `repeat` (7). The menu is Back to Raspberry Pi
 OS, which asks the Pi's firmware to boot its other system once and restarts, or, from the desktop, Back to the
 Desktop, which ends the player; Restart; and Power off. Where the driver
 serves no `stack` there is no menu, and Esc ends the player.
 
 A show plays as it was made until a setting is changed (`settings.l0`).
 Captions left out stay out for every show until the player ends; repeat
-starts with each show as its `loop` says. A caption that is up goes at
+starts with each show as its `loop` says. Slides last 50, 75, 100, 150, 200
+or 300 hundredths of the time the show gives them, the next step down or up
+at each press, for every show until the player ends; a slide with a clip
+keeps its own time, and so does one shown until a key. A pan or zoom is
+stretched with its slide, so that slides joined stay joined. The slide on
+the screen has its time left reckoned again, and is over at once if it has
+had it, but not before its transition has ended; its pan goes on from where
+it is. Transitions and the captions' delay are as they were. A caption that is up goes at
 once, and comes back at once. What a key did is said on a short line over
 the slide, `Captions off`, at the top of the screen for 2 s, and as
 `PLAYER set: ` on standard output (`toast.l0`). Its two buffers are made

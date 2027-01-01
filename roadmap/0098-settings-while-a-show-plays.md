@@ -81,7 +81,7 @@ once shows have sound, and settings kept from one start to the next.
 - [x] **Settings in the player**: a record of them, the number keys and the
   same as typed words, captions and repeat by it, and the line that says
   what was done.
-- [ ] **Slide time**, its pans, zooms and joined slides with it.
+- [x] **Slide time**, its pans, zooms and joined slides with it.
 - [ ] **Transitions, and pans and zooms**, left out.
 - [ ] **Shuffle**.
 - [ ] **The panel**.
@@ -111,3 +111,8 @@ once shows have sound, and settings kept from one start to the next.
   show. In a slide that zooms by 64ths, with the line shown seven times,
   its buffers made the first, 898 frames came in 14,967 ms, the longest gap
   18 ms: none missed.
+- 2026-12-31: slide time, by key and by word, tested on the host and, for
+  the key, the word and what is said, on QEMU.
+- 2026-12-31: on a Pi 5 at 3840×2160 the slide time was changed 23 times in
+  a show of joined zooms, from 50 to 300 hundredths and back. By eye it
+  stayed smooth and joined; the frames missed have not been read.

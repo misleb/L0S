@@ -99,6 +99,11 @@ waits_for '^PLAYER set: Captions off'
 printf 'captions\n' >&3
 waits_for '^PLAYER set: Captions on'
 ok "the key 1 and the word captions change that setting"
+monitor "sendkey 2"
+waits_for '^PLAYER set: Slide time 75%'
+printf 'longer\n' >&3
+waits_for '^PLAYER set: Slide time 100%'
+ok "the key 2 and the word longer change the slide time"
 printf 'pause\n' >&3
 waits_for '^PLAYER resumed'
 
