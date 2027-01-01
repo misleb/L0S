@@ -1,6 +1,6 @@
 # 0099: One show as one file, to give and to take in
 
-Track: Display · Status: idea · Needs: 0097 · Spec: slideshow.md, programs.md, testing.md
+Track: Display · Status: idea · Needs: 0100 · Spec: slideshow.md, programs.md, testing.md
 
 ## Why
 
@@ -36,10 +36,9 @@ one and anybody with L0S could play it.
 
 - **The slideshows screen** is what stands in the way. A grid's `pages` are
   whole pictures, drawn by whatever made the bundle, so a show added to the
-  catalog is on none. The player would have to draw the page itself, from
-  each show's cover and title, the title in the font service's letters
-  ([0097](0097-player-text-from-font.md)). A catalog may already carry a
-  `title` and a `thumb` for each show, which L0S passes over.
+  catalog is on none. [0100](0100-slideshows-screen-drawn.md) has the
+  player draw the screen itself, from each show's own cover and title, and
+  comes first.
 - **Names**: an asset is named by its digest, so two shows that share a
   picture share its file. L0S does not check that a file has the digest it
   is named by; taking in a stranger's file, it would have to.
@@ -67,3 +66,5 @@ To be written.
 
 - 2026-12-31: written. Nothing tried but the sizes above, measured on a
   host.
+- 2026-12-31: the slideshows screen drawn by the player made a goal of its
+  own, 0100, which this waits for.
