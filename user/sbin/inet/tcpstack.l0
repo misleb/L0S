@@ -80,11 +80,12 @@
 ; as for an idle connection, whose timer is off.
 (def tcp_due ((s Stack)) int (soonest_deadline (map_values (tcp_conns s)) 0))
 
-; The soonest deadline of cs's running timers and best, 0 for none.
+; The soonest of when each of cs must be looked at (c_wake: its timer,
+; or an acknowledgement it owes) and best, 0 for none.
 (def soonest_deadline ((cs (list Conn)) (best int)) int
   (if (is_empty cs)
       best
-      (let d (c_deadline (head cs))
+      (let d (c_wake (head cs))
         (soonest_deadline (tail cs) (if (eq d 0) best (eq best 0) d (min best d))))))
 
 ; The stack with connection c in its table, and without connection id.
@@ -98,22 +99,27 @@
 
 ; A ring for a connection of the process pid's, its data put there for
 ; it (tcp.l0's TcpRing): tcp_ring_pages of shared memory, shared with
-; pid; or none if they cannot be had, as under l0 test, and the
-; connection's data then goes in its notices.
+; pid, and the sending pages after them, which are not until it asks for
+; them (sending ID); or none if they cannot be had, as under l0 test, and
+; the connection's data then goes in its notices.
 (def tcp_ring_new ((pid int)) (Option TcpRing)
-  (match (shm_region (tcp_ring_pages) "a connection's ring")
+  (match (shm_region (tcp_shared_pages) "a connection's ring")
     ((NoShmRegion why) ((None TcpRing)))
     ((ShmRegion va g)
       (match (shm_share_to va (tcp_ring_pages) pid "a connection's ring")
-        ((Ok there) (Some (TcpRing va there g 0 0 0 0)))
-        ((Err why) (let z (shm_region_free va (tcp_ring_pages) g) ((None TcpRing))))))))
+        ((Ok there) (Some (TcpRing va there g 0 0 0 0 0)))
+        ((Err why) (let z (shm_region_free va (tcp_shared_pages) g) ((None TcpRing))))))))
+
+; The pages a connection has for its ring and, after it, for what its
+; process sends.
+(def tcp_shared_pages () int (add (tcp_ring_pages) (tcp_tx_pages)))
 
 ; A ring given up as its connection is: inet's region closed and its
 ; pages unmapped, freed once the process has given them up too.
 (def tcp_ring_free ((r (Option TcpRing))) int
   (match r
     ((None) 0)
-    ((Some x) (let z (shm_region_free (.va x) (tcp_ring_pages) (.region x)) 0))))
+    ((Some x) (let z (shm_region_free (.va x) (tcp_shared_pages) (.region x)) 0))))
 
 ; The step st, its connection given the ring r.
 (def tcp_with_ring ((st TcpStep) (r (Option TcpRing))) TcpStep
@@ -461,19 +467,23 @@
       (match (map_get (tcp_conns s) (head ids))
         ((None) (tcp_ticked_ids s (tail ids) now))
         ((Some c)
-          (if (or (eq (c_deadline c) 0) (lt now (c_deadline c)))
+          (if (or (eq (c_wake c) 0) (lt now (c_wake c)))
               (tcp_ticked_ids s (tail ids) now)
               (tcp_ticked_ids (tcp_run s (tcp_tick c now)) (tail ids) now))))))
 
 ; -------------------------------------------------------------------- requests
 
 ; A client's request that is about TCP, from the process pid from, whose reply
-; port is reply, with its words ws and the lines after its first.
-(def tcp_request ((s Stack) (reply int) (from int) (op (list int)) (ws (list (list int))) (rest (list int))) (Served Stack)
+; port is reply, with its words ws. A write that has any comes to
+; tcp_req_write as bytes, from inet.l0's requested; one with none names
+; no connection.
+(def tcp_request ((s Stack) (reply int) (from int) (op (list int)) (ws (list (list int)))) (Served Stack)
   (if (eq op "connect") (tcp_req_connect s from ws)
       (eq op "listen") (tcp_req_listen s from ws)
       (eq op "unlisten") (tcp_req_unlisten s from ws)
-      (eq op "write") (tcp_req_write s reply from ws rest)
+      (eq op "write") (tcp_req_write s reply from ws (no_data))
+      (eq op "sending") (tcp_req_sending s from ws)
+      (eq op "put") (tcp_req_put s reply from ws)
       (eq op "finish") (tcp_req_finish s from ws)
       (eq op "reset") (tcp_req_reset s from ws)
       (eq op "took") (tcp_req_took s from ws)
@@ -566,18 +576,63 @@
 ; tcp_send_limit, refused with error: full HELD, the connection as it
 ; was, and its owner told tcp ID room N once there is room again. One
 ; that names none, as before, resets the connection then.
-(def tcp_req_write ((s Stack) (reply int) (from int) (ws (list (list int))) (content (list int))) (Served Stack)
+(def tcp_req_write ((s Stack) (reply int) (from int) (ws (list (list int))) (content bytes)) (Served Stack)
+  (match (tcp_owned s from ws)
+    ((Err why) (served_error s why))
+    ((Ok c) (tcp_written s reply c content))))
+
+; content given to connection c, as tcp_req_write says.
+(def tcp_written ((s Stack) (reply int) (c Conn) (content bytes)) (Served Stack)
+  (if (not (accepts_data c))
+      (served_error s "the connection is not open for writing")
+      (tcp_fits c (bytes_len content))
+      (let st (tcp_send c (clock_ns) content)
+        (Served (tcp_run s st) (append "ok " (digits (bytes_len (.queue (.conn st)))))))
+      (gt reply 0)
+      (Served (tcp_run s (tcp_refuse c)) (append "error: full " (digits (bytes_len (.queue c)))))
+      (Served (tcp_run s (tcp_abort c "overflow")) "error: too much data waits to be sent")))
+
+; sending ID: connection ID's sending pages shared with its process, and
+; where it has them; the same again if they have been.
+(def tcp_req_sending ((s Stack) (from int) (ws (list (list int)))) (Served Stack)
   (match (tcp_owned s from ws)
     ((Err why) (served_error s why))
     ((Ok c)
-      (if (not (accepts_data c))
-          (served_error s "the connection is not open for writing")
-          (tcp_fits c (length content))
-          (let st (tcp_send c (clock_ns) content)
-            (Served (tcp_run s st) (append "ok " (digits (length (.queue (.conn st)))))))
-          (gt reply 0)
-          (Served (tcp_run s (tcp_refuse c)) (append "error: full " (digits (length (.queue c)))))
-          (Served (tcp_run s (tcp_abort c "overflow")) "error: too much data waits to be sent")))))
+      (match (.ring c)
+        ((None) (served_error s "the connection has no ring"))
+        ((Some r)
+          (if (not (eq (.tx r) 0))
+              (Served s (append "sending " (digits (.tx r))))
+              (match (shm_share_to (add (.va r) (tcp_ring_size)) (tcp_tx_pages) from "a connection's owner")
+                ((Err why) (served_error s why))
+                ((Ok there) (Served (tcp_put s (.ring c (Some (.tx r there)))) (append "sending " (digits there)))))))))))
+
+; put ID AT N: the N bytes at AT in connection ID's sending pages given
+; to it, as a write's are: copied out of them before the answer, so they
+; are its process's again.
+(def tcp_req_put ((s Stack) (reply int) (from int) (ws (list (list int)))) (Served Stack)
+  (match (tcp_owned s from ws)
+    ((Err why) (served_error s why))
+    ((Ok c)
+      (match (.ring c)
+        ((None) (served_error s "the connection has no ring"))
+        ((Some r)
+          (match (if (eq (.tx r) 0) ((None TcpSpan)) (tcp_put_span (tail ws)))
+            ((None) (served_error s "put ID AT N, within the connection's sending pages"))
+            ((Some sp) (tcp_written s reply c (region_get_bytes (.region r) (add (tcp_ring_size) (.at sp)) (.n sp))))))))))
+
+; The run of the sending pages put's words AT N name, or none if they are
+; not two numbers or the run is not within them.
+(def tcp_put_span ((ws (list (list int)))) (Option TcpSpan)
+  (match (word_numbers ws)
+    ((None) ((None TcpSpan)))
+    ((Some ns)
+      (if (not (eq (length ns) 2))
+          ((None TcpSpan))
+          (let (at (nth ns 0) n (nth ns 1) size (tcp_tx_size))
+            (if (and (and (ge at 0) (le at size)) (and (ge n 0) (le n (sub size at))))
+                (Some (TcpSpan at n))
+                ((None TcpSpan))))))))
 
 ; finish ID: connection ID closed once its data is sent.
 (def tcp_req_finish ((s Stack) (from int) (ws (list (list int)))) (Served Stack)

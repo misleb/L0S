@@ -42,6 +42,12 @@
 ;                           taken and the connection kept, and a room
 ;                           notice once there is room. With no reply
 ;                           port, more than 16384 resets the connection
+;   sending ID              sending VA: two pages at VA in the client, for
+;                           what connection ID is to send: error if it
+;                           has no ring
+;   put ID AT N             as write, of the N bytes the client put at AT
+;                           in those pages, which are its own again once
+;                           this is answered
 ;   finish ID               ok: connection ID closed once its data is sent
 ;   reset ID                ok: connection ID given up, with a reset
 ;   took ID N               nothing: connection ID's owner has read its
@@ -435,6 +441,12 @@
 ; slows the peer, and loses nothing.
 (def tcp_ring_pages () int 16)
 
+; The pages a connection's process puts what it sends in, for inet to
+; take (put), and how many bytes they hold: as much as there is room for
+; when inet says there is some, half of what it holds.
+(def tcp_tx_pages () int 2)
+(def tcp_tx_size () int (mul (tcp_tx_pages) (page_size)))
+
 ; A run of a ring's bytes: where it starts and how many.
 (data TcpSpan (TcpSpan (at int) (n int)))
 
@@ -450,8 +462,13 @@
         (cons (TcpSpan at first) (cons (TcpSpan 0 (sub n first)) (nil TcpSpan))))))
 
 ; A connection's ring as its process reads it: where it is, the region
-; over it, and how many bytes from the connection's first it has read.
-(data TcpRx (TcpRx (va int) (region IoRegion) (got int)))
+; over it, and how many bytes from the connection's first it has read;
+; and the pages it puts what it sends in, if it has them.
+(data TcpRx (TcpRx (va int) (region IoRegion) (got int) (tx (Option TcpTx))))
+
+; A connection's sending pages, as its process has them: where they are,
+; and the region over them.
+(data TcpTx (TcpTx (va int) (region IoRegion)))
 
 ; The ring at va, opened to read, or none for va 0 (a connection inet
 ; gave no ring, which tells its data in its notices) or a ring that
@@ -460,8 +477,31 @@
   (if (eq va 0)
       ((None TcpRx))
       (match (dma_open va (tcp_ring_pages))
-        ((IoRegionOpened g) (Some (TcpRx va g 0)))
+        ((IoRegionOpened g) (Some (TcpRx va g 0 ((None TcpTx)))))
         ((IoRegionFailed fault why) ((None TcpRx))))))
+
+; The same, of connection id, with its sending pages too, asked of inet:
+; what it is given to write then goes in them (tcp_write_bytes). Without
+; them, as from an inet that has none to give, it goes in messages.
+(def tcp_rings_open ((n Inet) (id int) (va int)) (Option TcpRx)
+  (match (tcp_rx_open va)
+    ((None) ((None TcpRx)))
+    ((Some rx) (Some (.tx rx (tcp_tx_open (tcp_sending_of (inet_ask n (append "sending " (digits id))))))))))
+
+; Where sending's answer r says the pages are, 0 if it says they are
+; nowhere.
+(def tcp_sending_of ((r (list int))) int
+  (let ws (split_spaces r)
+    (if (and (eq (length ws) 2) (and (eq (head ws) "sending") (is_number (nth ws 1)))) (int_prefix (nth ws 1) 0) 0)))
+
+; The sending pages at va, opened to write, or none for va 0 or pages
+; that cannot be opened.
+(def tcp_tx_open ((va int)) (Option TcpTx)
+  (if (eq va 0)
+      ((None TcpTx))
+      (match (dma_open va (tcp_tx_pages))
+        ((IoRegionOpened g) (Some (TcpTx va g)))
+        ((IoRegionFailed fault why) ((None TcpTx))))))
 
 ; What a read of a ring gave: the bytes, and the ring after.
 (data TcpRxTook (TcpRxTook bytes TcpRx))
@@ -478,10 +518,16 @@
       (rev acc)
       (tcp_rx_spans g (tail ss) (cons (region_get_bytes g (.at (head ss)) (.n (head ss))) acc))))
 
-; rx given up once its connection is: the region closed and the pages
-; unmapped, freed once inet has given them up too.
+; rx given up once its connection is, its sending pages too: the regions
+; closed and the pages unmapped, freed once inet has given them up too.
 (def tcp_rx_free ((rx TcpRx)) int
-  (match (shm_region_free (.va rx) (tcp_ring_pages) (.region rx))
+  (let z (match (.tx rx) ((None) 0) ((Some t) (tcp_pages_free (.va t) (tcp_tx_pages) (.region t))))
+    (tcp_pages_free (.va rx) (tcp_ring_pages) (.region rx))))
+
+; The n pages at va, with the region g over them, given up: 0, or -1 if
+; they are not this process's.
+(def tcp_pages_free ((va int) (n int) (g IoRegion)) int
+  (match (shm_region_free va n g)
     ((ShmUnmapped) 0)
     ((ShmUnmapNotYours) -1)
     ((ShmUnmapTooMany) -1)))
@@ -652,32 +698,60 @@
 ; it stopped short, empty if all was written.
 (data TcpWrote (TcpWrote (list bytes) (list int)))
 
-; The bytes of b from i up to j given to connection id, whose notices
-; come to np, in write requests of at most tcp_write_max bytes, each
-; answered to the client's reply port. Each request's head is made once
-; and joined to its piece as bytes. A write inet refuses as full is sent
-; again once a room notice says there is room, and every other notice
-; that comes to np meanwhile is kept and given back, so none is lost.
-(def tcp_write_bytes ((n Inet) (np int) (id int) (b bytes) (i int) (j int)) TcpWrote
+; How a connection's data goes to inet: in write requests, after this
+; head; or in its sending pages, each piece told of by a put.
+(data TcpWay (InMessages bytes) (InPages TcpTx))
+
+; The way of the connection whose ring is rx: its sending pages if it has
+; them. Each write's head, answered to rp, is made once.
+(def tcp_way_of ((rx (Option TcpRx)) (rp int) (id int)) TcpWay
+  (match (match rx ((None) ((None TcpTx))) ((Some r) (.tx r)))
+    ((Some t) (InPages t))
+    ((None) (InMessages (bytes_from_list (request rp (append "write " (append (digits id) (cons 10 (nil int))))))))))
+
+; The most bytes one piece holds.
+(def tcp_way_max ((w TcpWay)) int
+  (match w ((InMessages hdr) (tcp_write_max)) ((InPages t) (tcp_tx_size))))
+
+; The request that gives connection id bytes i up to k of b, answered to
+; rp: the bytes in it, joined to its head, or put in the pages first.
+(def tcp_way_piece ((w TcpWay) (rp int) (id int) (b bytes) (i int) (k int)) bytes
+  (match w
+    ((InMessages hdr) (bytes_concat (cons hdr (cons (bytes_slice b i k) (nil bytes)))))
+    ((InPages t)
+      (let z (put_bytes_range (.region t) 0 b i k)
+        (bytes_from_list (request rp (tcp_put_body id 0 (sub k i))))))))
+
+; put's request body: the n bytes at at in connection id's sending pages.
+(def tcp_put_body ((id int) (at int) (n int)) (list int)
+  (append "put " (unwords (numbers_words (cons id (cons at (cons n (nil int))))))))
+
+; The bytes of b from i up to j given to connection id, whose ring is rx
+; and whose notices come to np: in its sending pages, if it has them, and
+; otherwise in write requests of at most tcp_write_max bytes; each piece
+; answered to the client's reply port before the next. One inet refuses
+; as full is sent again once a room notice says there is room, and every
+; other notice that comes to np meanwhile is kept and given back, so none
+; is lost.
+(def tcp_write_bytes ((n Inet) (np int) (id int) (rx (Option TcpRx)) (b bytes) (i int) (j int)) TcpWrote
   (match n
     ((NoInet why) (TcpWrote (nil bytes) why))
     ((Inet port rp)
-      (let hdr (bytes_from_list (request rp (append "write " (append (digits id) (cons 10 (nil int))))))
-        (match (tcp_write_from port rp np id hdr b i j (nil bytes))
-          ((TcpWrote kept why) (TcpWrote (rev kept) why)))))))
+      (match (tcp_write_from port rp np id (tcp_way_of rx rp id) b i j (nil bytes))
+        ((TcpWrote kept why) (TcpWrote (rev kept) why))))))
 
 ; The rest of tcp_write_bytes, from i on, the notices kept so far
 ; reversed in kept, and given back so.
-(def tcp_write_from ((port int) (rp int) (np int) (id int) (hdr bytes) (b bytes) (i int) (j int) (kept (list bytes))) TcpWrote
+(def tcp_write_from ((port int) (rp int) (np int) (id int) (w TcpWay) (b bytes) (i int) (j int) (kept (list bytes))) TcpWrote
   (if (ge i j)
       (TcpWrote kept "")
-      (let (k (min j (add i (tcp_write_max)))
-            r (tcp_write_asked port rp (bytes_concat (cons hdr (cons (bytes_slice b i k) (nil bytes)))) 0))
-        (if (starts_with r "ok") (tcp_write_from port rp np id hdr b k j kept)
+      (let (k (min j (add i (tcp_way_max w)))
+            r (tcp_write_asked port rp (tcp_way_piece w rp id b i k) 0))
+        (if (starts_with r "ok") (tcp_write_from port rp np id w b k j kept)
             (starts_with r "error: full")
             (match (tcp_room_wait np id kept)
               ((TcpWrote kept2 why)
-                (if (is_empty why) (tcp_write_from port rp np id hdr b i j kept2) (TcpWrote kept2 why))))
+                (if (is_empty why) (tcp_write_from port rp np id w b i j kept2) (TcpWrote kept2 why))))
             (TcpWrote kept (inet_error r))))))
 
 ; One write request, the message m, sent to inet, again after a

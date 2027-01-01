@@ -14,8 +14,11 @@
 (def nic_pid () int 7)
 (def client () int 55)
 
+; The link to a driver that shares no pages.
+(def my_link () Link (Link 100 (nic_pid) (my_mac) ((None NicPool))))
+
 (def stack0 () Stack
-  (fresh_stack (Link 100 (nic_pid) (my_mac)) (Config (me) (ip_mask 24) (gw) (ip_of 10 0 2 3) 0)))
+  (fresh_stack (my_link) (Config (me) (ip_mask 24) (gw) (ip_of 10 0 2 3) 0)))
 
 ; The bytes of a message from pid from with payload, as inet receives it.
 (def msg_from ((from int) (payload (list int))) bytes
@@ -39,10 +42,11 @@
   (if (is_empty os)
       (rev acc)
       (match (head os)
-        ((Out port payload dest)
-          (match (nic_sent_frame (request_body (bytes_to_list payload)))
-            ((Some f) (wire_of (tail os) (if (eq dest (ToWire)) (cons f acc) acc)))
-            ((None) (wire_of (tail os) acc)))))))
+        ((OutFrame ps) (wire_of (tail os) (cons (joined ps) acc)))
+        ((Out port payload dest) (wire_of (tail os) acc)))))
+
+; The pieces ps joined, as a list.
+(def joined ((ps (list bytes))) (list int) (bytes_to_list (bytes_concat ps)))
 
 ; What s has to tell its clients, each as PORT: PAYLOAD, in order.
 (def told ((s Stack)) (list (list int)) (told_of (outs s) (nil (list int))))
@@ -51,23 +55,28 @@
   (if (is_empty os)
       (rev acc)
       (match (head os)
+        ((OutFrame ps) (told_of (tail os) acc))
         ((Out port payload dest)
-          (told_of (tail os) (if (eq dest (ToWire)) acc (cons (append (digits port) (append ": " (bytes_to_list payload))) acc)))))))
+          (told_of (tail os) (cons (append (digits port) (append ": " (bytes_to_list payload))) acc))))))
 
 ; s with what it had to send gone, as if it had sent it.
 (def cleared ((s Stack)) Stack (.o s (nil Out)))
 
 ; A frame to me from the gateway, of IPv4 carrying payload of proto, from src.
 (def ip_frame ((src int) (proto int) (payload (list int))) (list int)
-  (eth_frame (my_mac) (gw_mac) (eth_ipv4) (ipv4_packet src (me) proto 1 payload)))
+  (joined (eth_frame (my_mac) (gw_mac) (eth_ipv4) (ipv4_packet src (me) proto 1 (one_piece payload)))))
+
+; A frame of ARP packet a from the gateway's card, or another's, to dst.
+(def arp_frame ((dst (list int)) (src (list int)) (a Arp)) (list int)
+  (joined (eth_frame dst src (eth_arp) (one_piece (arp_bytes a)))))
 
 ; The gateway's ARP request for my address.
 (def gw_asks () (list int)
-  (eth_frame (mac_broadcast) (gw_mac) (eth_arp) (arp_bytes (Arp (arp_request) (gw_mac) (gw) (zeros 6) (me)))))
+  (arp_frame (mac_broadcast) (gw_mac) (Arp (arp_request) (gw_mac) (gw) (zeros 6) (me))))
 
 ; The gateway's ARP reply to my request.
 (def gw_answers () (list int)
-  (eth_frame (my_mac) (gw_mac) (eth_arp) (arp_bytes (Arp (arp_reply) (gw_mac) (gw) (my_mac) (me)))))
+  (arp_frame (my_mac) (gw_mac) (Arp (arp_reply) (gw_mac) (gw) (my_mac) (me))))
 
 ; A stack that knows the gateway's card.
 (def knowing () Stack (cleared (from_wire (stack0) (gw_answers))))
@@ -185,14 +194,13 @@
 
 ; A request for another's address teaches nothing, and is not answered.
 (def test_arp_others () int
-  (let s (from_wire (stack0) (eth_frame (mac_broadcast) (gw_mac) (eth_arp)
-                                         (arp_bytes (Arp (arp_request) (gw_mac) (gw) (zeros 6) (ip_of 10 0 2 9)))))
+  (let s (from_wire (stack0) (arp_frame (mac_broadcast) (gw_mac) (Arp (arp_request) (gw_mac) (gw) (zeros 6) (ip_of 10 0 2 9))))
     (add (check_int "nothing sent" (length (wire s)) 0)
          (check_str "nothing learnt" (arp_text s) ""))))
 
 ; A frame for another card is passed over.
 (def test_other_card () int
-  (let s (from_wire (stack0) (eth_frame (gw_mac) (my_mac) (eth_arp) (arp_bytes (Arp (arp_request) (gw_mac) (gw) (zeros 6) (me)))))
+  (let s (from_wire (stack0) (arp_frame (gw_mac) (my_mac) (Arp (arp_request) (gw_mac) (gw) (zeros 6) (me))))
     (check_str "dropped" (stats_text s) "rx 1 tx 0 dropped 1 arp 0")))
 
 ; ---------------------------------------------------------- echo requests
@@ -343,7 +351,7 @@
 
 ; A stack with no address yet, and the xid of its exchange.
 (def bare () Stack
-  (fresh_stack (Link 100 (nic_pid) (my_mac)) (no_config)))
+  (fresh_stack (my_link) (no_config)))
 
 (def xid () int 777)
 
@@ -369,7 +377,7 @@
 ; A frame from the gateway's card, QEMU's server, carrying content from
 ; port 67 to dst's port 68.
 (def server_frame ((dst_mac (list int)) (dst int) (content (list int))) (list int)
-  (eth_frame dst_mac (gw_mac) (eth_ipv4) (ipv4_packet (gw) dst (proto_udp) 1 (udp_bytes (gw) dst 67 68 content))))
+  (joined (eth_frame dst_mac (gw_mac) (eth_ipv4) (ipv4_packet (gw) dst (proto_udp) 1 (one_piece (udp_bytes (gw) dst 67 68 content))))))
 
 ; The server's message m, broadcast; and sent to the address it gives.
 (def broadcast_of ((m (list int))) (list int) (server_frame (mac_broadcast) (ip_broadcast) m))
@@ -730,7 +738,7 @@
                   (frame_segs (tail fs) acc))))))))
 
 ; A frame to me from the gateway carrying TCP segment sg.
-(def peer_frame ((sg Seg)) (list int) (ip_frame (gw) (proto_tcp) (tcp_bytes (gw) (me) sg)))
+(def peer_frame ((sg Seg)) (list int) (ip_frame (gw) (proto_tcp) (joined (tcp_bytes (gw) (me) sg))))
 
 ; s after the gateway sent segment sg.
 (def from_peer_seg ((s Stack) (sg Seg)) Stack (from_wire s (peer_frame sg)))
@@ -1044,7 +1052,11 @@
   (add (check_int "none" (soonest_deadline (nil Conn) 0) 0)
        (check_int "soonest" (soonest_deadline (map_values (tcp_conns (tcp_opened))) 5) 5)))
 
-; The alarm is set when a timer is due and the alarm is not set for it.
+; The alarm is set when a timer is due and the alarm would not ring by
+; then; one that rings sooner is left.
+(def test_alarm_sooner_left () int
+  (check_bool "left" (alarm_wanted 9 7) false))
+
 (def test_alarm_wanted () int
   (add (check_bool "no timer" (alarm_wanted 0 7) false)
        (add (check_bool "set already" (alarm_wanted 7 7) false)
@@ -1116,7 +1128,7 @@
 (def ring_up ((put int) (told int) (took int)) Stack
   (let (u (tcp_up)
         c (match (map_get (tcp_conns u) 1) ((Some x) x) ((None) (head (map_values (tcp_conns u))))))
-    (tcp_put u (.ring c (Some (TcpRing 0 3925868544 (IoRegion 0) put put took told))))))
+    (tcp_put u (.ring c (Some (TcpRing 0 3925868544 (IoRegion 0) put put took told 0))))))
 
 ; The ring of connection id in s, as TOLD/TOOK, or none.
 (def ring_text ((s Stack) (id int)) (list int)
@@ -1142,6 +1154,86 @@
   (add (check_str "past" (served_text (tcp_req_took (ring_up 150 100 0) 30 (cons "1" (cons "120" (nil (list int)))))) "error: the ring has told 100")
        (add (check_str "behind" (served_text (tcp_req_took (ring_up 150 100 50) 30 (cons "1" (cons "40" (nil (list int)))))) "error: the ring has told 100")
             (check_str "another's" (served_text (tcp_req_took (ring_up 150 100 0) 31 (cons "1" (cons "100" (nil (list int)))))) "error: connection 1 is not yours"))))
+
+; put's run: within the 8192 bytes of the sending pages, or none.
+(def put_text ((ws (list (list int)))) (list int)
+  (match (tcp_put_span ws) ((None) "none") ((Some sp) (append (digits (.at sp)) (cons 43 (digits (.n sp)))))))
+
+(def test_put_span () int
+  (add (check_str "all of them" (put_text (split_spaces "0 8192")) "0+8192")
+       (add (check_str "the last byte" (put_text (split_spaces "8191 1")) "8191+1")
+            (check_str "nothing, at the end" (put_text (split_spaces "8192 0")) "8192+0"))))
+
+(def test_put_span_bad () int
+  (add (check_str "past the end" (put_text (split_spaces "1 8192")) "none")
+       (add (check_str "from past it" (put_text (split_spaces "8193 0")) "none")
+            (check_str "one number" (put_text (split_spaces "1")) "none"))))
+
+; sending and put need a ring, and put the pages, asked for first; and
+; both only of the process's own connection.
+(def test_sending_refused () int
+  (add (check_strs "no ring" (told (asked_of (tcp_up) (client) "sending 1")) (one_wire "55: error: the connection has no ring"))
+       (add (check_strs "no pages yet" (told (asked_of (ring_up 0 0 0) (client) "put 1 0 5")) (one_wire "55: error: put ID AT N, within the connection's sending pages"))
+            (check_strs "another's" (told (message (ring_up 0 0 0) 31 (msg_from 31 (request 55 "sending 1")))) (one_wire "55: error: connection 1 is not yours")))))
+
+; ------------------------------------------------------- the driver's pages
+
+; A pool whose pages are never read or written here: 32 to take frames
+; from, and two slots to send from, the second free; no frame is done
+; with yet.
+(def pool0 () NicPool (NicPool (IoRegion 0) 32 (IoRegion 0) 1 (cons 2048 (nil int)) (nil int)))
+(def pooled () Stack (with_pool (stack0) (pool0)))
+
+; A pool's free slots, then the frames done with.
+(def pool_text ((s Stack)) (list int)
+  (match (.pool (.l s))
+    ((None) "none")
+    ((Some p) (append (unwords (numbers_words (.free p))) (append " / " (unwords (numbers_words (.undone p))))))))
+
+; The bytes b from the driver, as the message they come in.
+(def from_driver ((s Stack) (b bytes)) Stack
+  (message s (nic_pid) (msg_from (nic_pid) (bytes_to_list b))))
+
+; The driver's word that a slot's frame has gone frees it, once; a place
+; that is no slot frees nothing.
+(def test_pool_slots_freed () int
+  (add (check_str "both" (pool_text (from_driver (pooled) (sent_notice (cons 0 (nil int))))) "0 2048 / ")
+       (add (check_str "free already" (pool_text (from_driver (pooled) (sent_notice (cons 2048 (nil int))))) "2048 / ")
+            (check_str "no slots" (pool_text (from_driver (pooled) (sent_notice (cons 4096 (cons 5 (nil int)))))) "2048 / "))))
+
+; A frame said to lie past the driver's 32 pages, or to be too short, is
+; not read: dropped, and given back all the same.
+(def test_pool_frame_outside () int
+  (let s (from_driver (pooled) (shared_notice (cons (FrameAt 131072 60) (cons (FrameAt 2048 13) (nil FrameAt)))))
+    (add (check_str "dropped" (stats_text s) "rx 0 tx 0 dropped 2 arp 0")
+         (check_str "given back" (pool_text s) "2048 / 131072 2048"))))
+
+; The same from another process is a request, and no good one.
+(def test_pool_frame_forged () int
+  (let s (message (pooled) 9 (msg_from 9 (bytes_to_list (sent_notice (cons 0 (nil int))))))
+    (check_str "as it was" (pool_text s) "2048 / ")))
+
+; Under l0 test the driver's port is always full: frames done with are
+; kept to be told of again, and inet wakes for it.
+(def test_pool_done_kept () int
+  (let s (frames_done (with_pool (stack0) (.undone (pool0) (cons 4096 (nil int)))))
+    (add (check_str "kept" (pool_text s) "2048 / 4096")
+         (add (check_int "wakes" (late_due s 1000) (add 1000 (tcp_late_ns)))
+              (check_int "not for nothing" (late_due (pooled) 1000) 0)))))
+
+; Frames the driver could not be told to send are lost, and their slots
+; free again.
+(def test_pool_frames_lost () int
+  (let s (frames_sent (with_pool (stack0) (.free (pool0) (nil int))) (cons (FrameAt 2048 60) (cons (FrameAt 0 60) (nil FrameAt))))
+    (add (check_str "lost" (stats_text s) "rx 0 tx 0 dropped 2 arp 0")
+         (check_str "free" (pool_text s) "0 2048 / "))))
+
+; With no slot free, a frame is not put in one, nor one too big.
+(def test_pool_no_slot () int
+  (add (check_bool "none free" (is_no_slot (slotted (with_pool (stack0) (.free (pool0) (nil int))) (one_piece (zeros 60)))) true)
+       (check_bool "too big" (is_no_slot (slotted (pooled) (one_piece (zeros 1515)))) true)))
+
+(def is_no_slot ((x Slotting)) bool (match x ((Unslotted) true) ((Slotted s f) false)))
 
 ; A connection with no ring takes no took.
 (def test_ring_took_none () int
@@ -1173,13 +1265,13 @@
 
 ; A segment with a wrong checksum is passed over.
 (def test_tcp_bad_checksum () int
-  (let (b (tcp_bytes (gw) (me) (Seg 80 49152 5000 1 (tcp_syn) 4096 0 (no_data)))
+  (let (b (joined (tcp_bytes (gw) (me) (Seg 80 49152 5000 1 (tcp_syn) 4096 0 (no_data))))
         s (from_wire (knowing) (ip_frame (gw) (proto_tcp) (append (take b 5) (cons 77 (drop_n b 6))))))
     (check_str "dropped" (stats_text s) "rx 2 tx 0 dropped 1 arp 1")))
 
 ; TCP to another address, or to everyone, is not for inet.
 (def test_tcp_not_to_us () int
-  (let s (from_wire (knowing) (eth_frame (my_mac) (gw_mac) (eth_ipv4) (ipv4_packet (gw) (ip_of 10 0 2 255) (proto_tcp) 1 (tcp_bytes (gw) (ip_of 10 0 2 255) (peer_syn)))))
+  (let s (from_wire (knowing) (joined (eth_frame (my_mac) (gw_mac) (eth_ipv4) (ipv4_packet (gw) (ip_of 10 0 2 255) (proto_tcp) 1 (tcp_bytes (gw) (ip_of 10 0 2 255) (peer_syn))))))
     (check_int "nothing sent" (length (wire s)) 0)))
 
 ; ---------------------------------------------------------------- requests
@@ -1248,6 +1340,11 @@
               "10.0.2.15/24 via 10.0.2.2, name server 10.0.2.3, card 52:54:00:12:34:56, set by hand, serving inet")
             (check_str "asking" (stack_line (stack0) (Selecting 1))
               "10.0.2.15/24 via 10.0.2.2, name server 10.0.2.3, card 52:54:00:12:34:56, serving inet"))))
+
+; A driver that shares its frames is said to.
+(def test_stack_line_shared () int
+  (check_str "shared" (stack_line (pooled) (Unleased))
+    "10.0.2.15/24 via 10.0.2.2, name server 10.0.2.3, card 52:54:00:12:34:56, its frames shared, set by hand, serving inet"))
 
 ; A time server DHCP named is said after the name server.
 (def test_stack_line_ntp () int

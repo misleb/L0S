@@ -13,9 +13,11 @@
 ; directions, every close of RFC 9293's state diagram but a simultaneous
 ; open; RST, checked against the window (RFC 5961); segments that arrive
 ; out of order, held within the window until what is missing before them
-; comes. What it does not: the timeout is fixed rather than measured, an
-; acknowledgement is sent for every segment (none are delayed), and there
-; is no congestion control, selective acknowledgement, nor urgent data.
+; comes; and an acknowledgement for every second full segment in order,
+; one alone acknowledged after tcp_ack_delay_ns, and anything else at
+; once (RFC 5681, 4.2). What it does not: the timeout is fixed rather than
+; measured, and there is no congestion control, selective
+; acknowledgement, nor urgent data.
 
 ; ----------------------------------------------------------------- constants
 
@@ -38,6 +40,11 @@
 (def tcp_rto_max_ns () int 16000000000)
 (def tcp_tries () int 5)
 (def tcp_time_wait_ns () int 4000000000)
+
+; How long a full segment that came alone waits to be acknowledged, for
+; the next to be acknowledged with it: well under the 200 ms after which
+; a peer may send again.
+(def tcp_ack_delay_ns () int 20000000)
 
 ; How much data the application may have inet hold, sent or not, for a
 ; connection.
@@ -92,10 +99,11 @@
 ; so that the application is told when there is some; the notices
 ; for the application that its port had no room for, in order, which
 ; inet holds and gives it as it takes what came before (tcpstack.l0's
-; tcp_delivered); and the ring its data is put in for the application,
-; if inet could make one.
-(data Conn (Conn (id int) (state int) (ends TcpEnds) (seqs TcpSeqs) (timer TcpTimer) (queue (list int)) (fin bool) (held (list TcpHeld)) (wait bool)
-                 (late (list bytes)) (ring (Option TcpRing))))
+; tcp_delivered); the ring its data is put in for the application, if
+; inet could make one; and the sequence number it last acknowledged, and
+; when an acknowledgement it owes must go, 0 if it owes none.
+(data Conn (Conn (id int) (state int) (ends TcpEnds) (seqs TcpSeqs) (timer TcpTimer) (queue bytes) (fin bool) (held (list TcpHeld)) (wait bool)
+                 (late (list bytes)) (ring (Option TcpRing)) (acked int) (owed int)))
 
 ; The pages a connection's data is put in for its application, shared
 ; with it (inet.l0's tcp_ring_pages): where inet has them and where the
@@ -104,8 +112,10 @@
 ; as the window has room; how many are copied there; how many the
 ; application has said it took (took ID N); and how many it was last
 ; told of (tcp ID data N). The window offered is the ring's room, what
-; is taken less what the application took.
-(data TcpRing (TcpRing (va int) (there int) (region IoRegion) (wrote int) (put int) (took int) (told int)))
+; is taken less what the application took. After the ring's pages are the
+; sending pages (inet.l0's tcp_tx_pages), where the application puts what
+; it writes: where it has them, 0 until it asks for them (sending ID).
+(data TcpRing (TcpRing (va int) (there int) (region IoRegion) (wrote int) (put int) (took int) (told int) (tx int)))
 
 ; The bytes a ring holds.
 (def tcp_ring_size () int (mul (tcp_ring_pages) (page_size)))
@@ -163,8 +173,14 @@
 (def c_set_timer ((c Conn) (deadline int) (rto int) (tries int)) Conn
   (.timer c (TcpTimer deadline rto tries)))
 
+; When c must next be looked at: the sooner of its timer's deadline and
+; of when an acknowledgement it owes must go, 0 for neither.
+(def c_wake ((c Conn)) int
+  (let (d (c_deadline c) a (.owed c))
+    (if (eq d 0) a (eq a 0) d (min a d))))
+
 ; c with its queue of data, and whether it is closed.
-(def c_set_queue ((c Conn) (q (list int)) (f bool)) Conn
+(def c_set_queue ((c Conn) (q bytes) (f bool)) Conn
   (.fin (.queue c q) f))
 
 ; The step with an act.
@@ -197,7 +213,7 @@
   (sub (seq_diff (c_nxt c) (c_una c)) (add (if (syn_pending c) 1 0) (if (fin_unacked c) 1 0))))
 
 ; How much of the queue is not sent yet.
-(def tcp_unsent ((c Conn)) int (sub (length (.queue c)) (tcp_flight c)))
+(def tcp_unsent ((c Conn)) int (sub (bytes_len (.queue c)) (tcp_flight c)))
 
 ; The most data a segment carries: what the peer takes, and no more than a
 ; frame holds.
@@ -235,10 +251,12 @@
 (def tcp_reopened ((c Conn)) TcpStep
   (step_done (say_ack (TcpStep c (nil TcpAct)))))
 
-; The step with a segment of its connection's to send.
+; The step with a segment of its connection's to send. Every segment
+; acknowledges all that has come, so none is owed after it.
 (def say_seg ((st TcpStep) (flags int) (seq int) (mss int) (body bytes)) TcpStep
-  (let c (.conn st)
-    (step_act st (SendSeg (c_raddr c) (tcp_seg c flags seq mss body)))))
+  (let (c (.conn st)
+        sg (SendSeg (c_raddr c) (tcp_seg c flags seq mss body)))
+    (step_act (.conn st (.owed (.acked c (c_rcv c)) 0)) sg)))
 
 ; The step with an acknowledgement of all received to send.
 (def say_ack ((st TcpStep)) TcpStep
@@ -286,7 +304,7 @@
 (def tcp_active ((id int) (owner int) (pid int) (lport int) (raddr int) (rport int) (iss int) (now int)) TcpStep
   (let c (Conn id (tcp_syn_sent) (TcpEnds lport raddr rport owner pid)
                (TcpSeqs iss (seq_add iss 1) 0 0 (tcp_default_mss))
-               (TcpTimer (add now (tcp_rto_ns)) (tcp_rto_ns) 0) (nil int) false (nil TcpHeld) false (nil bytes) ((None TcpRing)))
+               (TcpTimer (add now (tcp_rto_ns)) (tcp_rto_ns) 0) (no_data) false (nil TcpHeld) false (nil bytes) ((None TcpRing)) 0 0)
     (step_done (say_seg (TcpStep c (nil TcpAct)) (tcp_syn) iss (tcp_our_mss) (no_data)))))
 
 ; The step that takes the SYN s, from raddr, to a port a listener holds,
@@ -297,7 +315,7 @@
     ((Seg sport dport seq ack flags window mss body)
       (let c (Conn id (tcp_syn_received) (TcpEnds dport raddr sport owner pid)
                    (TcpSeqs iss (seq_add iss 1) window (seq_add seq 1) (if (gt mss 0) mss (tcp_default_mss)))
-                   (TcpTimer (add now (tcp_rto_ns)) (tcp_rto_ns) 0) (nil int) false (nil TcpHeld) false (nil bytes) ((None TcpRing)))
+                   (TcpTimer (add now (tcp_rto_ns)) (tcp_rto_ns) 0) (no_data) false (nil TcpHeld) false (nil bytes) ((None TcpRing)) 0 0)
         (step_done (say_seg (TcpStep c (nil TcpAct)) (bit_or (tcp_syn) (tcp_ack)) iss (tcp_our_mss) (no_data)))))))
 
 ; -------------------------------------------------------------------- timer
@@ -336,7 +354,8 @@
 ; the application gave if last.
 (def pumped ((st TcpStep) (n int) (last bool)) TcpStep
   (let (c (.conn st)
-        body (bytes_from_list (take (drop_n (.queue c) (tcp_flight c)) n)))
+        from (tcp_flight c)
+        body (bytes_cut (.queue c) from (add from n)))
     (say_seg (.conn st (c_set_nxt c (seq_add (c_nxt c) n)))
              (if last (bit_or (tcp_ack) (tcp_psh)) (tcp_ack)) (c_nxt c) 0 body)))
 
@@ -349,14 +368,18 @@
              (bit_or (tcp_fin) (tcp_ack)) (c_nxt c) 0 (no_data))))
 
 ; Connection c given more data to send, at time now.
-(def tcp_send ((c Conn) (now int) (body (list int))) TcpStep
-  (let st (tcp_pump (TcpStep (c_set_queue c (append (.queue c) body) (.fin c)) (nil TcpAct)) false)
+(def tcp_send ((c Conn) (now int) (body bytes)) TcpStep
+  (let st (tcp_pump (TcpStep (c_set_queue c (bytes_after (.queue c) body) (.fin c)) (nil TcpAct)) false)
     (step_done (tcp_settled st now (c_una c) (.state c)))))
+
+; The bytes of a and then b's: b itself if a is empty.
+(def bytes_after ((a bytes) (b bytes)) bytes
+  (if (eq (bytes_len a) 0) b (bytes_concat (cons a (cons b (nil bytes))))))
 
 ; Whether connection c has room for n bytes more: what it holds, sent or
 ; not, stays within tcp_send_limit.
 (def tcp_fits ((c Conn) (n int)) bool
-  (le (add (length (.queue c)) n) (tcp_send_limit)))
+  (le (add (bytes_len (.queue c)) n) (tcp_send_limit)))
 
 ; Connection c refused a write for want of room: its application is told
 ; when there is room, at once if there is already as much as roomed
@@ -382,10 +405,12 @@
 
 ; Connection c at time now: if its timer has run out, the first thing not
 ; acknowledged is sent again, with the timeout doubled, or the connection
-; is given up for lack of an answer, or, in TIME-WAIT, gone.
+; is given up for lack of an answer, or, in TIME-WAIT, gone. An
+; acknowledgement it owes goes first, if it is time.
 (def tcp_tick ((c Conn) (now int)) TcpStep
-  (let st (TcpStep c (nil TcpAct))
-    (if (or (eq (c_deadline c) 0) (lt now (c_deadline c))) st
+  (let (st0 (TcpStep c (nil TcpAct))
+        st (if (or (eq (.owed c) 0) (lt now (.owed c))) st0 (say_ack st0)))
+    (if (or (eq (c_deadline c) 0) (lt now (c_deadline c))) (step_done st)
         (eq (.state c) (tcp_time_wait)) (step_done (say_gone st ""))
         (ge (c_tries c) (tcp_tries)) (step_done (say_gone (say_seg st (bit_or (tcp_rst) (tcp_ack)) (c_nxt c) 0 (no_data)) "timeout"))
         (step_done (timed_out st now)))))
@@ -417,7 +442,7 @@
       st
       (let (c (.conn st)
             n (min (sub total off) (tcp_segment_size c)))
-        (resent (say_seg st (tcp_ack) (seq_add (c_una c) off) 0 (bytes_from_list (take (drop_n (.queue c) off) n))) (add off n) total))))
+        (resent (say_seg st (tcp_ack) (seq_add (c_una c) off) 0 (bytes_cut (.queue c) off (add off n))) (add off n) total))))
 
 ; The least MTU a too big may bring a connection's segments down to:
 ; IPv4's least datagram every host takes (RFC 791), so a forged one
@@ -551,16 +576,17 @@
         (if (seq_lt ack (c_una c))
             (received st now s st)
             (let (fin_acked (and (fin_unacked c) (eq ack (c_nxt c)))
-                  freed (min (length (.queue c)) (sub (seq_diff ack (c_una c)) (if fin_acked 1 0)))
-                  c2 (c_set_wnd (c_set_una (c_set_queue c (drop_n (.queue c) freed) (.fin c)) ack) window))
+                  freed (min (bytes_len (.queue c)) (sub (seq_diff ack (c_una c)) (if fin_acked 1 0)))
+                  c2 (c_set_wnd (c_set_una (c_set_queue c (bytes_cut (.queue c) freed (bytes_len (.queue c))) (.fin c)) ack) window))
               (received st now s (finish_acked (roomed (.conn st c2)) now fin_acked))))))))
 
 ; The step with the application told it may write again, if a write of
 ; its was refused and what inet holds has fallen to tcp_room_mark.
 (def roomed ((st TcpStep)) TcpStep
   (let c (.conn st)
-    (if (and (.wait c) (le (length (.queue c)) (tcp_room_mark)))
-        (step_act (.conn st (.wait c false)) (ConnRoom (sub (tcp_send_limit) (length (.queue c)))))
+    (if (and (.wait c) (le (bytes_len (.queue c)) (tcp_room_mark)))
+        (let room (ConnRoom (sub (tcp_send_limit) (bytes_len (.queue c))))
+          (step_act (.conn st (.wait c false)) room))
         st)))
 
 ; The step after our FIN was acknowledged, if it was: FIN-WAIT-1 waits
@@ -575,7 +601,7 @@
 
 ; The data and FIN of s, once its acknowledgement has made st: only a
 ; connection that may still receive takes any, and only what fits the
-; window; each segment is acknowledged. What is next in order is taken,
+; window; it is acknowledged, or its acknowledgement owed (taken). What is next in order is taken,
 ; with whatever held segments it reaches; a segment that starts further
 ; on is held until what is missing before it comes, and the
 ; acknowledgement, of what was next still, asks the peer for that.
@@ -639,7 +665,8 @@
 ; The step for data the connection takes, from its next byte, and whether
 ; the FIN follows it, joined to what it holds that this reaches: what the
 ; window holds is given to the application, counted into the ring if
-; there is one, the FIN if all of it fits, and all is acknowledged.
+; there is one, the FIN if all of it fits, and all is acknowledged: at
+; once, or with what comes next, as ack_waits says.
 (def taken ((st TcpStep) (now int) (body bytes) (fin bool)) TcpStep
   (let c (.conn st)
     (match (held_joined (.held c) (seq_add (c_rcv c) (bytes_len body)) (cons body (nil bytes)) fin)
@@ -647,10 +674,24 @@
         (let (kept (bytes_cut all 0 (tcp_room c))
               n (bytes_len kept)
               fin2 (and fin1 (eq n (bytes_len all)))
+              alone (and (not fin2) (and (is_empty (.held c)) (eq n (bytes_len body))))
               c1 (ring_wrote c n)
               c2 (.held (c_set_rcv c1 (seq_add (c_rcv c1) (add n (if fin2 1 0)))) rest)
+              waits (and alone (ack_waits c2 n))
               st2 (if (eq n 0) (.conn st c2) (step_act (.conn st c2) (GotData kept))))
-          (say_ack (if fin2 (fin_in st2 now) st2)))))))
+          (if waits (.conn st2 (.owed (.conn st2) (add now (tcp_ack_delay_ns))))
+              (say_ack (if fin2 (fin_in st2 now) st2))))))))
+
+; Whether the acknowledgement of the n bytes c has just taken, in order,
+; can wait for the next segment's: they are a full segment, as the middle
+; of a transfer is, they are all that is not acknowledged, and the
+; window has room for two more, so the peer need not wait for it. The end
+; of what a peer has to say is seldom a full segment, and is answered at
+; once.
+(def ack_waits ((c Conn) (n int)) bool
+  (and (ge n (tcp_our_mss))
+       (and (lt (seq_diff (c_rcv c) (.acked c)) (mul 2 (tcp_our_mss)))
+            (ge (tcp_room c) (mul 2 (tcp_our_mss))))))
 
 ; The step after the peer's FIN: the application is told, and the state
 ; moves on, to waiting for the application to close, or to the end.

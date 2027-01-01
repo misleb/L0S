@@ -1,0 +1,72 @@
+; txq_test.l0 -- tests of txq.l0: frames queued, given to the GEM in
+; batches, and their buffers free again, in numbers.
+
+; Frames as OFF+N each.
+(def tx_frames_text ((fs (list TxFrame))) (list int) (unwords (tx_frames_words fs)))
+(def tx_frames_words ((fs (list TxFrame))) (list (list int))
+  (if (is_empty fs)
+      (nil (list int))
+      (cons (append (digits (.off (head fs))) (cons 43 (digits (.n (head fs))))) (tx_frames_words (tail fs)))))
+
+; A queue: the next descriptor, its batch, what waits, in order, and how
+; many of the driver's own 8 buffers are free.
+(def txq_text ((q TxQ)) (list int)
+  (append (digits (.next q)) (append " [" (append (tx_frames_text (.flight q)) (append "] " (append (tx_frames_text (rev (.wait q))) (append " / " (digits (length (.free q))))))))))
+
+; A frame in the driver's own first buffer, at 4096, and two in the
+; sharer's, the first at 20480.
+(def three () TxQ
+  (txq_put (txq_put (txq_put (txq_taken (txq_new)) (TxFrame 4096 60)) (TxFrame 20480 61)) (TxFrame 22528 62)))
+
+(def test_txq_put () int
+  (add (check_str "in order" (txq_text (three)) "0 [] 4096+60 20480+61 22528+62 / 7")
+       (add (check_bool "one waits at 20480" (txq_has (three) 20480) true)
+            (check_bool "none at 24576" (txq_has (three) 24576) false))))
+
+; All three go at once, from descriptor 0; what comes after waits.
+(def test_txq_batch () int
+  (let q (txq_put (txq_batch (three) 5) (TxFrame 24576 63))
+    (add (check_str "a batch" (txq_text q) "3 [4096+60 20480+61 22528+62] 24576+63 / 7")
+         (add (check_int "from 0" (txq_start q) 0)
+              (check_bool "still there" (txq_has q 4096) true)))))
+
+; Over, its own buffer is free; the next starts at 3.
+(def test_txq_over () int
+  (let q (txq_batch (txq_over (txq_put (txq_batch (three) 5) (TxFrame 24576 63))) 6)
+    (add (check_str "the next" (txq_text q) "4 [24576+63]  / 8")
+         (check_int "from 3" (txq_start q) 3))))
+
+; n frames waiting, at 0, 1 and so on.
+(def many ((n int)) TxQ
+  (if (le n 0) (txq_new) (txq_put (many (sub n 1)) (TxFrame (add 20480 (sub n 1)) 60))))
+
+; A batch is at most 31 of the ring's 32, and the next goes round the
+; ring's end: from 31 on, one frame there, and next 0.
+(def test_txq_round () int
+  (let (q (txq_batch (many 32) 0) q2 (txq_batch (txq_over q) 0))
+    (add (check_int "31 go" (length (.flight q)) 31)
+         (add (check_int "the last from 31" (txq_start q2) 31)
+              (check_int "then 0" (.next q2) 0)))))
+
+; The sharer's places: 0 is its first slot.
+(def test_txq_places () int
+  (let q (txq_put (txq_batch (three) 5) (TxFrame 24576 63))
+    (add (check_str "the batch's" (unwords (numbers_words (txq_places (.flight q)))) "0 2048")
+         (check_str "all" (unwords (numbers_words (txq_all_places q))) "0 2048 4096"))))
+
+; Given up, everything is free, and the ring starts again.
+(def test_txq_reset () int
+  (check_str "empty" (txq_text (txq_reset (txq_batch (three) 5))) "0 []  / 8"))
+
+; Another sharer: what the one before had waiting goes, the driver's own
+; stays.
+(def test_txq_unshared () int
+  (check_str "its own" (txq_text (txq_unshared (three))) "0 [] 4096+60 / 7"))
+
+; A batch is given up past 100 ms, and the driver wakes for it.
+(def test_txq_late () int
+  (let q (txq_batch (three) 5)
+    (add (check_bool "not yet" (txq_late q 100000005) false)
+         (add (check_bool "now" (txq_late q 100000006) true)
+              (add (check_int "wakes then" (txq_wake q 500000000) 100000006)
+                   (check_int "nothing to wake for" (txq_wake (three) 500000000) 500000000))))))

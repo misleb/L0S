@@ -35,11 +35,72 @@
   (check_str "why" (no_mac_text "did not answer" (cons 0 (cons 0 (cons 0 (cons 0 (cons 0 (cons 0 (nil int))))))))
     "the firmware did not answer, and the GEM holds 00:00:00:00:00:00"))
 
-; The Ethernet MAC's vector is 6, interrupt 166; the driver takes RCOMP,
-; RXUBR and ROVR, bits 1, 2 and 10.
+; ------------------------------------------------------------ the buffers
+
+; A driver with a gigabit link and no registers or memory, its frames
+; shared with pid 9 at port 5.
+(def linked_gem () Gem
+  (Gem (Hw (IoRegion 0) (IoRegion 0) 0 (array_new 49 0) 0 (nil int) (nil int)) (LinkUp 1000 true) 0 (txq_new)
+       (nil int) (NicCounts 0 0 0) 0 (share_with (share_none (rx_ring_size)) 5 9)))
+
+; The states of the first 8 receive buffers, as digits.
+(def held8 ((sh NicShare)) (list int) (unwords (take (numbers_words (array_to_list (.held sh))) 8)))
+
+; sh with the buffers in is to be given back.
+(def backs ((sh NicShare) (is (list int))) NicShare
+  (if (is_empty is) sh (backs (share_back sh (head is)) (tail is))))
+
+; A cache line's four go back only together: 0 to 3 are ready, 4 to 6 not
+; without 7.
+(def test_groups () int
+  (let sh (backs (share_none (rx_ring_size)) (cons 0 (cons 1 (cons 2 (cons 4 (cons 5 (cons 6 (nil int))))))))
+    (add (check_bool "three are not" (groups_ready sh 0) false)
+         (add (check_bool "four are" (groups_ready (share_back sh 3) 0) true)
+              (check_str "given" (held8 (group_given (share_back sh 3) 0 4)) "0 0 0 0 2 2 2 0")))))
+
+; A frame in the sharer's slot can be queued once, with a link, from the
+; slot's start, in the 24 there are.
+(def test_out_taken () int
+  (let g (linked_gem)
+    (add (check_bool "the last slot" (out_taken g (FrameAt 47104 60)) true)
+         (add (check_bool "past them" (out_taken g (FrameAt 49152 60)) false)
+              (add (check_bool "queued already" (out_taken (.tx g (txq_put (.tx g) (TxFrame 20480 60))) (FrameAt 0 60)) false)
+                   (check_bool "no link" (out_taken (.link g (LinkDown)) (FrameAt 0 60)) false))))))
+
+; A frame refused gives its slot back; not while another in it waits.
+(def gem_gone ((g Gem)) (list int)
+  (append (nic_counts_text (.counts g)) (append " / " (unwords (numbers_words (.gone (.sh g)))))))
+
+(def test_out_lost () int
+  (let g (linked_gem)
+    (add (check_str "given back" (gem_gone (out_lost g (FrameAt 2048 5))) "rx 0 tx 0 dropped 1 / 2048")
+         (check_str "one waits there" (gem_gone (out_lost (.tx g (txq_put (.tx g) (TxFrame 22528 60))) (FrameAt 2048 60))) "rx 0 tx 0 dropped 1 / "))))
+
+; The GEM restarted after the first of a batch of two went: one sent, and
+; the other and the one that waits lost; the sharer has all its slots
+; again, and the GEM every buffer.
+(def test_emptied () int
+  (let (g (linked_gem)
+        q (txq_put (txq_batch (txq_put (txq_put (txq_new) (TxFrame 20480 60)) (TxFrame 22528 60)) 0) (TxFrame 24576 60))
+        g2 (emptied (.sh (.tx g q) (backs (.sh g) (cons 1 (nil int)))) 1))
+    (add (check_str "counted" (gem_gone g2) "rx 0 tx 1 dropped 2 / 0 2048 4096")
+         (add (check_bool "nothing in hand" (txq_busy (.tx g2)) false)
+              (check_str "the buffers" (held8 (.sh g2)) "0 0 0 0 0 0 0 0")))))
+
+; A message's frame is refused when its size is wrong, with no link, and
+; when the driver's own buffers are all taken.
+(def test_tx_refusal () int
+  (let g (linked_gem)
+    (add (check_str "goes" (tx_refusal g 60) "")
+         (add (check_str "no link" (tx_refusal (.link g (LinkDown)) 60) "no link")
+              (check_str "full" (tx_refusal (.tx g (.free (.tx g) (nil int))) 60) "too many frames are waiting to be sent")))))
+
+; The Ethernet MAC's vector is 6, interrupt 166; the driver takes RCOMP
+; and RXUBR, bits 1 and 2, what sending raises, bits 3 to 7, and ROVR, bit
+; 10.
 (def test_gem_irq () int
   (add (check_int "irq" (rp1_irq (eth_vector)) 166)
-       (add (check_int "mask" (gem_irq_mask) (add 2 (add 4 1024)))
+       (add (check_int "mask" (gem_irq_mask) (add (add 2 4) (add 248 1024)))
             (check_str "polled" (irq_text (NoIrq "cannot bind interrupt 166: taken")) "polled, as cannot bind interrupt 166: taken"))))
 
 (def test_card_line () int

@@ -117,8 +117,8 @@ refusal's word may be followed by why, in words.
 |---|---|
 | `open MODE PATH` | MODE 1 to read, 2 to write anew, 3 to add to the end, making the file if it is not there, in a directory that is: a handle; -8 for a directory, -3 or, to write, -9 where a directory on the way is missing |
 | `read H N` | at most N bytes of handle H from where it is, and at most 4092, what a reply holds after its word, on across the end of a cluster if the file goes on: the count, then the bytes; 0 at the end |
-| `write H BYTES` | BYTES written to H, at its end for mode 3: how many, all of them, or -6 if the volume has no room |
-| `close H` | 0 |
+| `write H BYTES` | BYTES written to H, at its end for mode 3: how many, all of them, or -6 if the volume has no room. Answered before the disk has them; -5 if the disk failed an earlier write to H |
+| `close H` | 0, or -5 if a write to H, or its metadata, did not reach the disk |
 | `rename FROM TO` | 0, a file or a directory, to another directory too, a file named TO replaced, unless it is open, -4; a directory there is -8, a directory over a file -4, and into itself -5; both in one volume, else -10. Handles open on a file moved follow it |
 | `remove PATH` | 0, a file, unless it is open, or a directory with nothing in it, else -4 |
 | `list PATH [FROM]` | the directory at PATH, a volume's root or any other, and nothing below it: how many entries it has, then a line `NAME SIZE` for each from the FROMth (0 unless given), by name, as many as fit in one message, a directory's NAME ending in `/` and its SIZE 0; none past the last; -9 for a file. `fs_list` asks again from where each reply ended until it has every entry, so a directory of any size is listed |

@@ -320,6 +320,32 @@
         written (after (do_write opened 5 1 body 0)))
     (.fs (run written (reqs2 "close 1" "open 1 /Volumes/data/big")))))
 
+; A file of 3 bytes on data, its sector gone bad, open to be written from
+; its start: a byte written there, whose sector is read first, fails.
+(def lost_file () Fs
+  (let f (.fs (run (demo_fs) (reqs4 "open 2 /Volumes/data/lost" "write 1 abc" "close 1" "open 3 /Volumes/data/lost")))
+    (match (map_get (.handles f) 2)
+      ((None) f)
+      ((Some x)
+        (match x
+          ((Handle p vi r off mode held)
+            (match (fv_read_span (fs_vol f vi) r 0 1 (vol_at_none))
+              ((None) f)
+              ((Some span)
+                (match span
+                  ((VolSpan c in count) (ahead_bad_at f vi (fv_cluster_sector (fs_vol f vi) (fs_start f vi) c))))))))))))
+
+; A write is answered before it is made, so one that then fails is said
+; by the next, and by the close; the file is as it was.
+(def test_write_lost () int
+  (check_str "then refused" (.text (run (lost_file) (reqs4 "write 2 d" "write 2 e" "close 2" "stat /Volumes/data/lost")))
+             "1:|-5:|-5:|0:file 3 -"))
+
+; A handle lost is not open once closed, and another writes as ever.
+(def test_write_lost_closed () int
+  (check_str "another" (.text (run (lost_file) (reqs4 "write 2 d" "close 2" "open 2 /Volumes/data/new" "write 3 xy")))
+             "1:|-5:|3:|2:"))
+
 ; A complete read's bytes and the server after it.
 (data AheadRead (AheadRead (fs Fs) (body bytes)))
 
@@ -330,7 +356,8 @@
     ((AnsweredData g count b)
       (if (eq count 0) (AheadRead g (bytes_concat (rev acc)))
           (eq left 0) (AheadRead g (bytes_from_list ""))
-          (ahead_read g n (sub left 1) (cons b acc))))))
+          (ahead_read g n (sub left 1) (cons b acc))))
+    ((AnsweredWrite g count p) (AheadRead g (bytes_from_list "")))))
 
 ; Read 64 KB plus one byte. Both client sizes must see the same data and
 ; the same disk request count, including the one-byte final cluster.
@@ -629,11 +656,11 @@
          (check_int "the close" (sub (requests (after (obey g 5 "close 1"))) (requests g)) 1))))
 
 ; Four writes of 64 KB, as the kernel sends through a client's window,
-; whole sectors, in clusters one after another on the disk: two requests
-; each, of 32 KB, the most the disk's buffer holds, and none to read.
+; whole sectors, in clusters one after another on the disk: one request
+; each, the most the disk's buffer holds, and none to read.
 (def test_write_requests_64k () int
   (let f (.fs (run (two) (reqs1 "open 2 /Volumes/data/big")))
-    (check_int "eight" (sub (requests (writes_64k f 1 4)) (requests f)) 8)))
+    (check_int "four" (sub (requests (writes_64k f 1 4)) (requests f)) 4)))
 
 ; f after n writes of 64 KB of the pattern to handle h.
 (def writes_64k ((f Fs) (h int) (n int)) Fs
@@ -1114,8 +1141,10 @@
 (def blank_fs () Fs (fs_new (StoreMem ((MapEmpty int (list int))) 2048 0 0) 7 (vols_array (nil FsVol))))
 
 ; The bytes of an answer.
-(def answer_bytes ((a Answered)) (list int) (match a ((Answered f w bs) bs) ((AnsweredData f w b) (bytes_to_list b))))
-(def answer_word ((a Answered)) int (match a ((Answered f w bs) w) ((AnsweredData f w b) w)))
+(def answer_bytes ((a Answered)) (list int)
+  (match a ((Answered f w bs) bs) ((AnsweredData f w b) (bytes_to_list b)) ((AnsweredWrite f w p) "")))
+(def answer_word ((a Answered)) int
+  (match a ((Answered f w bs) w) ((AnsweredData f w b) w) ((AnsweredWrite f w p) w)))
 
 ; The table on f's disk, as text: each partition's name, first sector
 ; and sectors.
@@ -1451,6 +1480,12 @@
             (add (check_int "three sectors" (bytes_len bs) 1536)
                  (add (check_int "zero before" (bytes_get bs 511) 0)
                       (check_int "written" (bytes_get bs 512) 7)))))))))
+
+; Bytes with nothing to keep around them: zeros there, or, if they are
+; all of it, themselves.
+(def test_zeros_around () int
+  (add (check_str "both sides" (bytes_to_list (zeros_around 1 (bytes_from_list "ab") 5)) (cons 0 (append "ab" (zeros 2))))
+       (check_str "all" (bytes_to_list (zeros_around 0 (bytes_from_list "abc") 3)) "abc")))
 
 ; One sector, its first byte b, the rest zeros.
 (def zeros_plus ((b int)) (list int) (cons b (zeros 511)))

@@ -32,6 +32,129 @@
        (add (check_int "down" (link_notice_of (nic_msg (link_notice false))) 0)
             (check_int "a frame" (link_notice_of (nic_msg (frame_notice (zeros 14)))) -1))))
 
+; ------------------------------------------------------------ shared frames
+
+; Frames as AT+N each.
+(def frames_text ((fs (list FrameAt))) (list int) (unwords (frames_words fs (nil (list int)))))
+(def frames_words ((fs (list FrameAt)) (acc (list (list int)))) (list (list int))
+  (if (is_empty fs) (rev acc) (frames_words (tail fs) (cons (append (digits (.at (head fs))) (cons 43 (digits (.n (head fs))))) acc))))
+
+(def two_frames () (list FrameAt) (cons (FrameAt 2048 60) (cons (FrameAt 129024 1514) (nil FrameAt))))
+
+; frs and then each frame's place and length: 3 bytes and two of 8; read
+; back from the message it comes in.
+(def test_shared_notice () int
+  (let b (shared_notice (two_frames))
+    (add (check_int "19 bytes" (bytes_len b) 19)
+         (let m (nic_msg (bytes_to_list b))
+           (check_str "read back" (frames_text (nic_frames m (nic_notice_at m "frs") (nil FrameAt))) "2048+60 129024+1514")))))
+
+; The request that sends them, and the one that says they are done with,
+; both with no reply port; each is not the other.
+(def test_shared_requests () int
+  (let (out (nic_msg (bytes_to_list (nic_out_request (two_frames))))
+        done (nic_msg (bytes_to_list (nic_done_request (cons 2048 (cons 129024 (nil int)))))))
+    (add (check_str "out" (frames_text (nic_frames out (nic_request_at out "out ") (nil FrameAt))) "2048+60 129024+1514")
+         (add (check_str "done" (unwords (numbers_words (nic_numbers done (nic_request_at done "done ") (nil int)))) "2048 129024")
+              (add (check_int "no reply" (msg_reply done) 0)
+                   (check_int "not out" (nic_request_at done "out ") -1))))))
+
+; A number cut short is not read.
+(def test_numbers_cut () int
+  (check_str "one" (unwords (numbers_words (nic_numbers (bytes_from_list (append (u32_le 7) "abc")) 0 (nil int)))) "7"))
+
+; share's answer, and answers that are not one.
+(def test_share_answer () int
+  (add (check_bool "read back" (eq (nic_shared_of (nic_shared_text 4096 32 8192 12)) (Some (cons 4096 (cons 32 (cons 8192 (cons 12 (nil int))))))) true)
+       (add (check_bool "an older driver" (eq (nic_shared_of "error: no request share") ((None (list int)))) true)
+            (check_bool "too few" (eq (nic_shared_of "shared 1 2 3") ((None (list int)))) true))))
+
+; The slot of 4 a place lies in, 2048 bytes each.
+(def test_slot_of () int
+  (add (check_int "the first" (nic_slot_of 2047 4) 0)
+       (add (check_int "the last" (nic_slot_of 6144 4) 3)
+            (add (check_int "past them" (nic_slot_of 8192 4) -1)
+                 (check_int "before them" (nic_slot_of -1 4) -1)))))
+
+; A frame in one page: of 14 to 1514 bytes, and all of it there.
+(def test_frame_within () int
+  (add (check_bool "at the end" (frame_within (FrameAt 2582 1514) 1) true)
+       (add (check_bool "past it" (frame_within (FrameAt 2583 1514) 1) false)
+            (add (check_bool "short" (frame_within (FrameAt 0 13) 1) false)
+                 (check_bool "long" (frame_within (FrameAt 0 1515) 1) false)))))
+
+; Each receive buffer's state, as digits, then the frames to be told of.
+(def share_text ((sh NicShare)) (list int)
+  (append (unwords (numbers_words (array_to_list (.held sh)))) (append " / " (frames_text (rev (.told sh))))))
+
+; Four buffers, shared with pid 9 at port 5: 1 and 2 have frames.
+(def shared_four () NicShare
+  (share_took (share_took (share_with (share_none 4) 5 9) 1 (FrameAt 2048 60)) 2 (FrameAt 4096 61)))
+
+(def test_share_took () int
+  (add (check_str "two the sharer's" (share_text (shared_four)) "0 1 1 0 / 2048+60 4096+61")
+       (add (check_bool "with 9" (share_is (shared_four) 9) true)
+            (check_bool "not with 8" (share_is (shared_four) 8) false))))
+
+; Done with, a buffer is to be given back; the card's own, one named
+; twice, or one that is not there, changes nothing.
+(def test_share_done () int
+  (let sh (share_done (.told (shared_four) (nil FrameAt)) (cons 2048 (cons 2048 (cons 0 (cons 99999 (nil int))))))
+    (add (check_str "one back" (share_text sh) "0 2 1 0 / ")
+         (check_str "and the card's" (share_text (share_given sh 1)) "0 0 1 0 / "))))
+
+; Another sharer, or none: what the one before had comes back.
+(def test_share_ends () int
+  (let sh (share_with (shared_four) 0 0)
+    (add (check_str "all back" (share_text sh) "0 2 2 0 / ")
+         (check_bool "with no one" (share_on sh) false))))
+
+; How telling the sharer went: a full port loses the frames, which come
+; back; one that is gone ends the sharing too.
+(def told_text ((t ShareTold)) (list int)
+  (match t ((ShareTold sh lost) (append (share_text sh) (append (if (share_on sh) " on " " off ") (digits lost))))))
+
+(def test_share_told () int
+  (let sh (.told (shared_four) (nil FrameAt))
+    (add (check_str "told" (told_text (share_told sh (two_frames) (Sent))) "0 1 1 0 /  on 0")
+         (add (check_str "full" (told_text (share_told sh (cons (FrameAt 2048 60) (nil FrameAt)) (SendFull))) "0 2 1 0 /  on 1")
+              (check_str "gone" (told_text (share_told sh (two_frames) (SendNoPort))) "0 2 2 0 /  off 2")))))
+
+; The sharer's own frames gone, told of: kept while its port is full, as
+; it always is here, and no one's with no sharer.
+(def gone_text ((sh NicShare)) (list int) (unwords (numbers_words (.gone sh))))
+
+(def test_share_gone () int
+  (let sh (share_gone (share_with (share_none 1) 5 9) (cons 0 (cons 2048 (nil int))))
+    (add (check_str "kept" (gone_text (share_gone_told sh (SendFull))) "0 2048")
+         (add (check_str "told" (gone_text (share_gone_told sh (Sent))) "")
+              (check_str "no sharer" (gone_text (share_gone (share_none 1) (cons 0 (nil int)))) "")))))
+
+; Another port's share makes the one before a listener; the same port's
+; listen ends its own.
+(def ls_text ((x ShareLs)) (list int)
+  (match x ((ShareLs sh ls) (append (digits (.port sh)) (append " / " (unwords (numbers_words ls)))))))
+
+(def test_share_moved () int
+  (add (check_str "from listening" (ls_text (share_moved (share_none 1) (cons 5 (cons 6 (nil int))) 5 9)) "5 / 6")
+       (add (check_str "another's" (ls_text (share_moved (shared_four) (nil int) 8 10)) "8 / 5")
+            (check_str "the same again" (ls_text (share_moved (shared_four) (nil int) 5 9)) "5 / "))))
+
+(def test_share_listened () int
+  (add (check_str "its own" (ls_text (share_listened (shared_four) (nil int) 5 (Sent))) "0 / 5")
+       (check_str "another's" (ls_text (share_listened (shared_four) (nil int) 6 (Sent))) "5 / 6")))
+
+; A frame to send starts its slot, and is a frame's length: 2 slots.
+(def test_frame_in_slot () int
+  (add (check_bool "the last" (frame_in_slot (FrameAt 2048 1514) 2) true)
+       (add (check_bool "not its start" (frame_in_slot (FrameAt 2049 60) 2) false)
+            (add (check_bool "past them" (frame_in_slot (FrameAt 4096 60) 2) false)
+                 (check_bool "too long" (frame_in_slot (FrameAt 0 1515) 2) false)))))
+
+; Under an operating system there are no pages to share.
+(def test_share_pages_none () int
+  (check_bool "refused" (match (nic_share_pages 4096 1 8192 1 9) ((Ok t) false) ((Err why) true)) true))
+
 ; A driver that knows no link request answers with an error.
 (def test_nic_link_of () int
   (add (check_int "up" (nic_link_of (nic_link_text true)) 1)

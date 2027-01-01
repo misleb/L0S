@@ -5,19 +5,28 @@ disk is `virtio-blk` and `fs`:
 
 ```
 net, tftp,  ──inet──▶ inet ──nic──▶ virtio-net ──DMA──▶ virtio-net card ──▶ QEMU's user network
-http        ◀─pong, udp,─      ◀─frm──                                      10.0.2.2: gateway, TFTP,
+http        ◀─pong, udp,─      ◀─frs──                                      10.0.2.2: gateway, TFTP,
               tcp notices                                                     the host's loopback
 ```
+
+Those messages say where in shared memory a TCP connection's data is, and
+do not hold it. A frame lies in pages the driver shares with `inet`, both
+ways, and a connection's data in pages `inet` shares with its owner, both
+ways. `inet` copies between the two, so a program never has another's
+frames. Only where there are no such pages does a message hold the data:
+with a driver that shares none or has every slot in use, a connection with
+no ring, or a client that asks for no pages to send from.
 
 `virtio-net` ([user/sbin/virtio-net](../user/sbin/virtio-net/virtio-net.l0))
 drives QEMU's virtio-net. It takes the card's address from its
 configuration (`VIRTIO_NET_F_MAC`), keeps 16 receive buffers of 2048
 bytes on the card's receive queue, in DMA pages, and takes its interrupt
-as a message: each frame the card has written is told to every process
-listening, and its buffer given back. A frame fits in a message, so
-frames travel in messages, not shared pages, both ways: one to send is
-copied into the one transmit buffer, offered on the transmit queue, and
-waited for, as `virtio-blk` waits. It serves **the nic protocol**
+as a message. Each frame the card has written is told to the process it
+shares its frames with, if one has asked, and to every process
+listening, and its buffer given back once no one reads it. One to send,
+in one of 16 slots it shares or copied from a message into a buffer of
+its own, is offered on the transmit queue and waited for, as `virtio-blk`
+waits. It serves **the nic protocol**
 ([user/lib/proto/nic.l0](../user/lib/proto/nic.l0)) as `nic`:
 
 | Request | Does |
@@ -26,7 +35,20 @@ waited for, as `virtio-blk` waits. It serves **the nic protocol**
 | `link` | `link up` or `link down`: whether the card has a link; QEMU's always does |
 | `stats` | `rx N tx N dropped N`: frames taken and sent, and those lost |
 | `listen` | `ok`; then every frame taken comes to the reply port as a notice, `frm` and the frame, 14 to 1514 bytes, and each change of the link as `lnk up` or `lnk down` |
-| `send FRAME` | the frame, without its check sequence, put on the wire, padded to 60 bytes; answered only if the request names a reply port |
+| `send FRAME` | the frame, without its check sequence, put on the wire, padded to 60 bytes; answered only if the request names a reply port, with `ok` once the driver has taken it to send |
+| `share` | `shared RX RXPAGES TX TXPAGES`: as `listen`, but frames lie in the driver's pages, which the sender now has at RX, to read, and at TX, to write, in slots of 2048 bytes. Its notices are `frs`, then each frame's place in RX and its length, and `txd`, then places in TX, each number a u32 |
+| `done PLACES` | the sharer has done with the frames at those places in RX, each a u32, whose buffers are the card's again. Not answered |
+| `out FRAMES` | the frames the sharer has put in TX, each its place, the start of a slot, and its length, two u32s, sent in order. Not answered: `txd` names each place once its frame has gone, or never will, and until then the slot is the driver's |
+
+One process shares at a time. Another's `share` takes its place, and its
+port then listens, to frames in messages; its own `listen` ends it too. A
+`done` or `out` from anyone else is passed over, and so is a place that is
+not the sharer's. If the sharer's port is full, a notice of frames is lost
+and their buffers taken back, and `txd` is kept until it goes. What was
+shared stays mapped in a process that no longer shares, which can then
+still read the driver's pages. `inet`'s line in the log says whether its
+card's frames are shared; with a driver that does not know `share`, it
+listens.
 
 On the Raspberry Pi 5 the same protocol is served by `gem`
 ([user/sbin/gem](../user/sbin/gem/gem.l0)), so `inet` and everything above
@@ -36,7 +58,11 @@ it are the same there; see [The network on the Raspberry Pi
 `inet` ([user/sbin/inet](../user/sbin/inet/inet.l0)) is IPv4: Ethernet,
 ARP, IPv4, ICMP, UDP and TCP, with each packet built and read in
 [packet.l0](../user/sbin/inet/packet.l0) and [segment.l0](../user/sbin/inet/segment.l0)
-(TCP's). It listens to `nic`, and is
+(TCP's), as pieces of bytes, each header and then the data, which are
+joined only as they are written into a slot the driver shares, or into a
+message. It shares `nic`'s frames, copies each out of its buffer once,
+before it checks it, so that what it checked is what it uses, and says
+`done` as the message is dealt with. It is
 started as `inet dhcp`, which takes its address, netmask, router and
 name server from a DHCP server (below), or as `inet [ADDR/PREFIX
 [GATEWAY [DNS]]]`, which sets them, by default 10.0.2.15/24 behind
@@ -75,6 +101,8 @@ done, which is how its tests see it. It serves **the inet protocol**
 | `listen PORT NPORT` | `listening PORT`: TCP connections to PORT are made, and told to NPORT; `listen 0` for a port `inet` picks, from 49152. Refused if PORT is listened to |
 | `unlisten PORT` | `ok`: no more are made; those made go on. Only by the process that listens |
 | `write ID` | then a newline and the data: given to connection ID, which sends it as the peer's window lets it. A request that names a reply port is answered `ok HELD`, the bytes the connection now holds not yet acknowledged, or, if they would pass 16384, `error: full HELD`: the data is not taken, the connection is kept, and its notice port is told `tcp ID room N` once what it holds falls to half. One that names none is answered nothing, and more than 16384 resets the connection |
+| `sending ID` | `sending VA`: two pages connection ID's owner shares with `inet` and may write, at VA; the same if asked again. Refused for a connection with no ring |
+| `put ID AT N` | the N bytes at AT in those pages given to connection ID, and answered, as a `write`'s are. `inet` has copied them once it answers, so the pages are the owner's again |
 | `finish ID` | `ok`: connection ID is closed once its data is sent (a FIN) |
 | `reset ID` | `ok`: connection ID is given up, with a reset |
 | `took ID N` | connection ID's owner has read its ring's data up to N bytes from the connection's first, as far as `tcp ID data N` told it, so the ring may take that much more. Nothing answers it; refused if N is past what it was told or behind what it took |
@@ -92,7 +120,7 @@ gives it back with the acts it calls for, which
 [tcpstack.l0](../user/sbin/inet/tcpstack.l0) turns into frames, in `inet`'s
 queue, and notices, and keeps the connections, 32 at most, and the
 listeners. It keeps sequence and acknowledgement numbers modulo 2^32,
-holds the data it has sent until it is acknowledged, and sends it again
+holds the data it has sent, as bytes, until it is acknowledged, and sends it again
 when no acknowledgement comes: after 1 second, then 2, 4, 8, 16 and 16
 more, and then gives up with a reset and `closed timeout`.
 
@@ -106,15 +134,26 @@ bytes it holds from the connection's first; the owner reads them out,
 unanswered at a time: what comes meanwhile is told once the owner has
 said it took the last, so its port never fills with them. The window
 offered is the ring's room, what it holds that the owner has not taken,
-at most 32 KB, 23 segments, as a driver's receive ring and a port hold 32
-frames and what comes past them is lost; a `took` that finds it under two
-segments offers the window that opened at once. An owner slow to read thus slows its peer,
+at most 32 KB, 23 segments, as a port holds 32 messages, and
+`virtio-net`'s receive queue 16 frames, and what comes past them is lost;
+a `took` that finds it under two segments offers the window that opened at once. An owner slow to read thus slows its peer,
 down to a window of none, which the peer probes, and nothing is lost.
 Before a FIN's notice, the ring's data not told yet is told, so the
 owner reads it all first. `inet` gives up its ring as it forgets the
 connection; the owner gives up its own as the connection is closed,
 `tcp_rx_free` (`httpc`'s `http_give_up` and its closed notice do), and
 the pages are freed once neither has them.
+
+What the owner sends goes the other way through two more pages, which
+`inet` allocates with the ring and shares once the owner asks
+(`sending`): it fills them from their start, says `put`, and waits for
+the answer before it fills them again. They are no ring: `inet` holds
+what it was given itself, at most 16384 bytes, until it is acknowledged.
+
+Every second full segment is acknowledged, not each. One that comes alone,
+in order, with room in the window for two more, waits up to 20 ms for the
+next, or for data that carries the acknowledgement; a shorter one, one out
+of order, and one after which the window is low are acknowledged at once.
 
 A connection `inet` cannot make a ring for, as when shared memory runs
 out, or under `l0 test`, says 0 for its address and sends its data in
@@ -150,9 +189,12 @@ refused as full may be made again, N bytes of it), and the last of each connecti
 `overflow`. A client whose port has gone loses its connections, with a
 reset; one whose port is full has its notices held, as above.
 
-A client writes a body of any length with `tcp_write_bytes`, which sends
-a range of bytes as `write` requests of at most 2048 bytes, each its head
-made once and joined to its piece as bytes, answered to its reply port;
+A client opens its ring and its sending pages with `tcp_rings_open`, or
+with `tcp_rx_open` its ring alone. It writes a body of any length with
+`tcp_write_bytes`, which puts a range of bytes in the sending pages, up to
+8192 at a time, a `put` each, or without them sends `write` requests of at
+most 2048 bytes, each its head made once and joined to its piece as bytes;
+each is answered to its reply port;
 refused as full, it waits on the notice port for `room` and sends the
 piece again, keeping every other notice that comes meanwhile and giving
 them back, in order, so none is lost. `tcp_event_in` reads a notice in
@@ -565,11 +607,12 @@ read on the initramfs, which refuses every change. A session of the
 with the ordinary file calls and the `fs` protocol, one at a time, before
 anything else is served. A path is from `/`. `posix-rename@openssh.com`,
 the one extension offered and what `sftp`'s `rename` uses, replaces what
-is there in one step; the protocol's own rename refuses to. A write is
-delivered before it is answered, so a full disk is said of the write that
-filled it. Permissions say only whether a file is a program: a new file
-sent with an execute bit is marked one on L0FS, and FAT32, which marks
-none, takes any.
+is there in one step; the protocol's own rename refuses to. What is
+written is delivered to `fs` each time it reaches another 64 KB of the
+file, and at the close, so a full disk or a failed one is said of the
+write that reaches it, or a later one, or the close. Permissions say only
+whether a file is a program: a new file sent with an execute bit is
+marked one on L0FS, and FAT32, which marks none, takes any.
 
 L0S's files are read and written in order, where SFTP names a place for
 each. OpenSSH's clients ask in order. A read elsewhere is read on to, or
@@ -580,7 +623,7 @@ anew, at its end added to. `sftp_test.l0` tests the requests and answers
 as bytes, `files_test.l0` the handles on the host's files, and the e2e
 case `sftp` the host's `scp` and `sftp`, on an L0FS volume and a FAT32
 one. Under QEMU's emulation 2.2 MB takes about 5 s up and 7 s down, no
-slower than `cat` over `ssh`; on a Pi 5 it has not been timed.
+slower than `cat` over `ssh`.
 
 **The transport.** `ssh_start secret cookie` makes the version line,
 `SSH-2.0-L0S_1.0`, and the KEXINIT; `ssh_more s b i j` reads what the
@@ -943,9 +986,12 @@ a Broadcom BCM54213PE PHY at MDIO address 1
 - sets the GEM up for RGMII with MDC at pclk / 128, resets the PHY, has
   it delay both clocks (rgmii-id: shadow 7's `RGMII_SKEW_EN`, shadow 3's
   `GTXCLK_EN`), advertises every speed and autonegotiates
-- keeps a receive ring of 32 buffers of 2048 bytes and a transmit ring
-  of 8, in 18 DMA pages, with 16-byte descriptors (`ADDR64`); the queues
-  it does not use point at one descriptor marked used
+- keeps a receive ring of 64 buffers of 2048 bytes and a transmit ring
+  of 32, in 49 DMA pages, with 16-byte descriptors (`ADDR64`); the queues
+  it does not use point at one descriptor marked used. The receive
+  buffers' 32 pages are those it shares to read, and 24 slots, in 12 pages,
+  those it shares to send from; 8 buffers more are its own, for frames sent
+  in messages, and one that finds none free is refused
 - reads the receive ring on each interrupt, and the PHY's link every
   half second, on the alarm; only if the interrupt cannot be had does it
   poll, the ring between requests, every millisecond when idle. A link
@@ -953,18 +999,32 @@ a Broadcom BCM54213PE PHY at MDIO address 1
   out afresh and enables the GEM, as `macb_mac_link_up` does; a link
   going down disables it. Each is a line in the log, and a `lnk up` or
   `lnk down` notice to each listener
-- sends one frame at a time and waits up to 100 ms for the GEM to mark
-  its descriptor used; a frame that fails or never goes restarts the
-  GEM, whose transmit side stops at an error
+- waits for no frame it sends ([txq.l0](../user/sbin/gem/txq.l0)): those to
+  go are given to the GEM in batches of up to 31, and those that come
+  while it has one wait for the next, started when the GEM's interrupt
+  (TCOMP, TXUBR) or any other message finds the last one's descriptors all
+  marked used. A frame that fails, or a batch not over in 100 ms, restarts
+  the GEM, whose transmit side stops at an error, and what was to go is
+  lost; the log has it at debug
 
 The Pi's DMA does not see the CPU's caches, so every page is cleaned
 right after the CPU writes it and invalidated before it reads what the
-GEM wrote. Four receive descriptors share a cache line, and cleaning a
-line would undo what the GEM had written since into the others, so they
-are given back four at a time, once the GEM has used all of the line's.
+GEM wrote; `gem` does both for the pages it shares too. Four descriptors
+share a cache line, and cleaning a line would undo what the GEM had
+written since into the others. So receive descriptors are given back four
+at a time, once the GEM has used all of the line's and no one reads their
+buffers, in whatever order that comes, and transmit descriptors are
+written only while the GEM sends nothing, which is what the batches are
+for.
 
-The first run should check, beside `gem`'s line, which names its
-address and the PHY's ID (0x600d84a2 for this PHY's revision 2):
+On a Pi 5, wired to a Linux machine, plain TCP comes at 24 MB/s to a
+program that throws it away and goes at 17.5, and a ping takes under
+0.25 ms. A file by `sftp` goes from the board at 13 MB/s out of memory
+and 5.8 to 8 off the card, and comes at 22 to 26 into memory and 5.6 to
+7.8 onto the card, which a program on the board writes at 9 to 11.8.
+
+On a board where `gem` does not come up, check, beside `gem`'s line, which names its address and the PHY's ID (0x600d84a2
+for this PHY's revision 2):
 - that the firmware gives the address. Without it, and with nothing in
   SA1B and SA1T, `gem` fails
 - that the PHY answers. Booted from the network it does; booted from
@@ -989,9 +1049,11 @@ address and the PHY's ID (0x600d84a2 for this PHY's revision 2):
   `virtio-net` drives the first card on the board, sends one frame at a
   time and waits up to 2 seconds for the card to take it, and accepts no feature but
   its address, so it neither offloads checksums nor merges buffers.
-  On the Pi 5, `gem` also sends one frame at a time, waiting up to
-  100 ms, takes frames of up to 1536 bytes in one buffer each, no
-  jumbo frames and no multicast.
+  On the Pi 5, `gem` takes frames of up to 1536 bytes in one buffer each,
+  no jumbo frames and no multicast, and frames sent while it has a batch
+  wait for all of that to go. A driver shares its frames with one process,
+  which can read every frame that comes, and trusts it to say `done`: a
+  sharer that never does leaves the card with no buffers.
   `inet` has one interface, set by its arguments or by DHCP, which
   takes no other options than the mask, the first router, the first
   name server and the first NTP server. Its lease is looked at only when `rtc clock` tells it a
@@ -1023,8 +1085,9 @@ address and the PHY's ID (0x600d84a2 for this PHY's revision 2):
   `tcp_rx_free`, runs out. At most 16 segments that arrive out of order are
   held, within the window; one more is dropped, and asked for again once
   those before it come. The retransmission timeout
-  is 1 second, doubled each time, whatever the round trip is, and every
-  segment is acknowledged at once. There is no congestion control, no
+  is 1 second, doubled each time, whatever the round trip is. What an
+  owner sends is copied three times, into its sending pages, out of them,
+  and into the driver's. There is no congestion control, no
   selective acknowledgement, window scaling, timestamps, urgent data,
   nor simultaneous open; the segment size is the peer's SYN's, cut only
   by an ICMP too big, and never raised again for the connection (no

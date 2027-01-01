@@ -55,7 +55,7 @@ move independently, so several can be active at once.
 | [0091](0091-side-scroller.md) A side-scroller, a small demo game | Display | active | 8/9 | 0079 (met) | programs.md, boot.md, display.md, testing.md |
 | [0092](0092-key-releases-not-lost.md) No key release is lost between the keyboard and a program | Desktop | idea | – | 0076 (met) | devices.md, desktop.md, sound.md |
 | [0093](0093-large-zooms-in-turn.md) Large zooms one after another at 4K, and a refused slide that does not end the show | Display | active | 2/3 | 0078 (met), 0074 (met) | display.md, slideshow.md |
-| [0094](0094-network-data-shared.md) Network data stays bytes, in shared memory, from the card to the program | Network | active | 4/9 | – | network.md, syscalls.md, programs.md, testing.md |
+| [0094](0094-network-data-shared.md) Network data stays bytes, in shared memory, from the card to the program | Network | active | 11/13 | – | network.md, syscalls.md, programs.md, testing.md, storage.md, kernel.md |
 | [0099](0099-one-show-one-file.md) One show as one file, to give and to take in | Display | idea | – | 0100 | slideshow.md, programs.md, testing.md |
 | [0100](0100-slideshows-screen-drawn.md) The slideshows screen, drawn from each show's cover and title, and scrolled | Display | ready | 0/6 | 0097 (met) | slideshow.md, programs.md, testing.md |
 | [0101](0101-pi5-power-button.md) The Pi 5's power button | Pi 5 | idea | – | – | pi5.md, devices.md, slideshow.md |
@@ -139,9 +139,10 @@ active: `hvs` keeps the line buffer's free units together and `showoff` goes on
 after a slide is refused, by host tests; the show that ended on a Pi 5 at
 3840×2160 has played once round there, and twice round is next.
 [0094](0094-network-data-shared.md), network data kept as bytes and in
-shared memory, is active: a file over SSH reaches a Pi 5 at 5.4 to 5.7
-MB/s, where it came at 1.3, and goes back at 1.1; keeping what is sent as
-bytes in `inet` is next.
+shared memory, is active: on a Pi 5 plain TCP comes at 24 MB/s, and a file
+over SSH reaches `tmp` at 22 to 26 and comes back at 13, and reaches the
+card at 5.6 to 7.8, which alone takes 9 to 11.8; the card's own speed is
+next, and then a show sent.
 [0102](0102-settings-menu-in-a-show.md), a settings menu in a show, is
 active: the menu, its choices and the file that keeps them are built and
 have run on a Pi 5; the menu over a long zoom there is next.
