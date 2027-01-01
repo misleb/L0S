@@ -1,0 +1,119 @@
+; txq.l0 -- the frames gem has to send, as numbers: those waiting, and the
+; batch the GEM has. Pure.
+;
+; The transmit ring's descriptors share cache lines, four to a line, and
+; the Pi's DMA does not see the CPU's caches: a line cleaned while the GEM
+; is marking a descriptor in it sent would undo the mark. So descriptors
+; are written only while the GEM sends nothing: every frame waiting is
+; given to it at once, a batch, and those that come meanwhile wait for
+; the next.
+
+; A frame to send: where it lies in the driver's pages, and its length as
+; it goes, padded.
+(data TxFrame (TxFrame (off int) (n int)))
+
+; The frames: the next descriptor to fill; when the batch the GEM has was
+; started, as clock_ns counts; the batch, in order, in the descriptors
+; before next; those waiting, the last first; and where the driver's own
+; free buffers lie.
+(data TxQ (TxQ (next int) (since int) (flight (list TxFrame)) (wait (list TxFrame)) (free (list int))))
+
+; Nothing to send, and every buffer free, from descriptor 0.
+(def txq_new () TxQ (TxQ 0 0 (nil TxFrame) (nil TxFrame) (own_buffers 0)))
+
+; Where each of the driver's own buffers from i on lies.
+(def own_buffers ((i int)) (list int)
+  (if (ge i (tx_own)) (nil int) (cons (tx_buffer i) (own_buffers (add i 1)))))
+
+; Whether the GEM has a batch.
+(def txq_busy ((q TxQ)) bool (not (is_empty (.flight q))))
+
+; Whether a frame at off is waiting, or in the batch.
+(def txq_has ((q TxQ) (off int)) bool (or (frames_at (.wait q) off) (frames_at (.flight q) off)))
+
+; Whether one of fs lies at off.
+(def frames_at ((fs (list TxFrame)) (off int)) bool
+  (if (is_empty fs) false (eq (.off (head fs)) off) true (frames_at (tail fs) off)))
+
+; q with the frame f waiting after the others; and with the first free
+; buffer of the driver's own taken, which there must be.
+(def txq_put ((q TxQ) (f TxFrame)) TxQ (.wait q (cons f (.wait q))))
+(def txq_taken ((q TxQ)) TxQ (.free q (tail (.free q))))
+
+; The most frames in a batch: one fewer than the ring, so that the
+; descriptor after the last is always one sent before, where the GEM
+; stops.
+(def txq_batch_max () int (sub (tx_ring_size) 1))
+
+; q, whose GEM has no batch, with what waits, as much as a batch takes,
+; its batch, started at now.
+(def txq_batch ((q TxQ) (now int)) TxQ
+  (let (fs (rev (.wait q))
+        b (txq_first fs (txq_batch_max) (nil TxFrame))
+        n (length b))
+    (TxQ (mod (add (.next q) n) (tx_ring_size)) now b (rev (txq_after fs n)) (.free q))))
+
+; The first n of fs, or all, in order, after the reversed acc; and those
+; after the first n.
+(def txq_first ((fs (list TxFrame)) (n int) (acc (list TxFrame))) (list TxFrame)
+  (if (or (is_empty fs) (le n 0)) (rev acc) (txq_first (tail fs) (sub n 1) (cons (head fs) acc))))
+(def txq_after ((fs (list TxFrame)) (n int)) (list TxFrame)
+  (if (or (is_empty fs) (le n 0)) fs (txq_after (tail fs) (sub n 1))))
+
+; The first descriptor of q's batch.
+(def txq_start ((q TxQ)) int
+  (mod (sub (add (.next q) (tx_ring_size)) (length (.flight q))) (tx_ring_size)))
+
+; q once its batch is over, its frames sent or not: the driver's own
+; buffers among them free again.
+(def txq_over ((q TxQ)) TxQ
+  (let free (own_freed (.flight q) (.free q)) (.flight (.free q free) (nil TxFrame))))
+
+; q with its batch and all that waits given up, and the ring from its
+; first descriptor again, as a GEM restarted has it.
+(def txq_reset ((q TxQ)) TxQ
+  (let free (own_freed (.wait q) (own_freed (.flight q) (.free q)))
+    (TxQ 0 0 (nil TxFrame) (nil TxFrame) free)))
+
+; The driver's own buffers among fs, before free.
+(def own_freed ((fs (list TxFrame)) (free (list int))) (list int)
+  (if (is_empty fs)
+      free
+      (let off (.off (head fs)) (own_freed (tail fs) (if (lt off (tx_shared)) (cons off free) free)))))
+
+; The places of fs in the pages shared, as the sharer names them: those
+; of the driver's own buffers left out.
+(def txq_places ((fs (list TxFrame))) (list int)
+  (if (is_empty fs)
+      (nil int)
+      (let (off (.off (head fs)) rest (txq_places (tail fs)))
+        (if (lt off (tx_shared)) rest (cons (sub off (tx_shared)) rest)))))
+
+; The places of all q has, its batch's first.
+(def txq_all_places ((q TxQ)) (list int)
+  (append (txq_places (.flight q)) (txq_places (rev (.wait q)))))
+
+; q without what the sharer has waiting, as another takes its place; the
+; batch goes on.
+(def txq_unshared ((q TxQ)) TxQ (.wait q (own_only (.wait q) (nil TxFrame))))
+
+; The frames of fs in the driver's own buffers, in order, after the
+; reversed acc.
+(def own_only ((fs (list TxFrame)) (acc (list TxFrame))) (list TxFrame)
+  (if (is_empty fs) (rev acc) (own_only (tail fs) (if (lt (.off (head fs)) (tx_shared)) (cons (head fs) acc) acc))))
+
+; What the GEM has done with a batch: sent all of it, at work on it, or
+; stopped at one that failed, each after so many sent.
+(data TxBatch (BatchSent) (BatchGoing int) (BatchFailed int))
+
+; When a batch is given up, if the GEM has neither sent it nor failed: 100
+; ms, past 31 frames of 1514 bytes at 10 Mb/s, 38 ms, more than twice.
+(def tx_patience_ns () int 100000000)
+
+; Whether q's batch has been given up by now.
+(def txq_late ((q TxQ) (now int)) bool
+  (and (txq_busy q) (gt (sub now (.since q)) (tx_patience_ns))))
+
+; When to wake, at due unless q's batch is to be given up before then.
+(def txq_wake ((q TxQ) (due int)) int
+  (if (txq_busy q) (min due (add (add (.since q) (tx_patience_ns)) 1)) due))

@@ -14,13 +14,29 @@
 ;   send                    and then, after a space, an Ethernet frame,
 ;                           without its check sequence: put on the wire.
 ;                           Answered only if the request names a reply
-;                           port, with ok or why not
+;                           port, with ok once the driver has taken it to
+;                           send, or why not
+;   share                   shared RX RXPAGES TX TXPAGES: as listen, but
+;                           frames lie in the driver's pages, which the
+;                           sender has at RX, to read, and at TX, to write
+;                           those it sends; each in a slot of 2048 bytes.
+;                           One process at a time: another's share, or the
+;                           same port's listen, ends it, and the port it
+;                           had then listens
+;   done                    and then, after a space, places, each a u32:
+;                           the sharer has done with the frames there
+;   out                     and then, after a space, frames, each its
+;                           place and its length, two u32s: the frames the
+;                           sharer has put in TX, each from the start of a
+;                           slot no frame is waiting in, sent in order
 ;
-; Each is a request (l0s.l0); the reply is as said above, or error: WHY.
-; A frame notice is frm and then the frame, 14 to 1514 bytes. A link
-; notice is lnk up or lnk down. A frame fits
-; in a message, so frames travel in messages, not shared pages. Linked
-; into the driver and the stack, by the Makefile's NICLIB.
+; Each is a request (l0s.l0); the reply is as said above, or error: WHY;
+; done and out are not answered. A frame notice is frm and then the frame,
+; 14 to 1514 bytes. A link notice is lnk up or lnk down. The sharer is
+; told instead frs and then frames, each its place in RX and its length,
+; which stay as they are until it says done; and txd and then places in
+; TX, whose frames have gone, or never will, so the slots are its own
+; again. Linked into the driver and the stack, by the Makefile's NICLIB.
 
 ; The fewest and the most bytes a frame has: its header, and that and
 ; 1500 bytes of payload.
@@ -74,7 +90,304 @@
   (let i (add (header_len) 4)
     (if (bytes_is_at b i "send ") (add i 5) -1)))
 
+; ----------------------------------------------------------- shared frames
+
+; The bytes of a slot, one frame's room in the shared pages, and how many
+; slots n pages hold.
+(def nic_slot_bytes () int 2048)
+(def nic_slots ((n int)) int (div (mul n (page_size)) (nic_slot_bytes)))
+
+; The slot, of n, that place at lies in, or -1 if it is past them.
+(def nic_slot_of ((at int) (n int)) int
+  (let i (div at (nic_slot_bytes))
+    (if (and (ge at 0) (lt i n)) i -1)))
+
+; A frame in shared pages: its place, in bytes from their start, and its
+; length.
+(data FrameAt (FrameAt (at int) (n int)))
+
+; The messages that carry numbers, not frames: word, then each of ns as a
+; u32.
+(def nic_words ((word (list int)) (ns (list int))) bytes
+  (bytes_from_list (rev (nic_words_push ns (push word (nil int))))))
+
+; Each of ns as a u32 onto the reversed acc.
+(def nic_words_push ((ns (list int)) (acc (list int))) (list int)
+  (if (is_empty ns) acc (nic_words_push (tail ns) (push (u32_le (head ns)) acc))))
+
+; The places and lengths of fs, in order, onto the reversed acc.
+(def frames_numbers ((fs (list FrameAt)) (acc (list int))) (list int)
+  (if (is_empty fs) (rev acc) (frames_numbers (tail fs) (cons (.n (head fs)) (cons (.at (head fs)) acc)))))
+
+; The places of fs, in order, onto the reversed acc.
+(def frames_places ((fs (list FrameAt)) (acc (list int))) (list int)
+  (if (is_empty fs) (rev acc) (frames_places (tail fs) (cons (.at (head fs)) acc))))
+
+; The notice that the frames fs lie in the pages shared, and the notice
+; that the slots at places are free again.
+(def shared_notice ((fs (list FrameAt))) bytes (nic_words "frs" (frames_numbers fs (nil int))))
+(def sent_notice ((places (list int))) bytes (nic_words "txd" places))
+
+; The request that says the frames at places are done with, and the one
+; that sends the frames fs. Neither is answered.
+(def nic_done_request ((places (list int))) bytes (nic_words (request 0 "done ") places))
+(def nic_out_request ((fs (list FrameAt))) bytes (nic_words (request 0 "out ") (frames_numbers fs (nil int))))
+
+; Where the numbers start in a message's bytes b (Message's), if it is a
+; notice that starts with word; and if it is a request that does; or -1.
+(def nic_notice_at ((b bytes) (word (list int))) int
+  (if (msg_starts b word) (add (header_len) (length word)) -1))
+(def nic_request_at ((b bytes) (word (list int))) int
+  (let i (add (header_len) 4)
+    (if (bytes_is_at b i word) (add i (length word)) -1)))
+
+; The u32s of b from byte i on, in order, after the reversed acc: as many
+; as are whole.
+(def nic_numbers ((b bytes) (i int) (acc (list int))) (list int)
+  (if (gt (add i 4) (bytes_len b)) (rev acc) (nic_numbers b (add i 4) (cons (le_u32 b i) acc))))
+
+; The frames b tells of from byte i on, in order, after the reversed acc.
+(def nic_frames ((b bytes) (i int) (acc (list FrameAt))) (list FrameAt)
+  (if (gt (add i 8) (bytes_len b))
+      (rev acc)
+      (nic_frames b (add i 8) (cons (FrameAt (le_u32 b i) (le_u32 b (add i 4))) acc))))
+
+; ------------------------------------------------- shared frames, listening
+
+; The pages a driver shares, as the process that asked has them: those
+; frames come in, and how many; those it puts its own in, and how many;
+; the slots of these that are free; and the places of frames it has done
+; with and has not told the driver of.
+(data NicPool (NicPool (rx IoRegion) (rxn int) (tx IoRegion) (txn int) (free (list int)) (undone (list int))))
+
+; What asking a driver to share came to: its pid, and the pages; or no,
+; as one that does not know the request says, and the listener listens.
+(data NicShared (NicShared int NicPool) (NicUnshared))
+
+; The driver at port nic asked to share its frames with this process,
+; told of at port. A driver whose pages cannot be reached is asked to
+; listen after, which ends the sharing.
+(def nic_share ((nic int) (port int)) NicShared
+  (match (port_ask nic port "share" "the card")
+    ((AskFailed why) (NicUnshared))
+    ((Asked from b)
+      (match (nic_shared_of (msg_text b))
+        ((None) (NicUnshared))
+        ((Some ns)
+          (match (nic_pool_open (nth ns 0) (nth ns 1) (nth ns 2) (nth ns 3))
+            ((None) (NicUnshared))
+            ((Some p) (NicShared from p))))))))
+
+; The four numbers of share's answer, or none if it is not one.
+(def nic_shared_of ((r (list int))) (Option (list int))
+  (let ws (split_spaces r)
+    (if (and (eq (length ws) 5) (eq (head ws) "shared"))
+        (word_numbers (tail ws))
+        ((None (list int))))))
+
+; share's answer: where the sender has each run of pages, and how many.
+(def nic_shared_text ((rx int) (rxn int) (tx int) (txn int)) (list int)
+  (append "shared " (unwords (numbers_words (cons rx (cons rxn (cons tx (cons txn (nil int)))))))))
+
+; The pages at rx and tx opened, every slot to send from free; or none.
+(def nic_pool_open ((rx int) (rxn int) (tx int) (txn int)) (Option NicPool)
+  (match (dma_open rx rxn)
+    ((IoRegionFailed fault why) ((None NicPool)))
+    ((IoRegionOpened r)
+      (match (dma_open tx txn)
+        ((IoRegionFailed fault why) (let z (close_region r) ((None NicPool))))
+        ((IoRegionOpened t) (Some (NicPool r rxn t txn (nic_places (nic_slots txn) (nil int)) (nil int))))))))
+
+; p with the slots at places free again: each that is a slot of its, and
+; not free already, so that no slot is given two frames.
+(def pool_freed ((p NicPool) (places (list int))) NicPool
+  (if (is_empty places)
+      p
+      (let (at (head places)
+            i (nic_slot_of at (nic_slots (.txn p)))
+            good (and (ge i 0) (and (eq at (mul i (nic_slot_bytes))) (not (any_int at (.free p))))))
+        (pool_freed (if good (.free p (cons at (.free p))) p) (tail places)))))
+
+; Whether x is one of xs.
+(def any_int ((x int) (xs (list int))) bool
+  (if (is_empty xs) false (eq (head xs) x) true (any_int x (tail xs))))
+
+; The places of the first n slots, in order, before acc.
+(def nic_places ((n int) (acc (list int))) (list int)
+  (if (le n 0) acc (nic_places (sub n 1) (cons (mul (sub n 1) (nic_slot_bytes)) acc))))
+
+; Whether f can be a frame in n pages.
+(def frame_within ((f FrameAt) (n int)) bool
+  (and (ge (.at f) 0) (and (ge (.n f) (frame_min)) (and (le (.n f) (frame_max)) (le (add (.at f) (.n f)) (mul n (page_size)))))))
+
+; The frame f, copied out of the pages p's driver shares, or none if it
+; does not lie in them. One copy, so that what is checked is what is
+; used, whatever the driver does with its pages.
+(def pool_frame ((p NicPool) (f FrameAt)) (Option bytes)
+  (if (frame_within f (.rxn p)) (Some (get_bytes_in (.rx p) (.at f) (.n f))) ((None bytes))))
+
+; The pieces ps written in order into g from at: where they end.
+(def pieces_put ((g IoRegion) (at int) (ps (list bytes))) int
+  (if (is_empty ps)
+      at
+      (let (n (bytes_len (head ps)) z (put_bytes_range g at (head ps) 0 n))
+        (pieces_put g (add at n) (tail ps)))))
+
+; ---------------------------------------------------- shared frames, driving
+
+; What a driver keeps of sharing: the port told of frames, 0 for none,
+; and the pid of its process; for each receive buffer, whether it is the
+; card's (0), the sharer's (1), or to be given back to the card (2); the
+; frames it is to be told of, the last first; and the places of those of
+; its own that are gone, which it is to be told of too.
+(data NicShare (NicShare (port int) (pid int) (held (array int)) (told (list FrameAt)) (gone (list int))))
+
+; No one shared with, of n receive buffers, all the card's.
+(def share_none ((n int)) NicShare (NicShare 0 0 (array_new n 0) (nil FrameAt) (nil int)))
+
+; sh with the sharer to be told that its frames at places are gone; no
+; one is told if there is no sharer.
+(def share_gone ((sh NicShare) (places (list int))) NicShare
+  (if (share_on sh) (.gone sh (append places (.gone sh))) sh))
+
+; Whether frames are shared, and whether pid is who with.
+(def share_on ((sh NicShare)) bool (gt (.port sh) 0))
+(def share_is ((sh NicShare) (pid int)) bool (and (share_on sh) (eq (.pid sh) pid)))
+
+; sh with the frame f, in receive buffer i, to be told of; and with
+; buffer i to be given back.
+(def share_took ((sh NicShare) (i int) (f FrameAt)) NicShare
+  (let fs (.told sh) (.told (.held sh (array_set (.held sh) i 1)) (cons f fs))))
+(def share_back ((sh NicShare) (i int)) NicShare (.held sh (array_set (.held sh) i 2)))
+
+; sh with buffer i the card's again.
+(def share_given ((sh NicShare) (i int)) NicShare (.held sh (array_set (.held sh) i 0)))
+
+; What buffer i is: 0, 1 or 2, as NicShare says.
+(def share_state ((sh NicShare) (i int)) int (array_get (.held sh) i))
+
+; sh with each of places the sharer has done with to be given back; one
+; that is not the sharer's is passed over.
+(def share_done ((sh NicShare) (places (list int))) NicShare
+  (if (is_empty places)
+      sh
+      (let i (nic_slot_of (head places) (array_len (.held sh)))
+        (share_done (if (and (ge i 0) (eq (if (ge i 0) (share_state sh i) 0) 1)) (share_back sh i) sh) (tail places)))))
+
+; Every buffer of h from i that is the sharer's to be given back.
+(def held_released ((h (array int)) (i int)) (array int)
+  (if (ge i (array_len h))
+      h
+      (held_released (if (eq (array_get h i) 1) (array_set h i 2) h) (add i 1))))
+
+; sh shared with the process pid, told at port, from now on, 0 and 0 for
+; no one: what the one before had is to be given back.
+(def share_with ((sh NicShare) (port int) (pid int)) NicShare
+  (.gone (.told (.pid (.port (.held sh (held_released (.held sh) 0)) port) pid) (nil FrameAt)) (nil int)))
+
+; sh with every buffer the card's, as when its ring is laid out afresh,
+; and no frame to tell of.
+(def share_cleared ((sh NicShare)) NicShare
+  (let n (array_len (.held sh)) (.told (.held sh (array_new n 0)) (nil FrameAt))))
+
+; What a listen or a share leaves: the sharing, and the ports told of
+; frames by messages.
+(data ShareLs (ShareLs NicShare (list int)))
+
+; The process pid's share, asked for at port and answered with answer:
+; frames shared with it, if its port took that; a sharer there was
+; before, at another port, listens from then on.
+(def share_begun ((sh NicShare) (ls (list int)) (port int) (pid int) (answer (list int))) ShareLs
+  (if (not (eq (port_send port answer) (Sent))) (ShareLs sh ls) (share_moved sh ls port pid)))
+
+; The rest of share_begun, once port has its answer.
+(def share_moved ((sh NicShare) (ls (list int)) (port int) (pid int)) ShareLs
+  (let (old (.port sh)
+        rest (ints_without ls port (nil int)))
+    (ShareLs (share_with sh port pid)
+             (if (or (le old 0) (eq old port)) rest (listener_add rest old (Sent))))))
+
+; port's listen, whose answer went as s: it listens, if it is still
+; there, and if it was the sharer it is that no more.
+(def share_listened ((sh NicShare) (ls (list int)) (port int) (s Sending)) ShareLs
+  (ShareLs (if (and (share_on sh) (eq (.port sh) port)) (share_with sh 0 0) sh) (listener_add ls port s)))
+
+; xs without x, in order, after the reversed acc.
+(def ints_without ((xs (list int)) (x int) (acc (list int))) (list int)
+  (if (is_empty xs) (rev acc) (ints_without (tail xs) x (if (eq (head xs) x) acc (cons (head xs) acc)))))
+
+; Whether f can be a frame in a slot of n, from its start, as those the
+; sharer sends lie.
+(def frame_in_slot ((f FrameAt) (n int)) bool
+  (and (ge (nic_slot_of (.at f) n) 0)
+       (and (eq (mod (.at f) (nic_slot_bytes)) 0) (is_empty (nic_size_refusal (.n f))))))
+
+; A driver's sharing once it has told of its frames, and how many of them
+; were lost, as their listener's port was full or gone.
+(data ShareTold (ShareTold NicShare int))
+
+; The sharer told of all it is to be: the frames come in one notice, and
+; the places of its own gone in another, kept to be told again if its port
+; is full, since it cannot use them until it knows.
+(def share_tell ((sh NicShare)) ShareTold
+  (match (share_tell_came sh) ((ShareTold sh2 lost) (ShareTold (share_tell_sent sh2) lost))))
+
+; The places of the sharer's own frames that are gone told.
+(def share_tell_sent ((sh NicShare)) NicShare
+  (if (is_empty (.gone sh))
+      sh
+      (let (b (sent_notice (.gone sh))
+            r (port_send_bytes (.port sh) b 0 (bytes_len b)))
+        (share_gone_told sh r))))
+
+; sh after the notice of its gone places went as r says: a full port's
+; are kept, and a port gone shares no more.
+(def share_gone_told ((sh NicShare) (r Sending)) NicShare
+  (if (eq r (Sent)) (.gone sh (nil int)) (eq r (SendNoPort)) (share_with sh 0 0) sh))
+
+; The frames sh holds to be told of told, in one notice.
+(def share_tell_came ((sh NicShare)) ShareTold
+  (if (is_empty (.told sh))
+      (ShareTold sh 0)
+      (let (fs (rev (.told sh))
+            b (shared_notice fs)
+            r (port_send_bytes (.port sh) b 0 (bytes_len b)))
+        (share_told (.told sh (nil FrameAt)) fs r))))
+
+; sh after its notice of fs went as r says: a full port's frames are to
+; be given back; a port gone shares no more.
+(def share_told ((sh NicShare) (fs (list FrameAt)) (r Sending)) ShareTold
+  (if (eq r (Sent)) (ShareTold sh 0)
+      (eq r (SendNoPort)) (ShareTold (share_with sh 0 0) (length fs))
+      (ShareTold (share_done sh (frames_places fs (nil int))) (length fs))))
+
+; The driver's rxn pages at rx, where frames come, shared with pid to
+; read, and its txn at tx, for those it sends, to write: share's answer,
+; or why not.
+(def nic_share_pages ((rx int) (rxn int) (tx int) (txn int) (pid int)) (Result (list int) (list int))
+  (let (r (shm_share_read rx rxn pid) why (shm_share_why r))
+    (if (not (is_empty why))
+        ((Err (list int) (list int)) (append "cannot share its frames: " why))
+        (match (shm_share_to tx txn pid "the listener")
+          ((Err why2) ((Err (list int) (list int)) why2))
+          ((Ok there) ((Ok (list int) (list int)) (nic_shared_text (shm_shared_at r) rxn there txn)))))))
+
+; Where shm_share put the pages, 0 if it did not.
+(def shm_shared_at ((s ShmShare)) int
+  (match s ((ShmShared there) there) ((ShmShareNoProc) 0) ((ShmShareTooMany) 0) ((ShmShareFailed) 0)))
+
+; The pid a message's bytes b (Message's) came from.
+(def msg_from_pid ((b bytes)) int (le_u32 b 0))
+
 ; ---------------------------------------------------------------- drivers
+
+; c after n frames counted as taken were lost, as no one could be told.
+(def nic_counted_lost ((c NicCounts) (n int)) NicCounts
+  (match c ((NicCounts rx tx dropped) (NicCounts (sub rx n) tx (add dropped n)))))
+
+; c after sent frames went and lost did not.
+(def nic_counted_sent ((c NicCounts) (sent int) (lost int)) NicCounts
+  (match c ((NicCounts rx tx dropped) (NicCounts rx (add tx sent) (add dropped lost)))))
 
 ; What every network driver keeps and says alike: the frames taken from
 ; the wire and put on it, and those lost: taken with no one listening,

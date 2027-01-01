@@ -5,11 +5,13 @@
 ; each frame it is sent. Serves the nic protocol, user/lib/proto/nic.l0,
 ; as nic. Its module must be flagged dev.
 ;
-; A frame travels in a message, both ways, since one fits: a frame of the
-; card's is copied out of its buffer into a notice, and one to send is
-; copied into the one transmit buffer, which the card reads by DMA. The
-; driver sends one frame at a time and waits for the card to have it, as
-; virtq_wait does; the stack above it, inet, is what queues.
+; A listener that asks to share has each frame where the card wrote it,
+; and puts those it sends where the card reads them: only their places
+; travel in messages. For one that does not, a frame is copied out of its
+; buffer into a notice, and one to send into a transmit buffer of the
+; driver's own. The driver sends one frame at a time and waits for the
+; card to have it, as virtq_wait does; the stack above it, inet, is what
+; queues.
 
 (def net_device () int 1)           ; DeviceID of a network card
 
@@ -28,13 +30,18 @@
 
 ; ---------------------------------------------------------------- the queues
 
-; The queues, in 10 DMA pages: the receive queue's descriptors, available
+; The queues, in 18 DMA pages: the receive queue's descriptors, available
 ; and used rings in the first; the transmit queue's in the second, with
-; its one buffer at 6144; and a buffer of 2048 bytes for each of the
-; receive queue's 16 entries from 8192, each within a page.
+; the driver's own buffer at 6144; a buffer of 2048 bytes for each of the
+; receive queue's 16 entries from 8192, each within a page; and as many
+; slots for a listener that shares to send from, from 40960. It shares
+; the receive buffers' 8 pages and these 8.
 (def ring_size () int 16)
-(def queue_pages () int 10)
+(def queue_pages () int 18)
 (def buffer_size () int 2048)
+(def rx_shared () int 8192)
+(def tx_shared () int 40960)
+(def shared_pages () int 8)
 
 ; Where the receive queue's descriptors, available ring and used ring are.
 (def rx_desc () int 0)
@@ -54,11 +61,16 @@
 ; The transmit queue's used ring.
 (def tx_used () int (add (tx_desc) (virtq_used_off (ring_size))))
 
-; The one transmit buffer, the second page's second half.
+; The driver's own transmit buffer, the second page's second half: the
+; header, which stays zeros, and a message's frame after it.
 (def tx_buffer () int 6144)
 
 ; Receive buffer i, from the third page, two a page.
-(def rx_buffer ((i int)) int (add 8192 (mul i (buffer_size))))
+(def rx_buffer ((i int)) int (add (rx_shared) (mul i (buffer_size))))
+
+; Where the frame in receive buffer i lies in the pages shared: after the
+; header the card writes before it.
+(def rx_place ((i int)) int (add (mul i (buffer_size)) (net_header_len)))
 
 ; Queue 0 receives, queue 1 transmits (section 5.1.2).
 (def rx_queue () int 0)
@@ -95,9 +107,10 @@
 ; queues' pages and where the card reaches each; the next index to make
 ; available on the receive queue and the next used one to read, as the
 ; rings count them; the frames sent, as the transmit ring counts them;
-; the ports listening; the card's address; and the counts. The card's
-; transport's interrupt is the card's.
-(data Nic (Nic (d IoRegion) (transport int) (q IoRegion) (addrs (array int)) (rxa int) (rxu int) (txn int) (ls (list int)) (mac (list int)) (counts NicCounts)))
+; the ports listening; the card's address; the counts; where the pages
+; are to this process; and who shares its frames, and which receive
+; buffers that holds. The card's transport's interrupt is the card's.
+(data Nic (Nic (d IoRegion) (transport int) (q IoRegion) (addrs (array int)) (rxa int) (rxu int) (txn int) (ls (list int)) (mac (list int)) (counts NicCounts) (va int) (sh NicShare)))
 
 ; Fails, saying why.
 (def complain ((why (list int))) int (fail_as "virtio-net" why))
@@ -123,7 +136,7 @@
           (complain "the transmit queue is too small")
           (match (virtq_mem (queue_pages) "the queues")
             ((NoVirtqMem why) (complain why))
-            ((VirtqMem va q addrs) (filled d t q addrs (card_mac d t))))))))
+            ((VirtqMem va q addrs) (filled d t q addrs (card_mac d t) va)))))))
 
 ; The card's address: its configuration's first six bytes, if it gives
 ; one, and otherwise QEMU's first.
@@ -133,8 +146,9 @@
       (get_bytes d (treg t (reg_config)) 6)))
 
 ; Both queues laid out and started, the card told the driver is ready
-; and given every receive buffer, and the driver serving.
-(def filled ((d IoRegion) (t int) (q IoRegion) (addrs (array int)) (mac (list int))) int
+; and given every receive buffer, and the driver serving, the pages at va
+; to it.
+(def filled ((d IoRegion) (t int) (q IoRegion) (addrs (array int)) (mac (list int)) (va int)) int
   (let (ds (put_bytes q (rx_desc) (rx_descriptors addrs 0 (nil int)))
         av (put_bytes q (rx_avail) (rx_avail_all))
         tv (put_bytes q (tx_avail) (tx_avail_none))
@@ -143,7 +157,7 @@
         o (driver_ok d t)
         b (barrier)
         n (notify d t (rx_queue)))
-    (listening (Nic d t q addrs (ring_size) 0 0 (nil int) mac (NicCounts 0 0 0)))))
+    (listening (Nic d t q addrs (ring_size) 0 0 (nil int) mac (NicCounts 0 0 0) va (share_none (ring_size))))))
 
 ; Registers as nic and binds the card's interrupt, then serves.
 (def listening ((k Nic)) int
@@ -152,43 +166,51 @@
         (complain r)
         (let b (irq_bind_or_why (transport_irq (.transport k)) port)
           (if (is_empty b)
-              (let n (info_as "virtio-net" (match k ((Nic d t q addrs rxa rxu txn ls mac c) (card_line mac t))))
+              (let n (info_as "virtio-net" (card_line (.mac k) (.transport k)))
                 (serve k port))
               (complain b))))))
 
 ; ---------------------------------------------------------------- serving
 
-; Each message on port: the card's interrupt, or a request.
+; Each message on port: the card's interrupt, or a request. After either,
+; the sharer is told of frames come and gone, and the buffers it is done
+; with are the card's.
 (def serve ((k Nic) (port int)) int
   (match (port_receive port)
     ((RecvFailed) (complain "lost its port"))
     ((Message from b)
       (if (is_irq_notice (Message from b) (transport_irq (.transport k)))
-          (serve (interrupted k) port)
-          (serve (requested k b) port)))))
+          (serve (irq_ended (refilled (share_said (interrupted k)))) port)
+          (serve (refilled (share_said (requested k b))) port)))))
+
+; k once its sharer has been told what it is to be.
+(def share_said ((k Nic)) Nic
+  (match (share_tell (.sh k))
+    ((ShareTold sh lost)
+      (let c (nic_counted_lost (.counts k) lost) (.sh (.counts k c) sh)))))
 
 ; A request, its message's bytes b, answered: send puts a frame on the
-; wire, copied from b in place; listen adds the reply port to those told
-; of frames; info and stats say what they say.
+; wire, copied from b in place, and out those in the sharer's slots; done
+; gives up frames the sharer has read; listen and share say who is told of
+; frames; info and stats say what they say.
 (def requested ((k Nic) (b bytes)) Nic
-  (let fi (nic_frame_at b)
-    (if (ge fi 0)
-        (sent_answered (transmitted k b fi) (msg_reply b))
+  (let (fi (nic_frame_at b) oi (nic_request_at b "out ") di (nic_request_at b "done "))
+    (if (ge fi 0) (sent_answered (transmitted k b fi) (msg_reply b))
+        (ge oi 0) (if (share_is (.sh k) (msg_from_pid b)) (sent_out k (nic_frames b oi (nil FrameAt))) k)
+        (ge di 0) (if (share_is (.sh k) (msg_from_pid b)) (let places (nic_numbers b di (nil int)) (.sh k (share_done (.sh k) places))) k)
         (let (payload (msg_text b) body (request_body payload))
-          (if (eq body "listen")
-              (listened k (request_reply payload))
+          (if (eq body "listen") (listened k (request_reply payload))
+              (eq body "share") (shared k (request_reply payload) (msg_from_pid b))
               (match (asked k body)
                 ((Served k2 answer) (let a (request_answer payload answer) k2))))))))
 
 ; info, link, stats, or anything else, which is refused. QEMU's card
 ; always has a link, so link is always up.
 (def asked ((k Nic) (body (list int))) (Served Nic)
-  (match k
-    ((Nic d t q addrs rxa rxu txn ls mac c)
-      (if (eq body "info") (Served k (append "nic " (mac_text mac)))
-          (eq body "link") (Served k (nic_link_text true))
-          (eq body "stats") (Served k (nic_counts_text c))
-          (served_error k (append "no request " (take_line body)))))))
+  (if (eq body "info") (Served k (append "nic " (mac_text (.mac k))))
+      (eq body "link") (Served k (nic_link_text true))
+      (eq body "stats") (Served k (nic_counts_text (.counts k)))
+      (served_error k (append "no request " (take_line body)))))
 
 ; A send's answer, to its reply port to, if it names one.
 (def sent_answered ((s (Served Nic)) (to int)) Nic
@@ -199,32 +221,61 @@
 (def listened ((k Nic) (port int)) Nic
   (if (le port 0)
       k
-      (match k
-        ((Nic d t q addrs rxa rxu txn ls mac c)
-          (Nic d t q addrs rxa rxu txn (listener_add ls port (port_send port "ok")) mac c)))))
+      (let (sh (.sh k) ls (.ls k) x (share_listened sh ls port (port_send port "ok"))) (shared_as k x))))
+
+; k with its frames shared with the process pid, told of them at port, if
+; they can be; or pid told why not.
+(def shared ((k Nic) (port int) (pid int)) Nic
+  (if (le port 0)
+      k
+      (match (nic_share_pages (add (.va k) (rx_shared)) (shared_pages) (add (.va k) (tx_shared)) (shared_pages) pid)
+        ((Err why) (let a (port_tell port (error_reply why)) k))
+        ((Ok answer) (let (sh (.sh k) ls (.ls k) x (share_begun sh ls port pid answer)) (shared_as k x))))))
+
+; k with who it tells of frames as x says.
+(def shared_as ((k Nic) (x ShareLs)) Nic
+  (match x ((ShareLs sh ls) (.ls (.sh k sh) ls))))
 
 ; ---------------------------------------------------------------- sending
 
 ; The frame in b from fi on put on the wire, or why not.
 (def transmitted ((k Nic) (b bytes) (fi int)) (Served Nic)
-  (let why (nic_size_refusal (sub (bytes_len b) fi))
+  (let (n (sub (bytes_len b) fi) why (nic_size_refusal n))
     (if (not (is_empty why))
         (served_error (.counts k (nic_counted_tx (.counts k) false)) why)
-        (transmit k b fi))))
+        (let w (tx_copied (.q k) b fi n)
+          (transmit k (descriptor (device_at (.addrs k) (tx_buffer)) (tx_len n) 0 0))))))
 
-; The frame in b from fi on copied into the transmit buffer after the
-; header, and padded; its descriptor made the queue's first, offered, and
-; waited for.
-(def transmit ((k Nic) (b bytes) (fi int)) (Served Nic)
-  (match k
-    ((Nic d t q addrs rxa rxu txn ls mac c)
-      (let (n (sub (bytes_len b) fi)
-            w (tx_copied q b fi n)
-            ds (put_bytes q (tx_desc) (descriptor (device_at addrs (tx_buffer)) (tx_len n) 0 0))
-            n (virtq_offer d t (tx_queue) q (tx_avail) (ring_size) txn 0)
-            ok (virtq_wait q (tx_used) n (clock_ns))
-            k2 (Nic d t q addrs rxa rxu n ls mac (nic_counted_tx c ok)))
-        (if ok (served_ok k2) (served_error k2 "the card did not take the frame"))))))
+; The frame the descriptors ds describe, made the queue's first, offered,
+; and waited for.
+(def transmit ((k Nic) (ds (list int))) (Served Nic)
+  (let (z (put_bytes (.q k) (tx_desc) ds)
+        n (virtq_offer (.d k) (.transport k) (tx_queue) (.q k) (tx_avail) (ring_size) (.txn k) 0)
+        ok (virtq_wait (.q k) (tx_used) n (clock_ns))
+        c (nic_counted_tx (.counts k) ok)
+        k2 (.txn (.counts k c) n))
+    (if ok (served_ok k2) (served_error k2 "the card did not take the frame"))))
+
+; The frames fs, which the sharer has put in its slots, put on the wire in
+; turn, each slot to be told of as gone once it is, or if it cannot be.
+(def sent_out ((k Nic) (fs (list FrameAt))) Nic
+  (if (is_empty fs)
+      k
+      (let (f (head fs)
+            k2 (if (frame_in_slot f (nic_slots (shared_pages)))
+                   (match (transmit k (tx_shared_descs k f)) ((Served k3 answer) k3))
+                   (.counts k (nic_counted_tx (.counts k) false)))
+            places (cons (.at f) (nil int)))
+        (sent_out (.sh k2 (share_gone (.sh k2) places)) (tail fs)))))
+
+; The descriptors of the sharer's frame f, padded in its slot: the header,
+; which is the driver's own buffer's, and then the frame where it lies.
+(def tx_shared_descs ((k Nic) (f FrameAt)) (list int)
+  (let (off (add (tx_shared) (.at f))
+        n (nic_padded_len (.n f))
+        z (put_bytes (.q k) (add off (.n f)) (zeros (sub n (.n f)))))
+    (append (descriptor (device_at (.addrs k) (tx_buffer)) (net_header_len) (desc_next) 1)
+            (descriptor (device_at (.addrs k) off) n 0 0))))
 
 ; The transmit buffer as the card is to read a frame of n, from b at fi:
 ; the header's zeros, the frame, then zeros to pad it; 0.
@@ -235,55 +286,55 @@
 
 ; -------------------------------------------------------------- receiving
 
-; The card has used buffers: ends its interrupt, reads each frame and
-; tells it, gives the buffers back, and ends the interrupt with the kernel.
+; The card has used buffers: ends its interrupt, and reads each frame and
+; tells it.
 (def interrupted ((k Nic)) Nic
-  (match k
-    ((Nic d t q addrs rxa rxu txn ls mac c)
-      (let (st (region_get32 d (treg t (reg_interrupt_status)))
-            a (region_set32 d (treg t (reg_interrupt_ack)) st)
-            b (barrier))
-        (refilled (drain k (virtq_used_index q (rx_used))))))))
+  (let (d (.d k)
+        t (.transport k)
+        st (region_get32 d (treg t (reg_interrupt_status)))
+        a (region_set32 d (treg t (reg_interrupt_ack)) st)
+        b (barrier))
+    (drain k (virtq_used_index (.q k) (rx_used)))))
 
-; The buffers given back made available, and the interrupt ended.
+; The interrupt ended with the kernel, so that it can come again.
+(def irq_ended ((k Nic)) Nic
+  (let a (irq_ack (transport_irq (.transport k))) k))
+
+; Every buffer no one reads any more made available to the card again.
 (def refilled ((k Nic)) Nic
-  (match k
-    ((Nic d t q addrs rxa rxu txn ls mac c)
-      (let (p (virtq_publish d t (rx_queue) q (rx_avail) rxa) a (irq_ack (transport_irq t))) k))))
+  (let (k2 (backs_given k 0))
+    (if (eq (.rxa k2) (.rxa k))
+        k2
+        (let p (virtq_publish (.d k2) (.transport k2) (rx_queue) (.q k2) (rx_avail) (.rxa k2)) k2))))
+
+; k with each buffer from i on that is to be given back on the available
+; ring.
+(def backs_given ((k Nic) (i int)) Nic
+  (if (ge i (ring_size)) k
+      (not (eq (share_state (.sh k) i) 2)) (backs_given k (add i 1))
+      (let w (virtq_slot (.q k) (rx_avail) (ring_size) (.rxa k) i)
+        (backs_given (.rxa (.sh k (share_given (.sh k) i)) (add (.rxa k) 1)) (add i 1)))))
 
 ; Each used entry from the next to read up to the card's index.
 (def drain ((k Nic) (device_idx int)) Nic
-  (match k
-    ((Nic d t q addrs rxa rxu txn ls mac c)
-      (if (eq (bit_and rxu 65535) device_idx)
-          k
-          (let (id (mod (virtq_used_id q (rx_used) (ring_size) rxu) (ring_size))
-                len (virtq_used_len q (rx_used) (ring_size) rxu)
-                k2 (received (Nic d t q addrs rxa (add rxu 1) txn ls mac c) (frame_at q id len)))
-            (drain (given_back k2 id) device_idx))))))
+  (if (eq (bit_and (.rxu k) 65535) device_idx)
+      k
+      (let (id (mod (virtq_used_id (.q k) (rx_used) (ring_size) (.rxu k)) (ring_size))
+            len (virtq_used_len (.q k) (rx_used) (ring_size) (.rxu k))
+            k2 (.rxu k (add (.rxu k) 1)))
+        (drain (received k2 id (sub len (net_header_len))) device_idx))))
 
-; What the card wrote into buffer id, len bytes with its header: the
-; frame, or none if it is too short or too long to be one.
-(def frame_at ((q IoRegion) (id int) (len int)) (Option bytes)
-  (let n (sub len (net_header_len))
-    (if (or (lt n (frame_min)) (gt n (frame_max)))
-        ((None bytes))
-        (Some (get_bytes_in q (add (rx_buffer id) (net_header_len)) n)))))
-
-; A frame told to every listener, and counted; none, or no one to tell,
-; is a frame dropped.
-(def received ((k Nic) (f (Option bytes))) Nic
-  (match k
-    ((Nic d t q addrs rxa rxu txn ls mac c)
-      (match f
-        ((None) (Nic d t q addrs rxa rxu txn ls mac (nic_counted_rx c false)))
-        ((Some frame)
-          (Nic d t q addrs rxa rxu txn (listeners_tell_bytes ls (frame_notice_bytes frame)) mac
-               (nic_counted_rx c (not (is_empty ls)))))))))
-
-; Buffer id on the available ring again.
-(def given_back ((k Nic) (id int)) Nic
-  (match k
-    ((Nic d t q addrs rxa rxu txn ls mac c)
-      (let w (virtq_slot q (rx_avail) (ring_size) rxa id)
-        (Nic d t q addrs (add rxa 1) rxu txn ls mac c)))))
+; The frame of n bytes the card wrote into buffer id after its header told
+; to every listener, the sharer to be told where it is, and counted; one
+; too short or too long to be a frame, or with no one to tell, is a frame
+; dropped.
+(def received ((k Nic) (id int) (n int)) Nic
+  (let (good (is_empty (nic_size_refusal n))
+        heard (and good (not (is_empty (.ls k))))
+        on (and good (share_on (.sh k)))
+        ls (if heard (listeners_tell_bytes (.ls k) (frame_notice_bytes (get_bytes_in (.q k) (add (rx_buffer id) (net_header_len)) n))) (.ls k))
+        c (nic_counted_rx (.counts k) (or heard on))
+        k2 (.ls (.counts k c) ls))
+    (if on
+        (.sh k2 (share_took (.sh k2) id (FrameAt (rx_place id) n)))
+        (.sh k2 (share_back (.sh k2) id)))))

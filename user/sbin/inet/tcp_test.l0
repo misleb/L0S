@@ -68,6 +68,9 @@
 
 (def established () Conn (open_conn 4096 1200))
 
+; Connection c given the bytes of body to send, at time now.
+(def send_list ((c Conn) (now int) (body (list int))) TcpStep (tcp_send c now (bytes_from_list body)))
+
 ; The connection of c after segment s at time now, and what s made.
 (def after ((c Conn) (now int) (s Seg)) Conn (.conn (tcp_arrive c now s)))
 (def says ((c Conn) (now int) (s Seg)) (list int) (acts_text (tcp_arrive c now s)))
@@ -176,7 +179,7 @@
 ; An established connection with a ring that has taken wrote bytes, of
 ; which the application took took. Its region is never written here.
 (def ringed ((wrote int) (took int)) Conn
-  (.ring (established) (Some (TcpRing 0 0 (IoRegion 0) wrote wrote took wrote))))
+  (.ring (established) (Some (TcpRing 0 0 (IoRegion 0) wrote wrote took wrote 0))))
 
 ; With a ring, the window is its room: 65536 less the 60000 not taken,
 ; 5536, less the 2 bytes that came, 5534; and they are counted in.
@@ -212,7 +215,7 @@
 (def test_across_the_wrap () int
   (let (c0 (.conn (tcp_active 1 10 3 49152 (peer) 80 4294967294 0))
         c1 (after c0 0 (Seg 80 49152 5000 4294967295 (bit_or (tcp_syn) (tcp_ack)) 4096 1200 (no_data)))
-        st (tcp_send c1 0 "abc"))
+        st (send_list c1 0 "abc"))
     (add (check_str "the data" (acts_text st) "send ACK|PSH 49152>80 s4294967295 a5001 w8192 'abc'")
          (add (check_int "SND.NXT wrapped" (c_nxt (.conn st)) 2)
               (check_str "acknowledged" (acts_text (tcp_arrive (.conn st) 0 (from_peer 5001 2 (tcp_ack) 4096 (nil int)))) "")))))
@@ -220,24 +223,24 @@
 ; ------------------------------------------------------------------ sending
 
 (def test_send () int
-  (let st (tcp_send (established) 0 "hello")
+  (let st (send_list(established) 0 "hello")
     (add (check_str "a segment" (acts_text st) "send ACK|PSH 49152>80 s1001 a5001 w8192 'hello'")
          (check_int "the timer runs" (c_deadline (.conn st)) 1000000000))))
 
 (def test_send_acknowledged () int
-  (let (c (.conn (tcp_send (established) 0 "hello"))
+  (let (c (.conn (send_list(established) 0 "hello"))
         st (tcp_arrive c 500 (from_peer 5001 1006 (tcp_ack) 4096 (nil int))))
     (add (check_str "nothing to send" (acts_text st) "")
          (add (check_int "SND.UNA" (c_una (.conn st)) 1006)
-              (add (check_int "queue" (length (.queue (.conn st))) 0)
+              (add (check_int "queue" (bytes_len (.queue(.conn st))) 0)
                    (check_int "timer off" (c_deadline (.conn st)) 0))))))
 
 ; Only some of it acknowledged: the rest stays queued, and the timer
 ; restarts from the acknowledgement.
 (def test_send_partly_acknowledged () int
-  (let (c (.conn (tcp_send (established) 0 "hello"))
+  (let (c (.conn (send_list(established) 0 "hello"))
         st (tcp_arrive c 500 (from_peer 5001 1003 (tcp_ack) 4096 (nil int))))
-    (add (check_str "the rest kept" (.queue (.conn st)) "llo")
+    (add (check_str "the rest kept" (bytes_to_list (.queue (.conn st))) "llo")
          (check_int "timer restarted" (c_deadline (.conn st)) 1000000500))))
 
 ; ------------------------------------------------------------------- room
@@ -258,17 +261,17 @@
 
 ; An open connection holding 12000 bytes, of which the peer's window of
 ; 4096 has let 4096 be sent (1001 to 5097), whose next write was refused.
-(def held_full () Conn (.conn (tcp_refuse (.conn (tcp_send (established) 0 (repeat 12000 97))))))
+(def held_full () Conn (.conn (tcp_refuse (.conn (send_list(established) 0 (repeat 12000 97))))))
 
 ; Holding 12000, 16384 - 12000 = 4384 bytes more fit, and no more.
 (def test_fits () int
-  (let c (.conn (tcp_send (established) 0 (repeat 12000 97)))
+  (let c (.conn (send_list(established) 0 (repeat 12000 97)))
     (add (check_bool "4384 fits" (tcp_fits c 4384) true)
          (check_bool "4385 does not" (tcp_fits c 4385) false))))
 
 ; Refused while it holds more than 8192: nothing said yet, and it waits.
 (def test_refused_waits () int
-  (let st (tcp_refuse (.conn (tcp_send (established) 0 (repeat 12000 97))))
+  (let st (tcp_refuse (.conn (send_list(established) 0 (repeat 12000 97))))
     (add (check_str "no acts" (acts_text st) "")
          (check_bool "waiting" (.wait (.conn st)) true))))
 
@@ -292,26 +295,26 @@
 
 ; A connection that never refused a write says nothing of room.
 (def test_room_unasked () int
-  (let c (.conn (tcp_send (established) 0 (repeat 12000 97)))
+  (let c (.conn (send_list(established) 0 (repeat 12000 97)))
     (check_int "silent" (room_told (.acts (tcp_arrive c 10 (from_peer 5001 5001 (tcp_ack) 4096 (nil int))))) -1)))
 
 ; Refused while it holds half or less (a write bigger than all the rest):
 ; told at once.
 (def test_refused_room_at_once () int
-  (let st (tcp_refuse (.conn (tcp_send (established) 0 "hello")))
+  (let st (tcp_refuse (.conn (send_list(established) 0 "hello")))
     (add (check_str "room" (acts_text st) "room 16379")
          (check_bool "not waiting" (.wait (.conn st)) false))))
 
 ; The segment size is the peer's: 10 bytes in segments of 4, and the last
 ; with PSH.
 (def test_send_segments () int
-  (check_str "4, 4 and 2" (acts_text (tcp_send (open_conn 4096 4) 0 "0123456789"))
+  (check_str "4, 4 and 2" (acts_text (send_list(open_conn 4096 4) 0 "0123456789"))
              "send ACK 49152>80 s1001 a5001 w8192 '0123' ; send ACK 49152>80 s1005 a5001 w8192 '4567' ; send ACK|PSH 49152>80 s1009 a5001 w8192 '89'"))
 
 ; The peer's window is a limit: 6 bytes of 10, and when it acknowledges
 ; them, with the window open again, the rest.
 (def test_send_window () int
-  (let st (tcp_send (open_conn 6 1200) 0 "0123456789")
+  (let st (send_list(open_conn 6 1200) 0 "0123456789")
     (add (check_str "6 bytes" (acts_text st) "send ACK 49152>80 s1001 a5001 w8192 '012345'")
          (check_str "then the rest" (acts_text (tcp_arrive (.conn st) 10 (from_peer 5001 1007 (tcp_ack) 6 (nil int))))
                     "send ACK|PSH 49152>80 s1007 a5001 w8192 '6789'"))))
@@ -319,14 +322,14 @@
 ; A window of 0: nothing is sent, the timer runs, and when it fires a byte
 ; asks the peer to open it.
 (def test_zero_window_probe () int
-  (let st (tcp_send (open_conn 0 1200) 0 "xyz")
+  (let st (send_list(open_conn 0 1200) 0 "xyz")
     (add (check_str "held" (acts_text st) "")
          (add (check_int "the timer runs" (c_deadline (.conn st)) 1000000000)
               (check_str "a probe" (acts_text (tcp_tick (.conn st) 1000000000)) "send ACK 49152>80 s1001 a5001 w8192 'x'")))))
 
 ; The timer fires with data not acknowledged: from SND.UNA, again.
 (def test_data_retransmitted () int
-  (let c (.conn (tcp_send (established) 0 "hello"))
+  (let c (.conn (send_list(established) 0 "hello"))
     (add (check_str "not yet" (acts_text (tcp_tick c 999999999)) "")
          (let st (tcp_tick c 1000000000)
            (add (check_str "again" (acts_text st) "send ACK 49152>80 s1001 a5001 w8192 'hello'")
@@ -358,7 +361,7 @@
 
 ; 1200 bytes sent whole in one segment, as the peer's segment size 1200
 ; lets them, are in flight from 1001.
-(def full_flight () Conn (.conn (tcp_send (established) 0 (repeat 1200 120))))
+(def full_flight () Conn (.conn (send_list(established) 0 (repeat 1200 120))))
 
 ; A hop of MTU 1000 drops it: segments of 1000 less 40 bytes of
 ; headers, 960, the 1200 sent again at once as 960 then 240, from 1001
@@ -371,7 +374,7 @@
 
 ; What is sent after is cut to it too: 1000 bytes more, as 960 and 40.
 (def test_too_big_after () int
-  (check_str "960 and 40" (sent_sizes (tcp_send (.conn (tcp_too_big (full_flight) 1000)) 0 (repeat 1000 120))) "s2201:960 s3161:40"))
+  (check_str "960 and 40" (sent_sizes (send_list(.conn (tcp_too_big (full_flight) 1000)) 0 (repeat 1000 120))) "s2201:960 s3161:40"))
 
 ; An MTU that the segments fit already changes nothing; one under 576,
 ; or none said, is taken as 576, segments of 536.
@@ -390,7 +393,7 @@
 
 ; The wait doubles each time and stops at 16 seconds: 1, 2, 4, 8, 16, 16.
 (def test_backoff () int
-  (let c (.conn (tcp_send (established) 0 "hello"))
+  (let c (.conn (send_list(established) 0 "hello"))
     (add (check_int "after 2" (c_rto (ticked c 2)) 4000000000)
          (add (check_int "after 4" (c_rto (ticked c 4)) 16000000000)
               (check_str "then it gives up" (acts_text (tcp_tick (ticked c 5) (c_deadline (ticked c 5)))) "send RST|ACK 49152>80 s1006 a5001 w8192 ; gone timeout")))))
@@ -398,7 +401,7 @@
 ; An acknowledgement that is old changes nothing; one of what was never
 ; sent is answered with ours.
 (def test_odd_acks () int
-  (let c (.conn (tcp_send (established) 0 "hello"))
+  (let c (.conn (send_list(established) 0 "hello"))
     (add (check_str "old" (says c 5 (from_peer 5001 1000 (tcp_ack) 4096 (nil int))) "")
          (add (check_int "SND.UNA kept" (c_una (after c 5 (from_peer 5001 1000 (tcp_ack) 4096 (nil int)))) 1001)
               (check_str "of the future" (says c 5 (from_peer 5001 1007 (tcp_ack) 4096 (nil int))) "send ACK 49152>80 s1006 a5001 w8192")))))
@@ -408,6 +411,55 @@
 (def test_receive () int
   (check_str "data and its ACK" (says (established) 0 (from_peer 5001 1001 (bit_or (tcp_ack) (tcp_psh)) 4096 "abc"))
              "data abc ; send ACK 49152>80 s1001 a5004 w8192"))
+
+; A connection given one full segment, 1460 bytes, at time 5.
+(def one_full () TcpStep (tcp_arrive (established) 5 (from_peer 5001 1001 (tcp_ack) 4096 (repeat 1460 97))))
+
+; The sequence numbers the segments of a step acknowledge.
+(def acks_text ((st TcpStep)) (list int) (unwords (acks_of (step_segs st) (nil (list int)))))
+(def acks_of ((ss (list Seg)) (acc (list (list int)))) (list (list int))
+  (if (is_empty ss) (rev acc) (acks_of (tail ss) (cons (digits (.ack (head ss))) acc))))
+
+; A full segment alone is not acknowledged at once, but owed, for 20 ms.
+(def test_ack_owed () int
+  (add (check_str "nothing yet" (acks_text (one_full)) "")
+       (check_int "due" (c_wake (.conn (one_full))) 20000005)))
+
+; The next is acknowledged with it: 5001 and 2920 bytes; none is owed.
+(def test_ack_every_second () int
+  (let st (tcp_arrive (.conn (one_full)) 6 (from_peer 6461 1001 (tcp_ack) 4096 (repeat 1460 98)))
+    (add (check_str "both" (acks_text st) "7921")
+         (check_int "none owed" (c_wake (.conn st)) 0))))
+
+; With no next, it goes when its time comes, and not before.
+(def test_ack_delayed () int
+  (let c (.conn (one_full))
+    (add (check_str "early" (acks_text (tcp_tick c 20000004)) "")
+         (add (check_str "due" (acks_text (tcp_tick c 20000005)) "6461")
+              (check_int "none owed" (c_wake (.conn (tcp_tick c 20000005))) 0)))))
+
+; A short segment after it, the end of what the peer says, is
+; acknowledged at once, and it too: 5001 + 1460 + 3.
+(def test_ack_short_at_once () int
+  (check_str "6464" (acks_text (tcp_arrive (.conn (one_full)) 6 (from_peer 6461 1001 (tcp_ack) 4096 "end"))) "6464"))
+
+; Data sent meanwhile carries it, so none is owed.
+(def test_ack_with_data () int
+  (let st (send_list (.conn (one_full)) 6 "hi")
+    (add (check_str "carried" (acks_text st) "6461")
+         (check_int "not owed" (.owed (.conn st)) 0))))
+
+; A segment past a gap is answered at once, still asking for 6461; and
+; the full one that fills the gap too.
+(def test_ack_gap_at_once () int
+  (let st (tcp_arrive (.conn (one_full)) 6 (from_peer 7921 1001 (tcp_ack) 4096 "zzz"))
+    (add (check_str "asks" (acks_text st) "6461")
+         (check_str "filled" (acks_text (tcp_arrive (.conn st) 7 (from_peer 6461 1001 (tcp_ack) 4096 (repeat 1460 98)))) "7924"))))
+
+; A full segment that leaves the ring room for less than two more, 2919
+; bytes, is acknowledged at once.
+(def test_ack_low_window () int
+  (check_str "at once" (acks_text (tcp_arrive (ringed 61157 0) 5 (from_peer 5001 1001 (tcp_ack) 4096 (repeat 1460 97)))) "6461"))
 
 ; Not in order: held, not given, and the ACK says where it is still
 ; waiting.
@@ -551,7 +603,7 @@
 ; The application closes with data waiting for the window: the FIN comes
 ; after the data, once the window opens.
 (def test_close_after_data () int
-  (let c (.conn (tcp_close (.conn (tcp_send (open_conn 0 1200) 0 "ab")) 0))
+  (let c (.conn (tcp_close (.conn (send_list(open_conn 0 1200) 0 "ab")) 0))
     (add (check_str "nothing yet" (state_text (tcp_tick c 0)) "ESTABLISHED")
          (check_str "data, then the FIN" (says c 0 (from_peer 5001 1001 (tcp_ack) 100 (nil int)))
                     "send ACK|PSH 49152>80 s1001 a5001 w8192 'ab' ; send FIN|ACK 49152>80 s1003 a5001 w8192"))))
@@ -733,10 +785,10 @@
 ; other, arrive whole and in order, and nothing is left unacknowledged.
 (def test_duo_transfer () int
   (let (d0 (duo_open 100 900)
-        d1 (run_duo (apply_b (apply_a d0 (tcp_send (.conn (.a d0)) 0 (pattern 20000))) (tcp_send (.conn (.b d0)) 0 (pattern 3000))) 1000))
+        d1 (run_duo (apply_b (apply_a d0 (send_list(.conn (.a d0)) 0 (pattern 20000))) (send_list(.conn (.b d0)) 0 (pattern 3000))) 1000))
     (add (check_bool "b got it" (eq (side_got (.b d1)) (pattern 20000)) true)
          (add (check_bool "a got it" (eq (side_got (.a d1)) (pattern 3000)) true)
-              (add (check_int "a's queue" (length (.queue (.conn (.a d1)))) 0)
+              (add (check_int "a's queue" (bytes_len (.queue(.conn (.a d1)))) 0)
                    (check_int "a's timer" (c_deadline (.conn (.a d1))) 0))))))
 
 ; Then both close: the one that did first waits, the other is gone.
@@ -751,7 +803,7 @@
 ; acknowledged again, and everything arrives, in order.
 (def test_duo_loss () int
   (let (d0 (losing (duo_open 100 900) 2)
-        d1 (run_duo (apply_a d0 (tcp_send (.conn (.a d0)) 0 (pattern 6000))) 1000)
+        d1 (run_duo (apply_a d0 (send_list(.conn (.a d0)) 0 (pattern 6000))) 1000)
         d2 (run_duo (apply_a d1 (tcp_tick (.conn (.a d1)) (c_deadline (.conn (.a d1))))) 1000))
     (add (check_bool "part came first" (lt (length (side_got (.b d1))) 6000) true)
          (add (check_bool "all came after" (eq (side_got (.b d2)) (pattern 6000)) true)
@@ -770,7 +822,7 @@
   (let (sta (tcp_active 1 10 3 49152 (peer) 80 100 0)
         stb (tcp_passive 2 20 5 (peer) (first_seg (.acts sta)) 900 0)
         a1 (tcp_arrive (.conn sta) 0 (first_seg (.acts stb)))
-        sent (tcp_send (.conn a1) 0 "hi")
+        sent (send_list(.conn a1) 0 "hi")
         b2 (tcp_arrive (.conn stb) 0 (head (step_segs sent))))
     (add (check_str "b is open" (state_text b2) "ESTABLISHED")
          (check_str "and has the data" (acts_text b2) "accepted ; data hi ; send ACK 80>49152 s901 a103 w8192"))))

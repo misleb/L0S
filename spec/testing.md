@@ -615,7 +615,10 @@ Ctrl-C as a person would:
   [a client on the host](../tests/e2e/net_echo/peer.py) makes, which sends
   300000 bytes, over four times a connection's 64 KB ring, and closes its
   end, and send them back, which that client checks; and `net tcp` show
-  no connection is left.
+  no connection is left. `inet`'s line on standard error must say
+  `virtio-net` shares its frames;
+- `net_echo_messages` is `net_echo` with `net echo -m`, a client that
+  knows no sending pages and gives `inet` its data in `write` requests.
 - `sshd`, with a forward from a port of the host's loopback to port 22
   of the board, starts `sshd` with no `inet`, which the shell starts 8 s
   later, past `inet_open`'s 5 s, and has [the host's OpenSSH
