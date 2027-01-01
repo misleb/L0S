@@ -106,8 +106,9 @@ bytes it holds from the connection's first; the owner reads them out,
 unanswered at a time: what comes meanwhile is told once the owner has
 said it took the last, so its port never fills with them. The window
 offered is the ring's room, what it holds that the owner has not taken,
-at most 65535; a `took` that finds it under two segments offers the
-window that opened at once. An owner slow to read thus slows its peer,
+at most 32 KB, 23 segments, as a driver's receive ring and a port hold 32
+frames and what comes past them is lost; a `took` that finds it under two
+segments offers the window that opened at once. An owner slow to read thus slows its peer,
 down to a window of none, which the peer probes, and nothing is lost.
 Before a FIN's notice, the ring's data not told yet is told, so the
 owner reads it all first. `inet` gives up its ring as it forgets the
@@ -1014,7 +1015,7 @@ address and the PHY's ID (0x600d84a2 for this PHY's revision 2):
 - **TCP has the essentials, and little else.** `inet` holds 32
   connections, each with at most 16384 bytes of the client's data not
   yet acknowledged (more is refused, or resets it if the write named no
-  reply port), and offers a window of at most 65535 bytes, a ring's room
+  reply port), and offers a window of at most 32 KB, a ring's room
   (no window scaling, so a ring of more would gain nothing). Each
   connection's ring is 64 KB and a region of `inet`'s and of its
   owner's, of which a process may open 64: `inet`'s 32 connections fit,

@@ -81,7 +81,7 @@
 
 ; A segment that came before the bytes ahead of it: its sequence number,
 ; its data, and whether a FIN follows them.
-(data TcpHeld (TcpHeld (seq int) (body (list int)) (fin bool)))
+(data TcpHeld (TcpHeld (seq int) (body bytes) (fin bool)))
 
 ; A connection: its number, state, ends, sequence numbers and timer; the
 ; data sent or to send that is not acknowledged yet, from SND.UNA's byte
@@ -110,9 +110,11 @@
 ; The bytes a ring holds.
 (def tcp_ring_size () int (mul (tcp_ring_pages) (page_size)))
 
-; The most a segment's window says, as it has 16 bits and inet scales
-; none.
-(def tcp_window_max () int 65535)
+; The most a segment's window says: 32 KB, 23 segments, though a ring has
+; room for more. A peer may send all of it at once, and a driver's
+; receive ring and a port's queue hold 32 frames each: what comes past
+; them is lost, and sent again only as the peer's timer runs out.
+(def tcp_window_max () int 32768)
 
 ; What a connection calls for: a segment to send to an address; the
 ; connection is open, for one this process started; it was accepted, for
@@ -120,7 +122,7 @@
 ; has ended as it should, though it waits in TIME-WAIT; or it is gone, and
 ; why, which is empty if the application has been told already; or an
 ; application refused a write may write again, so many bytes.
-(data TcpAct (SendSeg int Seg) (ConnUp) (ConnAccepted) (GotData (list int)) (GotFin) (ConnOver) (ConnGone (list int)) (ConnRoom int))
+(data TcpAct (SendSeg int Seg) (ConnUp) (ConnAccepted) (GotData bytes) (GotFin) (ConnOver) (ConnGone (list int)) (ConnRoom int))
 
 ; A connection and the acts it has called for so far, last first, while
 ; they are being made; in order once the event's function has returned.
@@ -210,7 +212,7 @@
 
 ; A segment of c's: flags, from sequence number seq, offering mss if not 0,
 ; carrying body, acknowledging all c has received.
-(def tcp_seg ((c Conn) (flags int) (seq int) (mss int) (body (list int))) Seg
+(def tcp_seg ((c Conn) (flags int) (seq int) (mss int) (body bytes)) Seg
   (Seg (c_lport c) (c_rport c) seq (c_rcv c) flags (tcp_room c) mss body))
 
 ; The window c offers, so that a peer sends no faster than the
@@ -234,17 +236,17 @@
   (step_done (say_ack (TcpStep c (nil TcpAct)))))
 
 ; The step with a segment of its connection's to send.
-(def say_seg ((st TcpStep) (flags int) (seq int) (mss int) (body (list int))) TcpStep
+(def say_seg ((st TcpStep) (flags int) (seq int) (mss int) (body bytes)) TcpStep
   (let c (.conn st)
     (step_act st (SendSeg (c_raddr c) (tcp_seg c flags seq mss body)))))
 
 ; The step with an acknowledgement of all received to send.
 (def say_ack ((st TcpStep)) TcpStep
-  (say_seg st (tcp_ack) (c_nxt (.conn st)) 0 (nil int)))
+  (say_seg st (tcp_ack) (c_nxt (.conn st)) 0 (no_data)))
 
 ; The step with a reset to send, from sequence number seq.
 (def say_rst ((st TcpStep) (seq int)) TcpStep
-  (say_seg st (tcp_rst) seq 0 (nil int)))
+  (say_seg st (tcp_rst) seq 0 (no_data)))
 
 ; The step with its connection gone, and why.
 (def say_gone ((st TcpStep) (why (list int))) TcpStep
@@ -273,8 +275,8 @@
   (match s
     ((Seg sport dport seq ack flags window mss body)
       (if (seg_has s (tcp_rst)) ((None Seg))
-          (seg_has s (tcp_ack)) (Some (Seg dport sport ack 0 (tcp_rst) 0 0 (nil int)))
-          (Some (Seg dport sport 0 (seq_add seq (seg_space s)) (bit_or (tcp_rst) (tcp_ack)) 0 0 (nil int)))))))
+          (seg_has s (tcp_ack)) (Some (Seg dport sport ack 0 (tcp_rst) 0 0 (no_data)))
+          (Some (Seg dport sport 0 (seq_add seq (seg_space s)) (bit_or (tcp_rst) (tcp_ack)) 0 0 (no_data)))))))
 
 ; ------------------------------------------------------------------- opening
 
@@ -285,7 +287,7 @@
   (let c (Conn id (tcp_syn_sent) (TcpEnds lport raddr rport owner pid)
                (TcpSeqs iss (seq_add iss 1) 0 0 (tcp_default_mss))
                (TcpTimer (add now (tcp_rto_ns)) (tcp_rto_ns) 0) (nil int) false (nil TcpHeld) false (nil bytes) ((None TcpRing)))
-    (step_done (say_seg (TcpStep c (nil TcpAct)) (tcp_syn) iss (tcp_our_mss) (nil int)))))
+    (step_done (say_seg (TcpStep c (nil TcpAct)) (tcp_syn) iss (tcp_our_mss) (no_data)))))
 
 ; The step that takes the SYN s, from raddr, to a port a listener holds,
 ; for it, as connection id, with first sequence number iss: a SYN and ACK
@@ -296,7 +298,7 @@
       (let c (Conn id (tcp_syn_received) (TcpEnds dport raddr sport owner pid)
                    (TcpSeqs iss (seq_add iss 1) window (seq_add seq 1) (if (gt mss 0) mss (tcp_default_mss)))
                    (TcpTimer (add now (tcp_rto_ns)) (tcp_rto_ns) 0) (nil int) false (nil TcpHeld) false (nil bytes) ((None TcpRing)))
-        (step_done (say_seg (TcpStep c (nil TcpAct)) (bit_or (tcp_syn) (tcp_ack)) iss (tcp_our_mss) (nil int)))))))
+        (step_done (say_seg (TcpStep c (nil TcpAct)) (bit_or (tcp_syn) (tcp_ack)) iss (tcp_our_mss) (no_data)))))))
 
 ; -------------------------------------------------------------------- timer
 
@@ -334,7 +336,7 @@
 ; the application gave if last.
 (def pumped ((st TcpStep) (n int) (last bool)) TcpStep
   (let (c (.conn st)
-        body (take (drop_n (.queue c) (tcp_flight c)) n))
+        body (bytes_from_list (take (drop_n (.queue c) (tcp_flight c)) n)))
     (say_seg (.conn st (c_set_nxt c (seq_add (c_nxt c) n)))
              (if last (bit_or (tcp_ack) (tcp_psh)) (tcp_ack)) (c_nxt c) 0 body)))
 
@@ -344,7 +346,7 @@
 (def finished ((st TcpStep)) TcpStep
   (let c (.conn st)
     (say_seg (.conn st (c_set_nxt (.state c (if (eq (.state c) (tcp_established)) (tcp_fin_wait_1) (tcp_last_ack))) (seq_add (c_nxt c) 1)))
-             (bit_or (tcp_fin) (tcp_ack)) (c_nxt c) 0 (nil int))))
+             (bit_or (tcp_fin) (tcp_ack)) (c_nxt c) 0 (no_data))))
 
 ; Connection c given more data to send, at time now.
 (def tcp_send ((c Conn) (now int) (body (list int))) TcpStep
@@ -374,7 +376,7 @@
 ; peer knows of it, and it is gone.
 (def tcp_abort ((c Conn) (why (list int))) TcpStep
   (let st (TcpStep c (nil TcpAct))
-    (step_done (say_gone (if (eq (.state c) (tcp_syn_sent)) st (say_seg st (bit_or (tcp_rst) (tcp_ack)) (c_nxt c) 0 (nil int))) why))))
+    (step_done (say_gone (if (eq (.state c) (tcp_syn_sent)) st (say_seg st (bit_or (tcp_rst) (tcp_ack)) (c_nxt c) 0 (no_data))) why))))
 
 ; ---------------------------------------------------------------- the timer
 
@@ -385,7 +387,7 @@
   (let st (TcpStep c (nil TcpAct))
     (if (or (eq (c_deadline c) 0) (lt now (c_deadline c))) st
         (eq (.state c) (tcp_time_wait)) (step_done (say_gone st ""))
-        (ge (c_tries c) (tcp_tries)) (step_done (say_gone (say_seg st (bit_or (tcp_rst) (tcp_ack)) (c_nxt c) 0 (nil int)) "timeout"))
+        (ge (c_tries c) (tcp_tries)) (step_done (say_gone (say_seg st (bit_or (tcp_rst) (tcp_ack)) (c_nxt c) 0 (no_data)) "timeout"))
         (step_done (timed_out st now)))))
 
 ; The step with the timer's work done: what is not acknowledged sent
@@ -402,10 +404,10 @@
 ; window has not room for, which asks it to open.
 (def sent_again ((st TcpStep)) TcpStep
   (let c (.conn st)
-    (if (eq (.state c) (tcp_syn_sent)) (say_seg st (tcp_syn) (c_una c) (tcp_our_mss) (nil int))
-        (eq (.state c) (tcp_syn_received)) (say_seg st (bit_or (tcp_syn) (tcp_ack)) (c_una c) (tcp_our_mss) (nil int))
+    (if (eq (.state c) (tcp_syn_sent)) (say_seg st (tcp_syn) (c_una c) (tcp_our_mss) (no_data))
+        (eq (.state c) (tcp_syn_received)) (say_seg st (bit_or (tcp_syn) (tcp_ack)) (c_una c) (tcp_our_mss) (no_data))
         (gt (tcp_flight c) 0) (resent st 0 (tcp_flight c))
-        (fin_unacked c) (say_seg st (bit_or (tcp_fin) (tcp_ack)) (c_una c) 0 (nil int))
+        (fin_unacked c) (say_seg st (bit_or (tcp_fin) (tcp_ack)) (c_una c) 0 (no_data))
         (tcp_pump st true))))
 
 ; The step with the data from off bytes past SND.UNA to total bytes past it
@@ -415,7 +417,7 @@
       st
       (let (c (.conn st)
             n (min (sub total off) (tcp_segment_size c)))
-        (resent (say_seg st (tcp_ack) (seq_add (c_una c) off) 0 (take (drop_n (.queue c) off) n)) (add off n) total))))
+        (resent (say_seg st (tcp_ack) (seq_add (c_una c) off) 0 (bytes_from_list (take (drop_n (.queue c) off) n))) (add off n) total))))
 
 ; The least MTU a too big may bring a connection's segments down to:
 ; IPv4's least datagram every host takes (RFC 791), so a forged one
@@ -479,7 +481,7 @@
 (def arrive_open ((st TcpStep) (now int) (s Seg)) TcpStep
   (let c (.conn st)
     (if (and (eq (.state c) (tcp_syn_received)) (again_syn c s))
-        (say_seg st (bit_or (tcp_syn) (tcp_ack)) (c_una c) (tcp_our_mss) (nil int))
+        (say_seg st (bit_or (tcp_syn) (tcp_ack)) (c_una c) (tcp_our_mss) (no_data))
         (not (acceptable c s)) (unacceptable st now s)
         (seg_has s (tcp_rst)) (reset_in st s)
         (seg_has s (tcp_syn)) (say_ack st)
@@ -583,11 +585,11 @@
         st2
         (match s
           ((Seg sport dport seq ack flags window mss body)
-            (if (and (is_empty body) (not (seg_has s (tcp_fin))))
+            (if (and (eq (bytes_len body) 0) (not (seg_has s (tcp_fin))))
                 st2
                 (lt (seq_diff (c_rcv c) seq) 0)
                 (say_ack (.conn st2 (tcp_hold c seq body (seg_has s (tcp_fin)))))
-                (taken st2 now (drop_n body (seq_diff (c_rcv c) seq)) (and (not (gt (seq_diff (c_rcv c) seq) (length body))) (seg_has s (tcp_fin))))))))))
+                (taken st2 now (bytes_cut body (seq_diff (c_rcv c) seq) (bytes_len body)) (and (not (gt (seq_diff (c_rcv c) seq) (bytes_len body))) (seg_has s (tcp_fin))))))))))
 
 ; How many segments a connection holds out of order at most: past that,
 ; one more is dropped, and asked for again once those before it come.
@@ -596,12 +598,12 @@
 ; c holding the segment from seq of body, and whether a FIN follows it,
 ; which came before the bytes ahead of it: cut to the window, and kept in
 ; order among the others, unless c holds as many as it may already.
-(def tcp_hold ((c Conn) (seq int) (body (list int)) (fin bool)) Conn
+(def tcp_hold ((c Conn) (seq int) (body bytes) (fin bool)) Conn
   (let room (sub (tcp_room c) (seq_diff seq (c_rcv c)))
     (if (or (le room 0) (ge (length (.held c)) (tcp_held_limit)))
         c
-        (let kept (take body room)
-          (.held c (held_insert (.held c) (c_rcv c) (TcpHeld seq kept (and fin (eq (length kept) (length body))))))))))
+        (let kept (bytes_cut body 0 room)
+          (.held c (held_insert (.held c) (c_rcv c) (TcpHeld seq kept (and fin (eq (bytes_len kept) (bytes_len body))))))))))
 
 ; hs, in the order of their sequence numbers counted from rcv, with h in
 ; its place: after any that start where it does.
@@ -612,36 +614,42 @@
 
 ; The data that follows on from the next byte once held segments are
 ; joined to it, whether a FIN follows that, and the segments still held.
-(data TcpJoined (TcpJoined (list int) bool (list TcpHeld)))
+(data TcpJoined (TcpJoined bytes bool (list TcpHeld)))
 
-; body, reversed in acc, up to sequence number next, and fin, with each
-; of hs joined on that starts at or before next: the part of it past
-; next, and its FIN. Joining stops at a gap, and at a FIN, after which
+; The pieces of data in acc, the last first, up to sequence number next,
+; and fin, with each of hs joined on that starts at or before next: the
+; part of it past next, and its FIN. Joining stops at a gap, and at a FIN, after which
 ; nothing is held.
-(def held_joined ((hs (list TcpHeld)) (next int) (acc (list int)) (fin bool)) TcpJoined
+(def held_joined ((hs (list TcpHeld)) (next int) (acc (list bytes)) (fin bool)) TcpJoined
   (if (or fin (is_empty hs))
-      (TcpJoined (rev acc) fin (if fin (nil TcpHeld) hs))
+      (TcpJoined (joined_data acc) fin (if fin (nil TcpHeld) hs))
       (match (head hs)
         ((TcpHeld seq body hfin)
           (let d (seq_diff next seq)
-            (if (lt d 0) (TcpJoined (rev acc) false hs)
-                (gt d (length body)) (held_joined (tail hs) next acc false)
-                (let part (drop_n body d)
-                  (held_joined (tail hs) (seq_add next (length part)) (rev_onto part acc) hfin))))))))
+            (if (lt d 0) (TcpJoined (joined_data acc) false hs)
+                (gt d (bytes_len body)) (held_joined (tail hs) next acc false)
+                (let part (bytes_cut body d (bytes_len body))
+                  (held_joined (tail hs) (seq_add next (bytes_len part)) (cons part acc) hfin))))))))
+
+; The pieces of data in acc, the last first, as one: the only one as it
+; is, as nearly every segment's data comes alone.
+(def joined_data ((acc (list bytes))) bytes
+  (if (and (not (is_empty acc)) (is_empty (tail acc))) (head acc) (bytes_concat (rev acc))))
 
 ; The step for data the connection takes, from its next byte, and whether
 ; the FIN follows it, joined to what it holds that this reaches: what the
 ; window holds is given to the application, counted into the ring if
 ; there is one, the FIN if all of it fits, and all is acknowledged.
-(def taken ((st TcpStep) (now int) (body (list int)) (fin bool)) TcpStep
+(def taken ((st TcpStep) (now int) (body bytes) (fin bool)) TcpStep
   (let c (.conn st)
-    (match (held_joined (.held c) (seq_add (c_rcv c) (length body)) (rev body) fin)
+    (match (held_joined (.held c) (seq_add (c_rcv c) (bytes_len body)) (cons body (nil bytes)) fin)
       ((TcpJoined all fin1 rest)
-        (let (kept (take all (tcp_room c))
-              fin2 (and fin1 (eq (length kept) (length all)))
-              c1 (ring_wrote c (length kept))
-              c2 (.held (c_set_rcv c1 (seq_add (c_rcv c1) (add (length kept) (if fin2 1 0)))) rest)
-              st2 (if (is_empty kept) (.conn st c2) (step_act (.conn st c2) (GotData kept))))
+        (let (kept (bytes_cut all 0 (tcp_room c))
+              n (bytes_len kept)
+              fin2 (and fin1 (eq n (bytes_len all)))
+              c1 (ring_wrote c n)
+              c2 (.held (c_set_rcv c1 (seq_add (c_rcv c1) (add n (if fin2 1 0)))) rest)
+              st2 (if (eq n 0) (.conn st c2) (step_act (.conn st c2) (GotData kept))))
           (say_ack (if fin2 (fin_in st2 now) st2)))))))
 
 ; The step after the peer's FIN: the application is told, and the state
