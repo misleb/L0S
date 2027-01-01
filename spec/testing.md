@@ -727,7 +727,7 @@ showoff-initramfs`) on a 1920×1080 virtio-gpu, with a copy of the sample
 show's disk ([slideshow.md](slideshow.md#the-sample-show)). It checks the
 colors of slide 1, NV12, by screendump; that Right on the virtio keyboard
 goes on to slide 2, and `pause` at the serial line holds slide 3, packed
-and centered; that the three damaged files are refused, each for what is
+and centered; that the key 1 and the word `captions` change that setting, the keys 2 and 3 and the word `longer` the slide time, and the other settings' words theirs, that the key 0 says there is no menu on that display, that `reset` puts everything back, and that what was set last is on the disk; that the three damaged files are refused, each for what is
 wrong with it; and that after five slides it says `PLAYER result: PASS`
 and the board stops with status 0. `make showoff` is the same in QEMU's
 window, going round until Q, and no test.
@@ -741,6 +741,11 @@ times more F11 closes it, the same each time, and `ps` lists nothing it
 left. A player killed gives the desktop back, and Slideshow's window says
 it failed; and with the volume unmounted its window comes with no player
 started. The menu cannot be drawn on this display, so none of it is seen.
+Its text and `Loading`'s are tested on the host (`letters_test.l0`), from a
+strike made as `font` makes it: how large each is at 1080 and 2160 rows,
+and where the display doubles the show; that a title's ink is smoothed and
+inside its line, and no refusal is cut short; and the player's own letters
+before the strike comes, when `font` is not there and when it refuses.
 
 virtio-gpu plays no clips, so the player's are tested on the host.
 `films_test.l0` plays whole shows of the player's own state, clock and

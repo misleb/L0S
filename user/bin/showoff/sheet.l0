@@ -1,0 +1,179 @@
+; sheet.l0 -- lines of text over the slide that stay until they are taken
+; away: the settings menu, and the readout. White on the menu's
+; dark ground, in letters.l0's letters.
+;
+; A sheet has two buffers, since one the display may still read is not to be
+; painted. What changes is painted in the one not shown, a line at each look
+; (sheet_step), so that no slide that moves waits for a whole sheet, and the
+; sheet changes buffers once every line in it is as it should be. Only lines
+; that differ are painted. A sheet that cannot be had is left out, and the
+; show goes on.
+
+; A line: a key, what it does, and how that is set, each empty for none; and
+; whether it is the one the menu is on.
+(data Row (Row (key (list int)) (name (list int)) (value (list int)) (on bool)))
+(def row_plain ((key (list int)) (name (list int)) (value (list int))) Row (Row key name value false))
+
+; A sheet: its first buffer's id, its second's the next; lines as wide as
+; any it will have, as many as it has room for; whether it goes in the
+; screen's top right corner, or in its middle; how it is laid out, once its
+; buffers are made, with .w its width, .pad its margin; how far across its
+; names start; its buffers, none to two; the lines painted in each; the
+; lines it is to show, none for no sheet; the buffer shown, -1 for none, and
+; its layer;
+; whether its buffers could not be made; and how many mappings stayed then.
+(data Sheet
+  (Sheet (id int) (sample (list Row)) (corner bool) (look Look) (names int) (mems (list Mem)) (had (array (list Row)))
+         (rows (list Row)) (at int) (over (list StackedFine)) (off bool) (kept int)))
+
+; A sheet with nothing to show, and no buffers.
+(def sheet_new ((id int) (sample (list Row)) (corner bool)) Sheet
+  (Sheet id sample corner (Look 0 0 0 0 1 0 ((None UiFace))) 0 (nil Mem) (array_new 2 (nil Row)) (nil Row) -1 (nil StackedFine) false 0))
+
+; s to show rows, in place of what it shows, which stays until they are
+; painted; none takes it away at once.
+(def sheet_told ((s Sheet) (rows (list Row))) Sheet
+  (if (is_empty rows) (.over (.at (.rows s rows) -1) (nil StackedFine)) (.off s) s (.rows s rows)))
+
+; Whether s is to be on the screen.
+(def sheet_open ((s Sheet)) bool (not (is_empty (.rows s))))
+
+; What is next to do for s: a line to paint in the buffer not shown, its
+; number; or one of the three below. held is what the display has.
+(def sheet_next ((s Sheet) (held (Map int bool))) int
+  (if (or (.off s) (not (sheet_open s))) (sheet_idle)
+      (lt (length (.mems s)) 2) (sheet_make)
+      (and (ge (.at s) 0) (lt (row_differs (array_get (.had s) (.at s)) (.rows s) (length (.sample s)) 0) 0)) (sheet_idle)
+      (let i (sheet_spare s held)
+        (if (lt i 0) (sheet_idle)
+            (let k (row_differs (array_get (.had s) i) (.rows s) (length (.sample s)) 0) (if (lt k 0) (sheet_show) k))))))
+
+; Nothing, or nothing until the display gives a buffer back; a buffer to be
+; made; and the one painted to be shown.
+(def sheet_idle () int -1)
+(def sheet_make () int -2)
+(def sheet_show () int -3)
+
+; The buffer of s that is not shown, if the display is done with it, or -1.
+(def sheet_spare ((s Sheet) (held (Map int bool))) int
+  (if (eq (.at s) 0) (if (map_has held (add (.id s) 1)) -1 1)
+      (not (map_has held (.id s))) 0
+      (or (eq (.at s) 1) (map_has held (add (.id s) 1))) -1
+      1))
+
+; The first line from i, of n, that is not the same in as and bs; -1 if none
+; is. Past its end a list's lines are blank.
+(def row_differs ((as (list Row)) (bs (list Row)) (n int) (i int)) int
+  (if (ge i n) -1 (not (eq (sheet_row as i) (sheet_row bs i))) i (row_differs as bs n (add i 1))))
+(def sheet_row ((rs (list Row)) (i int)) Row
+  (if (is_empty rs) (row_plain "" "" "") (eq i 0) (head rs) (sheet_row (tail rs) (sub i 1))))
+
+; rs, n of them, blank past their end, with line i r.
+(def rows_with ((rs (list Row)) (n int) (i int) (r Row)) (list Row)
+  (if (eq n 0) (nil Row)
+      (cons (if (eq i 0) r (sheet_row rs 0)) (rows_with (if (is_empty rs) rs (tail rs)) (sub n 1) (sub i 1) r))))
+
+; One thing done for s, on a show's screen sw by sh, in letters l if its
+; buffers are still to be made.
+(def sheet_step ((s Sheet) (d Display) (l Letters) (sw int) (sh int) (held (Map int bool))) Sheet
+  (let (k (sheet_next s held) i (sheet_spare s held))
+    (if (eq k (sheet_idle)) s
+        (eq k (sheet_make)) (sheet_made (if (is_empty (.mems s)) (sheet_laid s l) s) d)
+        (eq k (sheet_show)) (.over (.at s i) (sheet_layer s i sw sh))
+        (sheet_painted s d i k))))
+
+; ---------------------------------------------------------------- layout
+
+; How wide t is in k's letters, in the buffer's pixels.
+(def text_wide ((k Look) (t (list int))) int
+  (match (.face k) ((None) (mul (mul 6 (menu_scale)) (length t))) ((Some f) (letters_w t (.h k)))))
+
+; The widest key, name and value of rs, no less than a, b and c.
+(data Wide (Wide (key int) (name int) (value int)))
+(def rows_wide ((k Look) (rs (list Row)) (w Wide)) Wide
+  (if (is_empty rs) w
+      (let r (head rs)
+        (rows_wide k (tail rs) (Wide (max (.key w) (text_wide k (.key r))) (max (.name w) (text_wide k (.name r))) (max (.value w) (text_wide k (.value r))))))))
+
+; s laid out in letters l: a margin of half a line, its columns as wide as
+; its sample has them, and a line between two.
+(def sheet_laid ((s Sheet) (l Letters)) Sheet
+  (let (k (look_of l)
+        m (round_up (div (.line k) 2) (.per k))
+        w (rows_wide k (.sample s) (Wide 0 0 0))
+        names (add m (if (eq (.key w) 0) 0 (add (.key w) (.line k))))
+        all (round_up (add (add names (.name w)) (add (add (.line k) (.value w)) m)) (.per k)))
+    (.names (.look s (.pad (.w k all) m)) names)))
+
+; The height of n of s's lines and its margins.
+(def sheet_h ((s Sheet) (n int)) int (add (mul n (.line (.look s))) (mul 2 (.pad (.look s)))))
+
+; s's next buffer made, dark; or why not said, and no sheet from then on.
+(def sheet_made ((s Sheet) (d Display)) Sheet
+  (let (i (length (.mems s)) k (.look s))
+    (match (text_buf d k (add (.id s) i) (sheet_h s (length (.sample s))) (nil (list int)))
+      ((TextOk m) (.mems s (append (.mems s) (cons m (nil Mem)))))
+      ((TextNo why kept)
+        (let z (told (cons "no list over the slide: " (cons why (nil (list int)))))
+          (.kept (.mems (.off (sheet_told s (nil Row)) true) (nil Mem)) (add kept (sheet_back d s))))))))
+
+; Line i of s painted in buffer b, over what it was, and the display told.
+; Refused, there is no sheet.
+(def sheet_painted ((s Sheet) (d Display) (b int) (i int)) Sheet
+  (let (k (.look s)
+        q (.q (nth_mem (.mems s) b))
+        y (add (.pad k) (mul i (.line k)))
+        n (length (.sample s))
+        r (sheet_row (.rows s) i)
+        z (rows_filled q (if (.on r) (sheet_lit (look_stride k)) (menu_row (look_stride k))) (mul (look_stride k) 4) y (add y (.line k)))
+        z2 (row_painted q k (sheet_h s n) y (.names s) r)
+        why (display_damage (display_at_scale d 1) (add (.id s) b) (Rect 0 y (.w k) (.line k))))
+    (if (is_empty why) (let rs (rows_with (array_get (.had s) b) n i r) (.had s (array_set (.had s) b rs)))
+        (let z3 (told (cons "a list left out: " (cons why (nil (list int))))) (sheet_told s (nil Row))))))
+; A row of n pixels of the line the menu is on.
+(def sheet_lit ((n int)) bytes (bytes_from_list (repeated (cons 150 (cons 84 (cons 32 (cons 255 (nil int))))) n (nil int))))
+(def nth_mem ((ms (list Mem)) (i int)) Mem (if (is_empty ms) (mem_blank) (eq i 0) (head ms) (nth_mem (tail ms) (sub i 1))))
+
+; r painted in q, h rows high, its top at y and its name from names: 0.
+(def row_painted ((q IoRegion) (k Look) (h int) (y int) (names int) (r Row)) int
+  (let right (sub (.w k) (.pad k))
+    (match (.face k)
+      ((None)
+        (let (z (paint_text q (look_stride k) (.key r) (.pad k) (add y (menu_scale)))
+              z2 (paint_text q (look_stride k) (.name r) names (add y (menu_scale))))
+          (paint_text q (look_stride k) (.value r) (sub right (text_wide k (.value r))) (add y (menu_scale)))))
+      ((Some f)
+        (let (c (Canvas q (look_stride k) h 0)
+              a (letters_paint c f (.h k) (Rect (.pad k) y (sub names (.pad k)) (.line k)) (.key r) (UiStart))
+              b (letters_paint a f (.h k) (Rect names y (sub right names) (.line k)) (.name r) (UiStart))
+              e (letters_paint b f (.h k) (Rect names y (sub right names) (.line k)) (.value r) (UiEnd)))
+          0)))))
+
+; ------------------------------------------------------------- on the screen
+
+; ls, what is on the screen, with s over it, if it is painted; nothing if
+; that is nothing.
+(def sheet_over ((s Sheet) (ls (list StackedFine))) (list StackedFine)
+  (if (or (is_empty ls) (is_empty (.over s))) ls (append ls (.over s))))
+
+; The layer of s's buffer i on a show's screen sw by sh, as high as its
+; lines need.
+(def sheet_layer ((s Sheet) (i int) (sw int) (sh int)) (list StackedFine)
+  (let (k (.look s)
+        h (sheet_h s (length (.rows s)))
+        w (menu_px k (.w k))
+        edge (div sh 24)
+        x (if (.corner s) (sub (sub sw w) edge) (div (sub sw w) 2))
+        y (if (.corner s) edge (div (sub sh (menu_px k h)) 2)))
+    (menu_plain (cons (menu_layer (add (.id s) i) (max 0 x) (max 0 y) (.w k) h (.per k)) (nil Stacked)) (nil StackedFine))))
+
+; Whether ls shows s.
+(def sheet_in ((s Sheet) (ls (list StackedFine))) bool
+  (if (is_empty ls) false
+      (let id (.id (.layer (head ls))) (or (eq id (.id s)) (eq id (add (.id s) 1)))) true
+      (sheet_in s (tail ls))))
+
+; s's buffers given back, once no stack has them: how many mappings stayed.
+(def sheet_back ((d Display) (s Sheet)) int (mems_back d (.id s) (.mems s) (.kept s)))
+(def mems_back ((d Display) (id int) (ms (list Mem)) (kept int)) int
+  (if (is_empty ms) kept (let n (buf_back d id (head ms)) (mems_back d (add id 1) (tail ms) (add kept n)))))

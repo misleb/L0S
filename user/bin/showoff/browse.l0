@@ -28,11 +28,13 @@
 ; serial read already asked, so the next one is not asked over it; clip
 ; is the number of the last clip a show asked the display for. pre is the
 ; show read ahead, whose the file replies are while there is one; rest_at
-; when the one the box is on may be; tried the tile that could not be.
+; when the one the box is on may be; tried the tile that could not be;
+; letters what the menu is in, and small what msg is; set what the viewer
+; has set, for the next show.
 (data View
   (View (tile int) (on int) (box int) (slots (array PageSlot)) (load (Option Read)) (stale (list bool))
         (busy int) (need int) (keypid int) (key_at int) (status int) (why (list int)) (intro int) (line_held bool) (kept int) (clip int)
-        (pre (Option Pre)) (rest_at int) (tried int)))
+        (pre (Option Pre)) (rest_at int) (tried int) (letters Letters) (small Letters) (set Settings)))
 
 ; Whether the player opens the slideshows screen. Empty when it does.
 ; "selected" plays the selected show and says nothing. Any other text is a
@@ -78,7 +80,7 @@
     ((CmdUp) (ActMove (WayUp))) ((CmdDown) (ActMove (WayDown)))
     ((CmdLeft) (ActMove (WayLeft))) ((CmdRight) (ActMove (WayRight)))
     ((CmdEnter) (ActEnter)) ((CmdEsc) (ActMenu)) ((CmdQuit) (ActQuit))
-    ((CmdNext) (ActNone)) ((CmdPrev) (ActNone)) ((CmdPause) (ActNone)) ((CmdNone) (ActNone))))
+    ((CmdNext) (ActNone)) ((CmdPrev) (ActNone)) ((CmdPause) (ActNone)) ((CmdNone) (ActNone)) ((CmdSet n) (ActNone))))
 
 ; v with the box moved, the show played, or the player ended. Once Enter
 ; or quit is chosen, a later key is dropped, so the show is the tile
@@ -502,7 +504,7 @@
 ; The show's ports and the page's outstanding read, so the show takes
 ; neither a new port nor a second serial read.
 (def show_in_of ((e BEnv) (v View)) ShowIn
-  (ShowIn (.note e) (.keys e) (.line e) (.alarm e) (.rd e) (.con e) (.keypid v) (.line_held v) (.stale v) (.clip v)))
+  (ShowIn (.note e) (.keys e) (.line e) (.alarm e) (.rd e) (.con e) (.keypid v) (.line_held v) (.stale v) (.clip v) (.set v) (.letters v)))
 
 ; v back on the page after a show: the keyboard the show found, the
 ; serial read it left, and the file replies still to come.
@@ -531,7 +533,7 @@
 ; with the message over it if that takes loading_ns.
 (def browse_enter ((e BEnv) (v0 View)) int
   (let (t0 (clock_ns)
-        v1 (match (.load v0) ((Some r) (read_drop e v0 r)) ((None) v0))
+        v1 (view_lettered e (match (.load v0) ((Some r) (read_drop e v0 r)) ((None) v0)))
         v (if (pre_is v1 (.tile v1)) v1 (pre_dropped v1)))
     (match (match (.pre v) ((Some x) ((Ok Pre (list int)) x)) ((None) (pre_made e v)))
       ((Err why)
@@ -541,12 +543,12 @@
         (let (under (browse_under e (if (lt (.box v) 0) v (.tile v (.box v))))
               over (if (is_empty under) (nil StackedFine) (loading_layers e v))
               in (show_in_of e v)
-              p (.wait_at (.p x) (if (is_empty over) -1 (add t0 (loading_ns)))))
+              p (.own (.wait_at (.p x) (if (is_empty over) -1 (add t0 (loading_ns)))) (own_new (.letters v) (.set v))))
           (match (show_begun (.waiting (.page (.e x) under) over) (any_eq "background" (.can e)) p in)
-            ((ShowOut s kp line late clip up)
+            ((ShowOut s kp line late clip up set letters)
               (let v2 (view_after (.pre v ((None Pre))) up)
                 (if (not (eq s 4)) (browse_free e v2 s (nil int))
-                    (let (v3 (.clip (show_back v2 kp line late) clip)
+                    (let (v3 (.letters (.set (.clip (show_back v2 kp line late) clip) set) letters)
                           z (if (and up (lt (enter_slot e v) 0)) (page_bared e under) 0))
                       (browse_back e (if up (.intro v3 1) v3))))))))))))
 
@@ -621,27 +623,66 @@
 
 ; ---------------------------------------------------------------- the message
 
-; The buffer that says a show is loading, and its size and its letters'
-; place, in its own pixels.
+; The buffer that says a show is loading, and the message's size in
+; menutext.l0's letters, which start at 24, 15 in it.
 (def loading_id () int 305)
 (def loading_w () int 174)
 (def loading_h () int 51)
 
-; That buffer made, or none, and why said: a show then loads without it.
-(def loading_made ((d Display)) (Option Mem)
-  (match (buf_share d (pages_for (packed_bytes (menu_w) (loading_h))) "buffer 305")
-    ((Err why) (loading_missed why))
-    ((Ok m)
-      (let (z (menu_fill (.q m) (menu_stride) (loading_h)) z2 (paint_text (.q m) (menu_stride) "Loading" 24 15))
-        (match (buf_register d m (loading_id) (menu_w) (loading_h) (menu_stride))
-          ((BufListed m2) (Some m2))
-          ((BufRefused why kept) (loading_missed why)))))))
+; The message, and its size smoothed, at line height h: half as high again
+; as the line, and as much past the word's width, in whole pixels of a show
+; of which each is per of the screen's.
+(def loading_text () (list int) "Loading")
+(def loading_size ((l Letters)) Size
+  (let (past (div (mul (.h l) 3) 2) k (.per l))
+    (Size (round_up (add (letters_w (loading_text) (.h l)) past) k) (round_up past k))))
+
+; A width and a height.
+(data Size (Size (w int) (h int)))
+
+; That buffer's size, room for the message in either letters.
+(def loading_room ((l Letters)) Size
+  (let s (loading_size l) (Size (max (loading_w) (.w s)) (max (loading_h) (.h s)))))
+
+; The buffer made, the message in it in menutext.l0's letters until l's
+; strike comes; or none, and why said: a show then loads without it.
+(def loading_made ((d Display) (l Letters)) (Option Mem)
+  (let (s (loading_room l) sd (round_up (.w s) 8))
+    (match (buf_share d (pages_for (packed_bytes (.w s) (.h s))) "buffer 305")
+      ((Err why) (loading_missed why))
+      ((Ok m)
+        (let (z (menu_fill (.q m) sd (.h s)) z2 (paint_text (.q m) sd (loading_text) 24 15))
+          (match (buf_register d m (loading_id) (.w s) (.h s) sd)
+            ((BufListed m2) (Some m2))
+            ((BufRefused why kept) (loading_missed why))))))))
 (def loading_missed ((why (list int))) (Option Mem)
   (let z (told (cons "no loading message: " (cons why (nil (list int))))) ((None Mem))))
 
+; v with its letters looked for, and the message painted again in its own
+; once their strike has come. Called only where no show is loading, so the
+; message is not on the screen.
+(def view_lettered ((e BEnv) (v View)) View
+  (let (menu (letters_now (.letters v)) v1 (.letters v menu))
+    (match (letters_drawn (.small v1))
+      ((Some f) v1)
+      ((None)
+        (let l (letters_now (.small v1))
+          (match (letters_drawn l)
+            ((None) (.small v1 l))
+            ((Some f) (let z (match (.msg e) ((None) 0) ((Some m) (loading_painted (.d e) m l f))) (.small v1 l)))))))))
+
+; The message in m painted again from l's face f, and the display told: 0.
+(def loading_painted ((d Display) (m Mem) (l Letters) (f UiFace)) int
+  (let (room (loading_room l) s (loading_size l) sd (round_up (.w room) 8)
+        z (menu_fill (.q m) sd (.h room))
+        c (letters_paint (Canvas (.q m) sd (.h room) 0) f (.h l) (Rect 0 0 (.w s) (.h s)) (loading_text) (UiCenter))
+        no (display_damage (display_at_scale d 1) (loading_id) (Rect 0 0 (.w room) (.h room))))
+    (if (is_empty no) 0 (told (cons "the loading message: " (cons no (nil (list int))))))))
+
 ; The message as it is laid over the page: in the middle of the picture of
-; the show chosen, or of the screen if the page on it is another's; twice as
-; large on a screen of twice as many rows, where the display resizes.
+; the show chosen, or of the screen if the page on it is another's; in
+; menutext.l0's letters twice as large on a screen of twice as many rows,
+; where the display resizes.
 (def loading_layers ((e BEnv) (v View)) (list StackedFine)
   (match (.msg e)
     ((None) (nil StackedFine))
@@ -649,12 +690,18 @@
       (let (g (.g e) s (grid_spot g (.tile v))
             in (if (eq (.box v) (.tile v)) (Rect (.x s) (.y s) (.width g) (.height g)) (Rect 0 0 (.width (.cat e)) (.height (.cat e))))
             k (if (any_eq "resize" (.can e)) (max 1 (div (.height (.cat e)) 1080)) 1))
-        (cons (loading_layer in k) (nil StackedFine))))))
+        (cons (loading_laid (.small v) in k) (nil StackedFine))))))
 
-; That layer, k times its size, in the middle of in.
-(def loading_layer ((in Rect) (k int)) StackedFine
-  (let (w (mul k (loading_w)) h (mul k (loading_h)))
-    (StackedFine (Stacked (loading_id) (add (.x in) (div (sub (.w in) w) 2)) (add (.y in) (div (sub (.h in) h) 2)) w h 4095 0 0 (loading_w) (loading_h)) -1 -1 0 0)))
+; The message's layer in the middle of in: in letters l, each of its pixels
+; one of the screen's; or, with no strike, k times its size.
+(def loading_laid ((l Letters) (in Rect) (k int)) StackedFine
+  (match (letters_drawn l)
+    ((None) (loading_layer in (mul k (loading_w)) (mul k (loading_h)) (Size (loading_w) (loading_h))))
+    ((Some f) (let s (loading_size l) (loading_layer in (div (.w s) (.per l)) (div (.h s) (.per l)) s)))))
+
+; The message, s of its buffer's pixels, w by h in the middle of in.
+(def loading_layer ((in Rect) (w int) (h int) (s Size)) StackedFine
+  (StackedFine (Stacked (loading_id) (add (.x in) (div (sub (.w in) w) 2)) (add (.y in) (div (sub (.h in) h) 2)) w h 4095 0 0 (.w s) (.h s)) -1 -1 0 0))
 
 ; Buffer id given up, or kept and said. held are the ones the display
 ; has not released. 1 if the pages stay, 0 if they were unmapped.
@@ -758,9 +805,11 @@
           (if (not (is_empty why)) (.why (.status v 1) why)
               (box_sent e (page_put (leave_on v i) i (.hold s 2)) i fresh))))))
 
-; A message waited for. The keyboard is looked for again on its own time.
-(def view_wait ((e BEnv) (v View) (now int)) View
-  (let (t0 (if (eq (.keypid v) (no_keyboard)) (max (.key_at v) (add now 1000000)) (add now 60000000000))
+; A message waited for. The keyboard is looked for again on its own time,
+; and the letters before each wait.
+(def view_wait ((e BEnv) (v0 View) (now int)) View
+  (let (v (view_lettered e v0)
+        t0 (if (eq (.keypid v) (no_keyboard)) (max (.key_at v) (add now 1000000)) (add now 60000000000))
         due (pre_due v)
         t (if (lt due 0) t0 (min t0 (max due (add now 1000000)))))
     (if (not (eq (alarm_at (.alarm e) t) 0)) (.why (.status v 1) "no alarm could be set")
@@ -829,12 +878,13 @@
         kp (stage_keyed (.stage o) keys)
         con (if (.serial o) (match (name_wait "console" 1000000000) ((Found c) c) ((NotFound) -1)) -1)
         fsp (fs_path_port (.dir o))
-        e (BEnv d note keys line alarm rd fsp con o cat raw g yuv client can (crc32_table) bars sides slides (loading_made d))
+        small (letters_small (.letters o))
+        e (BEnv d note keys line alarm rd fsp con o cat raw g yuv client can (crc32_table) bars sides slides (loading_made d small))
         set (b_set e)
         v0 (View (show_at (.shows cat) (.selected cat) 0) -1 -1
                 (array_set (array_set (array_new 2 (slot_new (array_get pages 0))) 0 (slot_new (array_get pages 0))) 1 (slot_new (array_get pages 1)))
-                ((None Read)) (nil bool) 0 0 (if (lt kp 0) (no_keyboard) kp) 0 -1 "" 0 false 0 0 ((None Pre)) 0 -1)
-        v (act_done e (b_line e v0) (browse_first o)))
+                ((None Read)) (nil bool) 0 0 (if (lt kp 0) (no_keyboard) kp) 0 -1 "" 0 false 0 0 ((None Pre)) 0 -1 (.letters o) small (.set o))
+        v (act_done e (b_line e (view_lettered e v0)) (browse_first o)))
     (if (not (is_empty set)) (let z (picker_back d bars sides pages) (failed_start set))
         (eq fsp 0) (let z (picker_back d bars sides pages) (failed_start (append "no file server for " (.dir o))))
         (browse_go e v))))
@@ -928,11 +978,13 @@
 ; Esc's menu, then the screen as it was, or the player ended by a choice.
 ; The page stays under the menu. A menu that is not drawn takes no key.
 ; Esc then ends the player, and end= does what it does for any other end.
-(def browse_menu ((e BEnv) (v View)) View
+(def browse_menu ((e BEnv) (v0 View)) View
   (let (desk (stage_windowed (.stage (.o e)))
-        g (menu_made (.d e) desk)
+        v (view_lettered e v0)
         under (browse_under e v)
-        blocked (menu_block (menu_gfx_why g) (menu_place (.d e) g (.width (.cat e)) (.height (.cat e)) 0 false under)))
+        m (menu_opened (.d e) (.letters v) desk (.width (.cat e)) (.height (.cat e)) under)
+        g (.g m)
+        blocked (.why m))
     (if (not (is_empty blocked))
         (let (z (menu_not_shown blocked)
               n (menu_free (.d e) g))

@@ -9,7 +9,8 @@
 #   2. Right, on the virtio keyboard, goes on to slide 2
 #   3. pause, typed at the serial line, holds slide 3, packed and smaller
 #      than the screen: its pixels, centered, black round them, as
-#      virtio-gpu takes no background color
+#      virtio-gpu takes no background color; the key 1 leaves captions out
+#      meanwhile, and the word captions has them back
 #   4. pause again goes on; the three damaged files are each refused, for
 #      what is wrong with each
 #   5. after five slides it ends with PLAYER result: PASS, and the board
@@ -93,6 +94,39 @@ waits_for '^PLAYER read: 5 of 8'
 sleep 2
 grep -qa '^PLAYER slide: 5 of 8' "$out" && fail "slide 5 came while paused; it showed:"
 shows "slide 3 is centered, held by pause" "458 500 0 0 0" "459 151 255 3 3" "559 500 155 3 147" "1459 927 23 3 163" "1460 500 0 0 0"
+monitor "sendkey 1"
+waits_for '^PLAYER set: Captions off'
+printf 'captions\n' >&3
+waits_for '^PLAYER set: Captions on'
+ok "the key 1 and the word captions change that setting"
+monitor "sendkey 3"
+waits_for '^PLAYER set: Slide time 2 seconds'
+printf 'longer\n' >&3
+waits_for '^PLAYER set: Slide time 3 seconds'
+monitor "sendkey 2"
+waits_for '^PLAYER set: Slide time 2 seconds'
+ok "the keys 2 and 3 and the word longer change the slide time"
+printf 'transitions\n' >&3
+waits_for '^PLAYER set: Transitions cut'
+printf 'length\n' >&3
+waits_for '^PLAYER set: Transition length 0.5 seconds'
+printf 'pans\n' >&3
+waits_for '^PLAYER set: Pans and zooms pans only'
+printf 'repeat\n' >&3
+waits_for '^PLAYER set: Repeat on'
+printf 'shuffle\n' >&3
+waits_for '^PLAYER set: Shuffle on'
+printf 'readout\n' >&3
+waits_for '^PLAYER set: Readout on'
+monitor "sendkey 0"
+waits_for '^PLAYER settings: no menu on this display'
+ok "the words for the other settings do theirs, and the key 0 finds no menu on this display"
+printf 'reset\n' >&3
+waits_for '^PLAYER set: Everything as made'
+printf 'readout\n' >&3
+end=$((SECONDS + 30))
+while [ "$(grep -ac '^PLAYER set: Readout on' "$out")" -lt 2 ]; do [ $SECONDS -lt $end ] || fail "no second 'Readout on'; it showed:"; sleep 0.2; done
+ok "the word reset puts everything back"
 printf 'pause\n' >&3
 waits_for '^PLAYER resumed'
 
@@ -113,3 +147,14 @@ wait $qemu
 status=$?
 [ $status = 0 ] || fail "the board stopped with status $status; it showed:"
 ok "five slides shown, PLAYER result: PASS, and the board stops"
+
+# The last settings written are on the disk, in one piece: they are shorter
+# than a sector.
+python3 - "$disk" <<'EOF' || fail "the last settings are not on the disk; it showed:"
+import sys
+want = (b"showoff-settings 1\ncaptions on\nslide-seconds 0\ntransitions made\n"
+        b"transition-ms 0\npans made\nshuffle off\nrepeat made\nreadout on\n")
+sys.exit(0 if want in open(sys.argv[1], "rb").read() else 1)
+EOF
+grep -qa '^PLAYER the settings could not be kept' "$out" && fail "the settings could not be kept; it showed:"
+ok "what was set last is on the disk"

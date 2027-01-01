@@ -110,14 +110,16 @@ sample show and what [a 4K monitor](slideshow.md#on-a-4k-monitor) needs) makes t
 the console, `rtc clock`, the network as the desktop starts it (`gem`,
 `rng200`, `inet dhcp` and `sshd`, the first two of whose `dev` lines
 the first stage has too),
-[`hvs`](display.md#photographs-stacks-and-clips), and `showoff` in place
+[`hvs`](display.md#photographs-stacks-and-clips), `font`, for the letters
+of the player's menu, which it does not wait for, and `showoff` in place
 of `wm`, straight on it ([slideshow.md](slideshow.md)), which plays
 the show bundle in the folder `showoff` on a volume named `SHOW`, waited
 for up to 20 s. That can be the card's own FAT32 partition, named `SHOW`,
 with the folder beside the boot files; `tools/mkshow DIR` makes a sample
 one, which opens on its slideshows screen and whose first slide waits for
 a key. `dev /bin/showoff` in the first stage lets the player reach the
-firmware's mailbox, for its menu's Back to Raspberry Pi OS. There is no desktop
+firmware's mailbox, for its menu's Back to Raspberry Pi OS. What is set in
+a show is kept in `showoff-settings.txt`, beside that folder. There is no desktop
 or sound; over the network the board answers `ping`, can fetch, and
 serves SSH, so a shell can be had from another machine by a key in
 `/etc/ssh/authorized_keys` ([SSH](network.md#ssh)). The serial line is the shell's, so the player takes keys from a
