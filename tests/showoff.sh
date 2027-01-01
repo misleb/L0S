@@ -99,16 +99,34 @@ waits_for '^PLAYER set: Captions off'
 printf 'captions\n' >&3
 waits_for '^PLAYER set: Captions on'
 ok "the key 1 and the word captions change that setting"
-monitor "sendkey 2"
-waits_for '^PLAYER set: Slide time 75%'
+monitor "sendkey 3"
+waits_for '^PLAYER set: Slide time 2 seconds'
 printf 'longer\n' >&3
-waits_for '^PLAYER set: Slide time 100%'
-ok "the key 2 and the word longer change the slide time"
-monitor "sendkey 4"
-waits_for '^PLAYER set: Transitions off'
+waits_for '^PLAYER set: Slide time 3 seconds'
+monitor "sendkey 2"
+waits_for '^PLAYER set: Slide time 2 seconds'
+ok "the keys 2 and 3 and the word longer change the slide time"
+printf 'transitions\n' >&3
+waits_for '^PLAYER set: Transitions cut'
+printf 'length\n' >&3
+waits_for '^PLAYER set: Transition length 0.5 seconds'
 printf 'pans\n' >&3
-waits_for '^PLAYER set: Pans and zooms off'
-ok "the key 4 and the word pans leave transitions and pans out"
+waits_for '^PLAYER set: Pans and zooms pans only'
+printf 'repeat\n' >&3
+waits_for '^PLAYER set: Repeat on'
+printf 'shuffle\n' >&3
+waits_for '^PLAYER set: Shuffle on'
+printf 'readout\n' >&3
+waits_for '^PLAYER set: Readout on'
+monitor "sendkey 0"
+waits_for '^PLAYER settings: no menu on this display'
+ok "the words for the other settings do theirs, and the key 0 finds no menu on this display"
+printf 'reset\n' >&3
+waits_for '^PLAYER set: Everything as made'
+printf 'readout\n' >&3
+end=$((SECONDS + 30))
+while [ "$(grep -ac '^PLAYER set: Readout on' "$out")" -lt 2 ]; do [ $SECONDS -lt $end ] || fail "no second 'Readout on'; it showed:"; sleep 0.2; done
+ok "the word reset puts everything back"
 printf 'pause\n' >&3
 waits_for '^PLAYER resumed'
 
@@ -129,3 +147,14 @@ wait $qemu
 status=$?
 [ $status = 0 ] || fail "the board stopped with status $status; it showed:"
 ok "five slides shown, PLAYER result: PASS, and the board stops"
+
+# The last settings written are on the disk, in one piece: they are shorter
+# than a sector.
+python3 - "$disk" <<'EOF' || fail "the last settings are not on the disk; it showed:"
+import sys
+want = (b"showoff-settings 1\ncaptions on\nslide-seconds 0\ntransitions made\n"
+        b"transition-ms 0\npans made\nshuffle off\nrepeat made\nreadout on\n")
+sys.exit(0 if want in open(sys.argv[1], "rb").read() else 1)
+EOF
+grep -qa '^PLAYER the settings could not be kept' "$out" && fail "the settings could not be kept; it showed:"
+ok "what was set last is on the disk"

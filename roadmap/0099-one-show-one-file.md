@@ -56,6 +56,11 @@ one and anybody with L0S could play it.
   made for this.
 - Whether it is compressed, by something the board can undo as fast as it
   writes its card. L0S has DEFLATE's decoder (`inflate.l0`).
+- Whether its photographs may be JPEGs, made NV12 as they are taken in: an
+  experiment for some time. A guess, not measured, is 30 to 60 MB for that
+  4K show, with little loss to be seen. L0S has no JPEG decoder, so it
+  would need one, or a show could be taken in on the host alone; and a
+  picture made again is not the bytes its digest names.
 - What becomes of a show's pictures when it is taken out of a bundle.
 
 ## Steps
@@ -68,3 +73,4 @@ To be written.
   host.
 - 2026-12-31: the slideshows screen drawn by the player made a goal of its
   own, 0100, which this waits for.
+- 2027-01-01: JPEGs in the file noted as something to try.

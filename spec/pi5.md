@@ -118,7 +118,8 @@ for up to 20 s. That can be the card's own FAT32 partition, named `SHOW`,
 with the folder beside the boot files; `tools/mkshow DIR` makes a sample
 one, which opens on its slideshows screen and whose first slide waits for
 a key. `dev /bin/showoff` in the first stage lets the player reach the
-firmware's mailbox, for its menu's Back to Raspberry Pi OS. There is no desktop
+firmware's mailbox, for its menu's Back to Raspberry Pi OS. What is set in
+a show is kept in `showoff-settings.txt`, beside that folder. There is no desktop
 or sound; over the network the board answers `ping`, can fetch, and
 serves SSH, so a shell can be had from another machine by a key in
 `/etc/ssh/authorized_keys` ([SSH](network.md#ssh)). The serial line is the shell's, so the player takes keys from a

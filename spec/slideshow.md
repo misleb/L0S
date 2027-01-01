@@ -253,6 +253,7 @@ the show is taken.
 ```
 showoff DIR [slides=N] [zero=MS] [serial=no] [end=restart|off]
         [pans=whole|compare] [browse=no] [show=ID] [start=selected]
+        [settings=/PATH]
 ```
 
 | Word | Meaning |
@@ -266,6 +267,7 @@ showoff DIR [slides=N] [zero=MS] [serial=no] [end=restart|off]
 | `browse=no` | no slideshows screen |
 | `show=ID` | play that show at once |
 | `start=selected` | open the slideshows screen as if Enter were pressed on the selected show |
+| `settings=/PATH` | keep what is set in a show in that file, and begin as it says |
 
 It asks the driver what it can do ([The display](display.md)). With
 `stack` and `alpha`, slides fade and push and have captions; with `yuv`
@@ -314,45 +316,116 @@ notices, and no byte is written to one that is not the player's.
 | Q, or F11 from the desktop | end | end | end |
 | 1 | captions shown, or left out | | |
 | 2, 3 | slides shorter, longer | | |
-| 4 | transitions as the show says, or every one a cut | | |
-| 5 | pans and zooms, or the fitted photograph, still | | |
-| 7 | the show goes round, or ends after its last slide | | |
+| 0 | the settings menu, or none | | |
+
+With the settings menu up, Up, Down, Left, Right, Enter and a remote's OK are
+that menu's, and Esc or Back closes it.
 
 The serial line takes the same as words, a line each: `next`, `prev`,
 `pause`, `quit`, `up`, `down`, `left`, `right`, `enter`, `esc`,
-`captions` (the key 1), `shorter` (2), `longer` (3),
-`transitions` (4), `pans` (5) and `repeat` (7). The menu is Back to Raspberry Pi
+`captions` (the key 1), `shorter` (2), `longer` (3), `settings` (0), which
+opens the settings menu or closes it, and `reset`, everything as made; and
+`transitions`, `length`, `pans`, `shuffle`, `repeat` and `readout`, each of
+which takes that setting's next choice, the first after the last. The menu is Back to Raspberry Pi
 OS, which asks the Pi's firmware to boot its other system once and restarts, or, from the desktop, Back to the
 Desktop, which ends the player; Restart; and Power off. Where the driver
 serves no `stack` there is no menu, and Esc ends the player.
 
-A show plays as it was made until a setting is changed (`settings.l0`).
-Captions left out stay out for every show until the player ends; repeat
-starts with each show as its `loop` says. Slides last 50, 75, 100, 150, 200
-or 300 hundredths of the time the show gives them, the next step down or up
-at each press, for every show until the player ends; a slide with a clip
-keeps its own time, and so does one shown until a key. A pan or zoom is
-stretched with its slide, so that slides joined stay joined. The slide on
-the screen has its time left reckoned again, and is over at once if it has
-had it, but not before its transition has ended; its pan goes on from where
-it is. Transitions and the captions' delay are as they were. Transitions,
-and pans and zooms, left out stay out until the player ends too, and a
-change to either is seen from the next slide: what is under way goes on as
-it began. What is read ahead of a slide that pans is then given up and read
-again as the other of its two photographs, so that slide may come late if
-the key was pressed near its time. A caption that is up goes at
-once, and comes back at once. What a key did is said on a short line over
-the slide, `Captions off`, at the top of the screen for 2 s, and as
-`PLAYER set: ` on standard output (`toast.l0`). Its two buffers are made
-when a show first says something, and given back as the show ends. Where
-they cannot be made, or the display has no room for the line over the
-slide on the screen, it is left out and the show goes on; where the
-driver serves no `stack` there is no line.
+A show plays as it was made until something is set (`settings.l0`). What is
+set holds for every show:
+
+| Setting | Choices |
+|---|---|
+| Captions | on, off |
+| Slide time | as made, or 2, 3, 5, 7, 10, 15, 20, 30 or 45 seconds, 1, 2, 3, 5, 10, 15, 20, 30 or 45 minutes, or 1, 2, 3, 4, 6, 8, 12 or 24 hours, the same for every slide |
+| Transitions | as made, cut, fade, push left, right, up or down, or push by turns, each slide another way |
+| Transition length | as made, or 0.5, 1, 1.5, 2 or 3 seconds |
+| Pans and zooms | as made, pans only, zooms only, or still, the fitted photograph in place of each that is left out |
+| Shuffle | on, off |
+| Repeat | as made, which is the show's `loop`, on, off |
+| Readout | on, off |
+| Everything as made | |
+
+The key 0 lays the settings menu over the middle of the slide (`pick.l0`),
+with a line for each setting and how it is. The show goes on beneath. Up and
+Down go from line to line, and from the last to the first. Enter, or a
+remote's OK, turns over a setting of two choices; of one of more it opens
+the choices, eight at a time, and there takes the one it is on. Left and
+Right take the choice before or after without opening them, and Left goes
+back from them, as Esc or Back does, which otherwise closes the menu. Every
+other key does what it does without the menu: a number its setting, and a
+remote's Next and Previous another slide. The menu is gone as the show ends.
+
+The keys 2 and 3, and Left and Right on that line, take the slide time's
+next step down or up from how long the slide on the screen lasts. A slide
+with a clip keeps its own time, and so does one shown until a key. A pan or
+zoom is stretched with its slide, so that slides joined stay joined; one the
+display could not show at that pace keeps its own. The slide on the screen
+has its time left reckoned again, and is over at once if it has had it, but
+not before its transition has ended; its pan goes on from where it is. The
+captions' delay is as it was. Photographs take as long to read as they did,
+so slides of 2 seconds may come late.
+
+A transition is no longer than its slide, and a length set changes no slide
+that is cut to. A fade or push set for a slide the show cuts to lasts 500 or
+800 ms unless a length is set. Slides that are one long zoom are cut between
+whatever is set, while that zoom is shown. A change to transitions, pans or
+zooms is seen from the next slide: what is under way goes on as it began.
+What is read ahead of a slide that pans is then given up and read again as
+the other of its two photographs, if that is the one now to be shown, so the
+slide may come late if it was nearly time for it. A caption that is up goes
+at once, and comes back at once.
+
+What was set by a key or a word is said on a short line over the slide,
+`Captions off`, at the top of the screen for 2 s, unless the menu is up, and
+always as `PLAYER set: ` on standard output (`toast.l0`). The line's two
+buffers are made when a show first says something, and given back as the
+show ends. Where they cannot be made, or the display has no room for the
+line over the slide on the screen, it is left out and the show goes on;
+where the driver serves no `stack` there is no line.
+
+What is set is kept in the file the word `settings=` names, and in no show:
+a line that says what it is, `showoff-settings 1`, and a line for each
+setting, `slide-seconds 30`. The player reads it as it starts. A line it
+does not understand changes nothing, and a file that is missing, longer than
+4,096 bytes or something else leaves everything as made. It is written once
+the menu is closed and nothing on the screen moves, with at least a second
+of the slide left, or as the show ends: so what is set in a show of joined
+zooms is written when that is paused or left, and power cut before then
+loses it. It is written beside itself, as `.new`, and given the name once it
+is whole. Where it cannot be written, that is said and the show goes on.
+Without the word nothing is kept once the player ends.
+
+Shuffled (`shuffle.l0`), a show has each slide once a round, in an order
+made as shuffle is turned on, which begins with the slide on the screen and
+is the same each round, so that the slide before is the one just seen. A
+show begun while shuffle is on begins with its own first slide. Slides that
+are one long zoom stay together and in order: each but the last has a
+`steady` zoom that lasts as long as the slide, and the next is a steady zoom
+cut to. What was read ahead is given up if it no longer comes next, so the
+next slide may come late.
+
+The readout, in the top right corner, has the board's temperature, in C and
+F, how busy its CPUs were in the last second, all of them together, the
+memory in use, and the frames the show has missed. It is read once a second
+(`vitals.l0`). The temperature is the Pi 5's
+firmware's. What cannot be had is left out, and a firmware that does not
+answer is not asked again in that show. A frame is missed where a fade, a
+push, a pan or a zoom had none to show at a refresh that it had moved by; a
+clip's own are not counted.
+
+The settings menu and the readout each have two buffers (`sheet.l0`), made when it is
+first asked for and given back as the show ends. What changes is painted in
+the one not shown, a line at each look, and then they change places, so that
+a slide that moves is not kept waiting. Where the buffers cannot be made, or
+the display has no room for them over the slide on the screen, they are left
+out, the readout first, and the show goes on; where the driver serves no
+`stack` there is neither.
 
 The menu, the line under it that says why Back to Raspberry Pi OS was
-refused, that short line and `Loading` are in Source Sans 3, smoothed, from strikes of
+refused, that short line, the settings menu, the readout and `Loading` are in Source Sans 3, smoothed, from strikes of
 the font service's (`letters.l0`), painted in the screen's own pixels: the
-menu and the line at a line height a 36th of its rows, 30 at 1080 and 60 at 2160, and
+menus, the line and the readout at a line height a 36th of its rows, 30 at 1080 and 60 at 2160, and
 `Loading` at two thirds of that. The player asks `font` for them as it
 starts, and again later if `font` was not there yet, and never waits for
 them: the answer is taken when the slideshows screen
