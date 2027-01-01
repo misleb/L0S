@@ -4,16 +4,17 @@ Track: Network · Status: active · Needs: – · Spec: network.md, syscalls.md,
 
 ## Why
 
-A file sent to a Pi 5 over SSH comes at 1.3 MB/s, and goes back at 0.9;
-plain TCP to a program that throws the data away comes at 2.2 to 3 MB/s,
-with `inet` 80 to 86% of a CPU. The cable, the adapter and the board carry
-106 MB/s under Raspberry Pi OS, and L0S's own encryption does some 30 MB/s
-there. A show of 2.6 GB takes over half an hour
-([0088](0088-shows-over-the-network.md)).
+When this goal was written, a file sent to a Pi 5 over SSH came at 1.3
+MB/s, and went back at 0.9; plain TCP to a program that throws the data
+away came at 2.2 to 3 MB/s, with `inet` 80 to 86% of a CPU. The cable, the
+adapter and the board carry 106 MB/s under Raspberry Pi OS, and L0S's own
+encryption does some 30 MB/s there. A show of 2.6 GB took over half an hour
+([0088](0088-shows-over-the-network.md)). The first four steps brought the
+file to 5.4 to 5.7 MB/s and plain TCP to 10; the Log has each run.
 
-Most of the time goes in lists. `inet` makes each segment's data a
-`(list int)`, a cons cell a byte, and turns it back into bytes to put it in
-its owner's ring. For a segment of 1460 bytes, timed on a Pi 5:
+Most of the time went in lists. `inet` made each segment's data a
+`(list int)`, a cons cell a byte, and turned it back into bytes to put it in
+its owner's ring. For a segment of 1460 bytes, timed on a Pi 5 then:
 
 | Step | Time |
 |---|---|
@@ -22,7 +23,7 @@ its owner's ring. For a segment of 1460 bytes, timed on a Pi 5:
 | Make its data bytes again, for the ring (`tcp_got`) | 40 µs |
 | Build the acknowledgement | 14 µs |
 
-That is some 370 µs, so 4 MB/s at the most. `bytes_slice` of the same data
+That was some 370 µs, so 4 MB/s at the most. `bytes_slice` of the same data
 takes 0.1 µs.
 
 The rest is in how the data travels. Only its last step is shared memory:
@@ -42,8 +43,8 @@ The rest is in how the data travels. Only its last step is shared memory:
 - `inet` holds no segment's data as a list, received, held out of order or
   waiting to be sent.
 - On a Pi 5, plain TCP comes at 20 MB/s or more, and a file by `sftp` at
-  10 MB/s or more, read back identical. Both are aims, to be set again by
-  what step 2 measures.
+  10 MB/s or more, read back identical. Timed after the first four steps,
+  they come at 10 and 5.4 to 5.7; both aims stand, for the steps left.
 - What works today still does: the network's e2e cases pass on QEMU, a
   client that knows only today's requests among them.
 
@@ -68,8 +69,9 @@ The rest is in how the data travels. Only its last step is shared memory:
   writes in a ring shared with `inet`, as what it reads already comes, and
   `inet` builds frames in pages shared with the driver.
 - [ ] **`gem` keeps up.** It does not wait out each frame it sends, 100 µs
-  at a time; it has receive buffers for a whole window, 45 segments where
-  it has 32; and `inet` acknowledges every second segment, not every one.
+  at a time, and `inet` acknowledges every second segment, not every one.
+  Its 32 receive buffers hold today's window of 23 segments; a larger
+  window needs more of them, and more room in the port to `inet`.
 - [ ] **The Pi 5**: each figure above timed again, and a show sent.
 
 ## To settle before frames are shared
@@ -79,8 +81,11 @@ driver through `inet` to the program, with no copy at all, or in two, the
 driver's frames shared with `inet` alone and a ring for each connection.
 One segment saves a copy, but a program given the driver's frames could
 read every other program's. Two keep connections apart, as the rings do
-now, for one copy of each segment. Step 2 times that copy on a Pi 5, which
-says what it is worth. Kept apart is what the steps above assume.
+now, for one copy of each segment. Kept apart is what the steps above
+assume. On a Pi 5 a copy of a segment's 1460 bytes within `inet`'s own
+memory takes 0.1 µs or less, next to the 9.5 `inet` takes to read a segment
+and take it in, which speaks for two. Still to time is the copy out of a
+page shared with the driver, which may be slower memory to read.
 
 ## Spec changes
 
