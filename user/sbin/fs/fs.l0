@@ -67,9 +67,14 @@
   (match s ((StoreDisk d b) (disk_name_of d)) ((StoreMem m n r fl) (disk_name 0)) ((StoreRam m n p) "tmp")))
 
 ; The most sectors one read or write of the store moves, and its
-; buffer with a disk's driver holds: 32 KB, L0FS's and FAT32's largest
-; cluster.
-(def store_chunk () int 64)
+; buffer with a disk's driver holds: 64 KB, a client's whole window, and
+; the most a driver takes. An SD card takes nearly as long over a short
+; write as a long one, so the longer the better.
+(def store_chunk () int 128)
+
+; The most sectors read from a file at once: 32 KB, L0FS's and FAT32's
+; largest cluster, so that what open files hold goes around.
+(def read_chunk () int 64)
 
 ; Sectors read, as bytes, and the store after; or why not.
 (data Got (Got Store bytes) (GotNot Store (list int)))
@@ -192,9 +197,13 @@
 (data FsVol (FsVol int int (list int) Fv))
 
 ; An open file: the pid that opened it, its volume and directory entry,
-; where it has read or written to, its mode, 1 to 3 as open's, and the
-; run it read last, or its place in the cluster chain.
+; where it has read or written to, its mode, 1 to 3 as open's or
+; mode_lost, and the run it read last, or its place in the cluster chain.
 (data Handle (Handle int int VolRef int int Held))
+
+; The mode of a handle a write to which was answered and then failed: it
+; takes no more, and its close says so.
+(def mode_lost () int 4)
 
 ; A run of consecutive disk clusters: its first and last places in the
 ; chain, the next place if already found, and the file's bytes in the run.
@@ -270,6 +279,17 @@
   (.stores f (array_set (.stores f) di s2)))
 (def vol_store ((f Fs) (vi int)) Store (fs_store_at f (fs_vol_disk f vi)))
 (def with_vol_store ((f Fs) (vi int) (s2 Store)) Fs (with_store_at f (fs_vol_disk f vi) s2))
+
+; Volume vi's store taken out of f, and f without it, an empty one in its
+; place, until with_vol_store puts it back: so that a RAM file system's
+; sectors, held by nothing else, are written in place. Left in f, every
+; write would copy the map of them whole.
+(data StoreOut (StoreOut Store Fs))
+
+; Volume vi's store, taken out of f as StoreOut says.
+(def vol_store_out ((f Fs) (vi int)) StoreOut
+  (let s (vol_store f vi)
+    (StoreOut s (with_vol_store f vi (StoreMem ((MapEmpty int (list int))) 0 0 0)))))
 
 ; f serving vols in place of its volumes.
 (def with_vols ((f Fs) (vols2 (list FsVol))) Fs
@@ -523,8 +543,16 @@
 ; ------------------------------------------------------------- answering
 
 ; f after a request, and its reply: the word and the bytes after it, as
-; text, or as a file's bytes read.
-(data Answered (Answered Fs int (list int)) (AnsweredData Fs int bytes))
+; text, or as a file's bytes read. Or a write planned, and how many bytes
+; it is of: answered first, and only then made (written), so that the
+; client gets on with its next meanwhile.
+(data Answered (Answered Fs int (list int)) (AnsweredData Fs int bytes) (AnsweredWrite Fs int Planned))
+
+; A write to handle h yet to be made, as do_write planned it: of the
+; bytes of b from i, to the file of size bytes from at; the volume after
+; it, the spans they go to, the clusters it took, and those whose marks
+; changed.
+(data Planned (Planned (h int) (at int) (size int) (b bytes) (i int) (v2 Fv) (spans (list VolSpan)) (fresh (list int)) (marked (list int))))
 
 (def word ((f Fs) (w int)) Answered (Answered f w (nil int)))
 
@@ -683,7 +711,8 @@
             ((Handle p vi ei off mode held)
               (match (settled f (int_prefix h 0) vi)
                 ((Settled f2 ok)
-                  (word (.handles f2 (map_remove (.handles f2) (int_prefix h 0))) (if ok 0 -5))))))))))
+                  (word (.handles f2 (map_remove (.handles f2) (int_prefix h 0)))
+                        (if (and ok (not (eq mode (mode_lost)))) 0 -5))))))))))
 
 ; ------------------------------------------------------------------ open
 
@@ -764,7 +793,8 @@
   (match (read_upto f pid h (min n (win_bytes w)))
     ((Answered f2 code bs) (Answered f2 code bs))
     ((AnsweredData f2 count d)
-      (if (window_put w d) (Answered f2 count "") (word f2 -5)))))
+      (if (window_put w d) (Answered f2 count "") (word f2 -5)))
+    ((AnsweredWrite f2 count p) (word f2 -5))))
 
 ; n bytes taken from window w and written to h, as a message's are.
 (def write_windowed ((f Fs) (pid int) (h int) (n int) (w FsWin)) Answered
@@ -910,7 +940,7 @@
       (let (v (fs_vol f vi) n (fv_held v ei k)
             sector (fv_cluster_sector v (fs_start f vi) c)
             single (ReadRun first (vol_at_none) n)
-            limit (min room (mul (store_chunk) (vol_sector_size)))
+            limit (min room (mul (read_chunk) (vol_sector_size)))
             run (if (and ahead (lt n limit)) (read_run v ei first cb n limit) single))
         (match (fetch_run f vi sector first run ahead)
           ((Fetched f2 held on) (Fetched f2 held on))
@@ -934,14 +964,15 @@
 
 ; The bytes of b from i on written to handle h, pid's, read in place:
 ; from where it is, or for mode 3 at the file's end; all of them, or -6
-; if the volume has no room.
+; if the volume has no room. Planned only: written makes it, once it is
+; answered. -5 if one before it was answered and then failed.
 (def do_write ((f Fs) (pid int) (h int) (b bytes) (i int)) Answered
   (match (handle_of f pid h)
     ((None) (word f -5))
     ((Some x)
       (match x
         ((Handle p vi ei off mode held)
-          (if (eq mode 1)
+          (if (or (eq mode 1) (eq mode (mode_lost)))
               (word f -5)
               (match (fv_entry (fs_vol f vi) ei)
                 ((VolNone) (word f -5))
@@ -950,7 +981,17 @@
                   (let at (if (eq mode 3) size (min off size))
                     (match (fv_write (fs_vol f vi) ei at (sub (bytes_len b) i) (held_at held))
                       ((FvNoSpace) (word f -6))
-                      ((FvWrote v2 spans fresh marked) (written f h x at size b i v2 spans fresh marked))))))))))))
+                      ((FvWrote v2 spans fresh marked)
+                        (AnsweredWrite f (sub (bytes_len b) i) (Planned h at size b i v2 spans fresh marked)))))))))))))
+
+; f with the write p made: its handle as it was when p was planned, as
+; nothing is served between the two.
+(def written ((f Fs) (p Planned)) Fs
+  (match (map_get (.handles f) (.h p))
+    ((None) f)
+    ((Some x)
+      (match p
+        ((Planned h at size b i v2 spans fresh marked) (written_to f h x at size b i v2 spans fresh marked))))))
 
 ; The spans written, the data and nothing else: the metadata that
 ; changed, the marks of the clusters linked and the entry, if its size
@@ -959,19 +1000,24 @@
 ; writes costs the disk only their data. The handle moved past the
 ; bytes, holding the place of the cluster it wrote last, for the next
 ; write to walk on from, and the file's readers holding none of its
-; bytes; they read v2, so they see the new size at once.
-(def written ((f Fs) (h int) (x Handle) (at int) (size int) (b bytes) (i int) (v2 Fv) (spans (list VolSpan)) (fresh (list int)) (marked (list int))) Answered
+; bytes; they read v2, so they see the new size at once. If the disk
+; fails it, the file's metadata is as it was, and the handle is lost.
+(def written_to ((f Fs) (h int) (x Handle) (at int) (size int) (b bytes) (i int) (v2 Fv) (spans (list VolSpan)) (fresh (list int)) (marked (list int))) Fs
   (match x
     ((Handle p vi ei off mode held)
       (let (n (sub (bytes_len b) i)
             same (eq (fv_entry v2 ei) (fv_entry (fs_vol f vi) ei)))
-      (match (write_spans (vol_store f vi) v2 (fs_start f vi) spans b i fresh at size)
-        ((PutNot s2 why) (word (unheld (with_vol_store f vi s2) vi ei false) -5))
-        ((Put s2)
-          (let f2 (pending_more (with_vol (unheld (with_vol_store f vi s2) vi ei false) vi v2) h vi marked
-                                (if same (nil VolRef) (one ei)))
-            (word (.handles f2 (map_put (.handles f2) h (Handle p vi ei (add at n) mode (HeldPlace (fv_spans_end v2 spans at n)))))
-                  n))))))))
+        (match (vol_store_out f vi)
+          ((StoreOut s f1)
+            (match (write_spans s v2 (fs_start f1 vi) spans b i fresh at size)
+              ((PutNot s2 why)
+                (let (said (warn_as "fs" (append "a write was lost: " why))
+                      f2 (unheld (with_vol_store f1 vi s2) vi ei false))
+                  (.handles f2 (map_put (.handles f2) h (Handle p vi ei off (mode_lost) (HeldNone))))))
+              ((Put s2)
+                (let f2 (pending_more (with_vol (unheld (with_vol_store f1 vi s2) vi ei false) vi v2) h vi marked
+                                      (if same (nil VolRef) (one ei)))
+                  (.handles f2 (map_put (.handles f2) h (Handle p vi ei (add at n) mode (HeldPlace (fv_spans_end v2 spans at n))))))))))))))
 
 ; The store flushed once p's writes have been made; p, if they failed.
 (def flushed_after ((p Put)) Put
@@ -979,7 +1025,7 @@
 
 ; Each span of data written, the bytes of the file from at: spans whose
 ; clusters lie one after another on the disk joined into one write, of
-; up to store_chunk's sectors, so that a run of 64 KB is two requests,
+; up to store_chunk's sectors, so that a run of 64 KB is one request,
 ; not one a cluster. A run's sectors are read first only where they hold
 ; the file's bytes that stay: before it in its first sector, or after it
 ; in its last, within the old size; never in a cluster just taken.
@@ -1052,12 +1098,23 @@
       ((StoreMem m sn r fl) (store_spliced s sector count keep at (bytes_slice b i j)))
       ((StoreRam m sn p) (store_spliced s sector count keep at (bytes_slice b i j))))))
 
-; store_patch's in memory: the sectors read, or zeros, with piece put in
-; at at, and written back.
+; store_patch's in memory: the sectors read, with piece put in at at, and
+; written back; or, with nothing to keep, piece with zeros around it.
 (def store_spliced ((s Store) (sector int) (count int) (keep bool) (at int) (piece bytes)) Put
-  (match (if keep (store_read s sector count) (Got s (bytes_from_list (zeros (mul count (vol_sector_size))))))
-    ((GotNot s2 why) (PutNot s2 why))
-    ((Got s2 old) (store_write s2 sector (splice old at piece)))))
+  (if (not keep)
+      (store_write s sector (zeros_around at piece (mul count (vol_sector_size))))
+      (match (store_read s sector count)
+        ((GotNot s2 why) (PutNot s2 why))
+        ((Got s2 old) (store_write s2 sector (splice old at piece))))))
+
+; n bytes, piece at at in them and zeros around it: piece itself, if it
+; is all of them, as most of a long write's are.
+(def zeros_around ((at int) (piece bytes) (n int)) bytes
+  (let after (sub n (add at (bytes_len piece)))
+    (if (and (eq at 0) (eq after 0))
+        piece
+        (bytes_concat (cons (bytes_from_list (zeros at))
+                            (cons piece (cons (bytes_from_list (zeros after)) (nil bytes))))))))
 
 ; old with piece in place of its bytes from i, joined once.
 (def splice ((old bytes) (i int) (piece bytes)) bytes
@@ -1895,8 +1952,9 @@
         ((UnmountNotMounted) (unmount_gone port (tail labels)))
         ((UnmountBadLabel) (let w (complain (append (head labels) (append ": " (unmounting_why (UnmountBadLabel))))) (unmount_gone port (tail labels)))))))
 
-; f after the request a answers.
-(def after_answer ((a Answered)) Fs (match a ((Answered f w bs) f) ((AnsweredData f w b) f)))
+; f after the request a answers, a write it planned made.
+(def after_answer ((a Answered)) Fs
+  (match a ((Answered f w bs) f) ((AnsweredData f w b) f) ((AnsweredWrite f w p) (written f p))))
 
 ; Each label mounted from port, with its UUID, as vols has it. One
 ; mounted already is fs's from before, served again; any other failure is
@@ -1973,7 +2031,8 @@
     ((Message from b)
       (match (obey_msg f from b)
         ((Answered f2 w bs) (let s (reply_sent b (bytes_from_list (fs_reply_bytes w bs))) f2))
-        ((AnsweredData f2 w d) (let s (reply_sent b (fs_reply_data w d)) f2))))))
+        ((AnsweredData f2 w d) (let s (reply_sent b (fs_reply_data w d)) f2))
+        ((AnsweredWrite f2 w p) (let s (reply_sent b (bytes_from_list (fs_reply_bytes w ""))) (written f2 p)))))))
 
 ; reply sent to the reply port of the request whose message's bytes are
 ; b, if it names one: 0. A client gone or slow is no matter, as for any

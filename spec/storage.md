@@ -328,17 +328,22 @@ protocol ([FAT32 volumes](fat32.md#fat32-volumes)), which the shell's
   cluster at a time, keeping only its chain position if the cluster
   cannot be held. A
   file's writes are written as data alone, its clusters one after
-  another on the disk joined into requests of up to 32 KB, and the
+  another on the disk joined into requests of up to 64 KB, and the
   metadata they change, the file's size and chain, is kept in `fs`'s
   memory until the file is closed, or its client exits, when the disk is
   flushed and then the metadata written. So a crash while a file is
   open loses every write since it was opened, the data on the disk but
   nothing pointing at it, which a reader of the file sees in the
-  meantime from `fs`'s memory. A crash during the close, on a volume
-  whose metadata is more than a cluster, between the table's sector and
-  the directory's, leaves the two disagreeing, and `fs` refuses the
-  volume rather than follow it; and nothing flushes the metadata after
-  it, so a close answered may still be in the disk's cache. A file open
+  meantime from `fs`'s memory. A write is answered once it has room and
+  before the disk has its data, so that its client gets on with the next
+  meanwhile; `fs` serves nothing else until the disk has it. If the disk
+  then fails it, `fs` logs why, the file stays as it was before that
+  write, and every later write to the handle and its close are answered
+  -5, so a client that looks at its close learns of it. A crash during
+  the close, on a volume whose metadata is more than a cluster, between
+  the table's sector and the directory's, leaves the two disagreeing, and
+  `fs` refuses the volume rather than follow it; and nothing flushes the
+  metadata after it, so a close answered may still be in the disk's cache. A file open
   cannot be removed or renamed over, where Unix would let it go once
   closed. Any process may mount a label no one has, as any may register
   a name. `unmount`, as a rescan, is refused while any file is open, on
