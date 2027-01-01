@@ -57,6 +57,7 @@ move independently, so several can be active at once.
 | [0093](0093-large-zooms-in-turn.md) Large zooms one after another at 4K, and a refused slide that does not end the show | Display | active | 2/3 | 0078 (met), 0074 (met) | display.md, slideshow.md |
 | [0094](0094-network-data-shared.md) Network data stays bytes, in shared memory, from the card to the program | Network | active | 4/9 | – | network.md, syscalls.md, programs.md, testing.md |
 | [0097](0097-player-text-from-font.md) The player's own text is drawn from the font service | Display | active | 3/4 | 0019 (met), 0095 (met) | slideshow.md, programs.md, pi5.md, testing.md |
+| [0098](0098-settings-while-a-show-plays.md) Settings changed while a show plays | Display | blocked | 0/8 | 0097 | slideshow.md, devices.md, programs.md, testing.md |
 
 ## Ready
 
@@ -143,6 +144,9 @@ bytes in `inet` is next.
 service, is active: `showoff` draws its menu and its loading message from
 strikes `font` shares, and both have been seen on a Pi 5 at 3840×2160;
 the menu there with `font` not started is next.
+[0098](0098-settings-while-a-show-plays.md), settings changed while a show
+plays, waits for 0097, whose letters its panel is in; its first step, what
+the remote's Menu button sends, can be done now.
 Every other goal left is an `idea`, without steps. On the display,
 [0050](0050-hvs-crowded-lines.md) (crowded lines and the whole-screen
 flash at 4K) follows from 0038's runs.
@@ -202,6 +206,7 @@ graph LR
   0081 --> 0096[0096 one long zoom]
   0019 --> 0097[0097 player text from font]
   0095 --> 0097
+  0097 --> 0098[0098 settings while a show plays]
   0073 --> 0083[0083 H.265 decoder]
   0078 --> 0083
   0083 --> 0084[0084 slideshow clips]

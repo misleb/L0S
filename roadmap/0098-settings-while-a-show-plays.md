@@ -1,0 +1,101 @@
+# 0098: Settings changed while a show plays
+
+Track: Display · Status: blocked · Needs: 0097 · Spec: slideshow.md, devices.md, programs.md, testing.md
+
+## Why
+
+A show plays as it was made. Whoever watches can pause it and move through
+it, but cannot leave its captions out, slow it down, or see how the board is
+doing, without making the show again or reaching the board from another
+machine.
+
+## What can be changed
+
+Each setting has a number key, which works at any time in a show, and a
+line in a panel, which the remote's Menu button opens over the slide while
+the show goes on.
+
+| Key | Setting | What it does |
+|---|---|---|
+| 1 | Captions | shown, or left out |
+| 2, 3 | Slide time | shorter, longer, in a few steps from half the show's to three times it; a pan or zoom is stretched with its slide, and a clip keeps its own length |
+| 4 | Transitions | as the show says, or every one a cut |
+| 5 | Pans and zooms | moving, or the fitted photograph, still |
+| 6 | Shuffle | the show's order, or another, each slide once a round |
+| 7 | Repeat | the show goes round, or ends after its last slide; it starts as the show's `loop` says |
+| 8 | Readout | the board's temperature, how busy its CPUs are, the memory in use, and the frames missed, in a corner |
+
+They last until the player ends, for every show it plays, and nothing is
+written to the show or the card. Repeat alone starts again with each show,
+as its `loop` says.
+
+Left for later: the slide's number and the time left, going to a slide by
+its number, a dimmer picture, a time to stop, a clock, the sound's volume
+once shows have sound, and settings kept from one start to the next.
+
+## Done when
+
+- Each key does what the table says, on a keyboard and on the remote, and a
+  short line over the slide says what it did (`Captions off`) and goes by
+  itself.
+- The Menu button opens the panel and closes it, and Esc or Back closes it.
+  While it is open Up and Down move, and Left, Right and OK change the
+  line's setting; the show goes on beneath.
+- A change is seen at once where it can be: a caption goes or comes, the
+  slide's time left is reckoned again. A transition or a pan under way is
+  finished as it began.
+- Slides joined into one long zoom
+  ([0096](0096-one-long-zoom.md)) stay joined when the time is changed, and
+  stay together and in order when shuffled.
+- With everything as it starts, a show is what it is now, stack for stack.
+- The readout is renewed about once a second, and neither it nor the panel
+  costs a show a frame, by the player's own count of those missed.
+- A reading that cannot be had is left out of the readout, and the rest is
+  shown. With no `stack` there is no panel, line or readout, and the keys
+  still do what they do.
+- Host tests cover each setting, the order shuffled, the times stretched,
+  the panel's keys and the readout's text. What is drawn is seen on a Pi 5,
+  since QEMU's display serves no `stack`.
+
+## Known, and to be found out
+
+- The keys a show uses now leave the digits free. `usb-hid` passes on the
+  remote's digits; what its Menu button sends has not been seen, and a
+  usage `consumer_code` does not name is dropped.
+- `ps` has how busy the CPUs are from the kernel, `mem_info` gives the
+  memory, and `tally.l0` counts the frames missed.
+- Nothing in L0S reads the temperature. The Pi 5's firmware answers for it
+  on the mailbox, which the player may reach already for its menu's way
+  back. `mailbox_ask` waits for the answer, up to a second, so how long it
+  takes is to be timed on the board before a show does it; if it is too
+  long for a frame, another process asks.
+- A buffer the display reads is not to be painted, so the readout needs two,
+  in turn.
+
+## Steps
+
+- [ ] **The remote's Menu button**: what it sends, read on a Pi 5, and
+  `usb-hid` giving it its key code.
+- [ ] **Settings in the player**: a record of them, the number keys and the
+  same as typed words, captions and repeat by it, and the line that says
+  what was done.
+- [ ] **Slide time**, its pans, zooms and joined slides with it.
+- [ ] **Transitions, and pans and zooms**, left out.
+- [ ] **Shuffle**.
+- [ ] **The panel**.
+- [ ] **The readout**: the temperature read and timed on a Pi 5, then the
+  four numbers in a corner.
+- [ ] The whole of it on a Pi 5 at 3840×2160, by the remote.
+
+## Spec changes
+
+- slideshow.md: the keys, the panel, what each setting does to a show and
+  how long it lasts, the readout, and the typed words.
+- devices.md: the Menu button's code.
+- programs.md: `showoff`'s files, and what it asks the kernel and the
+  firmware for.
+- testing.md: the tests above.
+
+## Log
+
+- 2026-12-31: written. Nothing tried.
