@@ -312,23 +312,36 @@ notices, and no byte is written to one that is not the player's.
 | Space, a remote's OK or Play/Pause | pause, and go on | OK, Play/Pause: play | OK: choose |
 | Esc, a remote's Back | the slideshows screen, if it opened the show (so does a remote's Home), or the menu | the menu | close it |
 | Q, or F11 from the desktop | end | end | end |
+| 1 | captions shown, or left out | | |
+| 7 | the show goes round, or ends after its last slide | | |
 
 The serial line takes the same as words, a line each: `next`, `prev`,
-`pause`, `quit`, `up`, `down`, `left`, `right`, `enter`, `esc`. The menu
-is Back to Raspberry Pi OS, which asks the Pi's firmware to boot its
-other system once and restarts, or, from the desktop, Back to the
+`pause`, `quit`, `up`, `down`, `left`, `right`, `enter`, `esc`,
+`captions` (the key 1) and `repeat` (7). The menu is Back to Raspberry Pi
+OS, which asks the Pi's firmware to boot its other system once and restarts, or, from the desktop, Back to the
 Desktop, which ends the player; Restart; and Power off. Where the driver
 serves no `stack` there is no menu, and Esc ends the player.
 
+A show plays as it was made until a setting is changed (`settings.l0`).
+Captions left out stay out for every show until the player ends; repeat
+starts with each show as its `loop` says. A caption that is up goes at
+once, and comes back at once. What a key did is said on a short line over
+the slide, `Captions off`, at the top of the screen for 2 s, and as
+`PLAYER set: ` on standard output (`toast.l0`). Its two buffers are made
+when a show first says something, and given back as the show ends. Where
+they cannot be made, or the display has no room for the line over the
+slide on the screen, it is left out and the show goes on; where the
+driver serves no `stack` there is no line.
+
 The menu, the line under it that says why Back to Raspberry Pi OS was
-refused, and `Loading` are in Source Sans 3, smoothed, from strikes of
+refused, that short line and `Loading` are in Source Sans 3, smoothed, from strikes of
 the font service's (`letters.l0`), painted in the screen's own pixels: the
-menu at a line height a 36th of its rows, 30 at 1080 and 60 at 2160, and
+menu and the line at a line height a 36th of its rows, 30 at 1080 and 60 at 2160, and
 `Loading` at two thirds of that. The player asks `font` for them as it
 starts, and again later if `font` was not there yet, and never waits for
 them: the answer is taken when the slideshows screen
-next waits for a message, a show is chosen there or the menu opens, or,
-in a show played without that screen, when a slide takes the screen.
+next waits for a message, a show is chosen there, the menu opens or a
+setting is said, or, in a show played without that screen, when a slide takes the screen.
 Until then, and for good if `font` is not running or refuses, they are in
 the player's own letters, 5 by 7 squares made larger (`menutext.l0`), so
 the menu, the way out, needs no other program; it is in those too if the

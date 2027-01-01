@@ -1,6 +1,6 @@
 # 0097: The player's own text is drawn from the font service
 
-Track: Display · Status: active · Needs: 0019 (met), 0095 (met) · Spec: slideshow.md, programs.md, pi5.md, testing.md
+Track: Display · Status: done · Needs: 0019 (met), 0095 (met) · Spec: slideshow.md, programs.md, pi5.md, testing.md
 
 ## Why
 
@@ -47,7 +47,7 @@ brings, so that whoever made the show decides how they look.
 - [x] **The menu** and its refusal line painted from it, or in the letters
   it has now without it.
 - [x] **The loading message**, the same way.
-- [ ] The Pi 5.
+- [x] The Pi 5.
 
 ## Spec changes
 
@@ -76,3 +76,5 @@ brings, so that whoever made the show decides how they look.
   from a strike of its own; to be seen again.
 - 2026-12-31: seen again there, the strikes at 60 and 40 held: both sizes
   right. What is left of the last step is the menu with `font` not started.
+- 2026-12-31: on a Pi 5 started without `font` the menu opened in the
+  player's own letters and its box moved. Done.

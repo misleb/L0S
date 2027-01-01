@@ -56,10 +56,9 @@ move independently, so several can be active at once.
 | [0092](0092-key-releases-not-lost.md) No key release is lost between the keyboard and a program | Desktop | idea | – | 0076 (met) | devices.md, desktop.md, sound.md |
 | [0093](0093-large-zooms-in-turn.md) Large zooms one after another at 4K, and a refused slide that does not end the show | Display | active | 2/3 | 0078 (met), 0074 (met) | display.md, slideshow.md |
 | [0094](0094-network-data-shared.md) Network data stays bytes, in shared memory, from the card to the program | Network | active | 4/9 | – | network.md, syscalls.md, programs.md, testing.md |
-| [0097](0097-player-text-from-font.md) The player's own text is drawn from the font service | Display | active | 3/4 | 0019 (met), 0095 (met) | slideshow.md, programs.md, pi5.md, testing.md |
-| [0098](0098-settings-while-a-show-plays.md) Settings changed while a show plays | Display | blocked | 0/8 | 0097 | slideshow.md, devices.md, programs.md, testing.md |
+| [0098](0098-settings-while-a-show-plays.md) Settings changed while a show plays | Display | active | 2/8 | 0097 (met) | slideshow.md, programs.md, testing.md |
 | [0099](0099-one-show-one-file.md) One show as one file, to give and to take in | Display | idea | – | 0100 | slideshow.md, programs.md, testing.md |
-| [0100](0100-slideshows-screen-drawn.md) The slideshows screen, drawn from each show's cover and title, and scrolled | Display | blocked | 0/6 | 0097 | slideshow.md, programs.md, testing.md |
+| [0100](0100-slideshows-screen-drawn.md) The slideshows screen, drawn from each show's cover and title, and scrolled | Display | ready | 0/6 | 0097 (met) | slideshow.md, programs.md, testing.md |
 
 ## Ready
 
@@ -142,17 +141,12 @@ after a slide is refused, by host tests; the show that ended on a Pi 5 at
 shared memory, is active: a file over SSH reaches a Pi 5 at 5.4 to 5.7
 MB/s, where it came at 1.3, and goes back at 1.1; keeping what is sent as
 bytes in `inet` is next.
-[0097](0097-player-text-from-font.md), the player's own text from the font
-service, is active: `showoff` draws its menu and its loading message from
-strikes `font` shares, and both have been seen on a Pi 5 at 3840×2160;
-the menu there with `font` not started is next.
 [0098](0098-settings-while-a-show-plays.md), settings changed while a show
-plays, waits for 0097, whose letters its panel is in; its first step, what
-the remote's Menu button sends, can be done now.
+plays, is active: what the remote's Menu button sends and how long a
+temperature takes are known, and captions and repeat have their keys; the
+slide time is next.
 [0100](0100-slideshows-screen-drawn.md), the slideshows screen drawn from
-each show's cover and title, waits for 0097, whose letters its titles are
-in; its first two steps, what a show says of itself and the layout, can be
-done now.
+each show's cover and title, is ready: first what a show says of itself.
 Every other goal left is an `idea`, without steps. On the display,
 [0050](0050-hvs-crowded-lines.md) (crowded lines and the whole-screen
 flash at 4K) follows from 0038's runs.
@@ -292,6 +286,7 @@ graph LR
 | [0089](0089-larger-volumes.md) L0FS version 3: volumes of up to 256 GB, and version 2's upgraded in place | Storage | 2026-12-28 |
 | [0095](0095-show-starts-from-the-picker.md) A show starts from the slideshows screen, not from black | Display | 2026-12-31 |
 | [0096](0096-one-long-zoom.md) One long zoom, across several photographs | Display | 2026-12-31 |
+| [0097](0097-player-text-from-font.md) The player's own text is drawn from the font service | Display | 2026-12-31 |
 
 ## Template
 

@@ -1,6 +1,6 @@
 # 0098: Settings changed while a show plays
 
-Track: Display · Status: blocked · Needs: 0097 · Spec: slideshow.md, devices.md, programs.md, testing.md
+Track: Display · Status: active · Needs: 0097 (met) · Spec: slideshow.md, programs.md, testing.md
 
 ## Why
 
@@ -57,41 +57,41 @@ once shows have sound, and settings kept from one start to the next.
   the panel's keys and the readout's text. What is drawn is seen on a Pi 5,
   since QEMU's display serves no `stack`.
 
-## Known, and to be found out
+## Known
 
-- The keys a show uses now leave the digits free. `usb-hid` passes on the
-  remote's digits; what its Menu button sends has not been seen, and a
-  usage `consumer_code` does not name is dropped.
+- The keys a show uses now leave the digits and Menu free, and `usb-hid`
+  passes on both. The remote's Menu button is the Keyboard page's usage
+  0x65, code 127, and its digits the page's own, codes 2 to 9 for 1 to 8.
 - `ps` has how busy the CPUs are from the kernel, `mem_info` gives the
   memory, and `tally.l0` counts the frames missed.
 - Nothing in L0S reads the temperature. The Pi 5's firmware answers for it
   on the mailbox, which the player may reach already for its menu's way
-  back. `mailbox_ask` waits for the answer, up to a second, so how long it
-  takes is to be timed on the board before a show does it; if it is too
-  long for a frame, another process asks.
+  back: property tag 0x00030006, in thousandths of a degree. `mailbox_ask`
+  sleeps a millisecond before it looks for the answer again, and each of
+  150 asked on a Pi 5 took one such sleep, 1.0 ms, so the player can ask
+  once a second itself. It waits up to a second for a firmware that does
+  not answer, so after one such the player asks no more.
 - A buffer the display reads is not to be painted, so the readout needs two,
   in turn.
 
 ## Steps
 
-- [ ] **The remote's Menu button**: what it sends, read on a Pi 5, and
-  `usb-hid` giving it its key code.
-- [ ] **Settings in the player**: a record of them, the number keys and the
+- [x] **The remote's Menu button and the temperature**: what the one sends
+  and how long the other takes, on a Pi 5.
+- [x] **Settings in the player**: a record of them, the number keys and the
   same as typed words, captions and repeat by it, and the line that says
   what was done.
 - [ ] **Slide time**, its pans, zooms and joined slides with it.
 - [ ] **Transitions, and pans and zooms**, left out.
 - [ ] **Shuffle**.
 - [ ] **The panel**.
-- [ ] **The readout**: the temperature read and timed on a Pi 5, then the
-  four numbers in a corner.
+- [ ] **The readout**: the four numbers in a corner.
 - [ ] The whole of it on a Pi 5 at 3840×2160, by the remote.
 
 ## Spec changes
 
 - slideshow.md: the keys, the panel, what each setting does to a show and
   how long it lasts, the readout, and the typed words.
-- devices.md: the Menu button's code.
 - programs.md: `showoff`'s files, and what it asks the kernel and the
   firmware for.
 - testing.md: the tests above.
@@ -99,3 +99,15 @@ once shows have sound, and settings kept from one start to the next.
 ## Log
 
 - 2026-12-31: written. Nothing tried.
+- 2026-12-31: on a Pi 5, by a build that said each report and is not kept:
+  a G20S Pro's Menu button sends 0x65, which `usb-hid` named already, and
+  its digits 1 to 8 the usages 0x1E to 0x25. The firmware gave the
+  temperature 150 times of 150, 1,008 to 1,010 us each, 41.7 degrees, with
+  the slideshows screen up.
+- 2026-12-31: captions and repeat, by key and by word, and the line that
+  says what was done, tested on the host and, but for the line, on QEMU.
+- 2026-12-31: on a Pi 5 at 3840×2160 both keys do what they say, the line
+  keeps up with quick presses, and captions left out stay out for the next
+  show. In a slide that zooms by 64ths, with the line shown seven times,
+  its buffers made the first, 898 frames came in 14,967 ms, the longest gap
+  18 ms: none missed.

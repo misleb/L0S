@@ -1,6 +1,6 @@
 # 0100: The slideshows screen, drawn from each show's cover and title, and scrolled
 
-Track: Display · Status: blocked · Needs: 0097 · Spec: slideshow.md, programs.md, testing.md
+Track: Display · Status: ready · Needs: 0097 (met) · Spec: slideshow.md, programs.md, testing.md
 
 ## Why
 

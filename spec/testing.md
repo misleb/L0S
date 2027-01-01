@@ -724,7 +724,7 @@ showoff-initramfs`) on a 1920×1080 virtio-gpu, with a copy of the sample
 show's disk ([slideshow.md](slideshow.md#the-sample-show)). It checks the
 colors of slide 1, NV12, by screendump; that Right on the virtio keyboard
 goes on to slide 2, and `pause` at the serial line holds slide 3, packed
-and centered; that the three damaged files are refused, each for what is
+and centered; that the key 1 and the word `captions` change that setting; that the three damaged files are refused, each for what is
 wrong with it; and that after five slides it says `PLAYER result: PASS`
 and the board stops with status 0. `make showoff` is the same in QEMU's
 window, going round until Q, and no test.

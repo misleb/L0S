@@ -9,7 +9,8 @@
 #   2. Right, on the virtio keyboard, goes on to slide 2
 #   3. pause, typed at the serial line, holds slide 3, packed and smaller
 #      than the screen: its pixels, centered, black round them, as
-#      virtio-gpu takes no background color
+#      virtio-gpu takes no background color; the key 1 leaves captions out
+#      meanwhile, and the word captions has them back
 #   4. pause again goes on; the three damaged files are each refused, for
 #      what is wrong with each
 #   5. after five slides it ends with PLAYER result: PASS, and the board
@@ -93,6 +94,11 @@ waits_for '^PLAYER read: 5 of 8'
 sleep 2
 grep -qa '^PLAYER slide: 5 of 8' "$out" && fail "slide 5 came while paused; it showed:"
 shows "slide 3 is centered, held by pause" "458 500 0 0 0" "459 151 255 3 3" "559 500 155 3 147" "1459 927 23 3 163" "1460 500 0 0 0"
+monitor "sendkey 1"
+waits_for '^PLAYER set: Captions off'
+printf 'captions\n' >&3
+waits_for '^PLAYER set: Captions on'
+ok "the key 1 and the word captions change that setting"
 printf 'pause\n' >&3
 waits_for '^PLAYER resumed'
 
