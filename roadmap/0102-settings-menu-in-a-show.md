@@ -86,3 +86,7 @@ kept in a small file the player is told of, never in a show.
   were in the file on the card, read back over SSH. After a restart the
   player read that file, and a show began as it says. Still to be seen
   there: the menu over a long zoom, where a missed frame would show most.
+- 2027-01-01: reviewed by a second reader. A pan whose slide's time had been
+  changed jumped as the next slide faded in over it, 364 pixels down to 243
+  in the test that now shows it: fixed. The settings are not written while a
+  clip's first screen is on its way.
