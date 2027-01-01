@@ -55,7 +55,7 @@ move independently, so several can be active at once.
 | [0091](0091-side-scroller.md) A side-scroller, a small demo game | Display | active | 8/9 | 0079 (met) | programs.md, boot.md, display.md, testing.md |
 | [0092](0092-key-releases-not-lost.md) No key release is lost between the keyboard and a program | Desktop | idea | – | 0076 (met) | devices.md, desktop.md, sound.md |
 | [0093](0093-large-zooms-in-turn.md) Large zooms one after another at 4K, and a refused slide that does not end the show | Display | active | 2/3 | 0078 (met), 0074 (met) | display.md, slideshow.md |
-| [0094](0094-network-data-shared.md) Network data stays bytes, in shared memory, from the card to the program | Network | ready | 0/5 | – | network.md, programs.md, testing.md |
+| [0094](0094-network-data-shared.md) Network data stays bytes, in shared memory, from the card to the program | Network | active | 4/9 | – | network.md, syscalls.md, programs.md, testing.md |
 | [0097](0097-player-text-from-font.md) The player's own text is drawn from the font service | Display | ready | 0/4 | 0019 (met), 0095 (met) | slideshow.md, programs.md, pi5.md, testing.md |
 
 ## Ready
@@ -136,8 +136,9 @@ active: `hvs` keeps the line buffer's free units together and `showoff` goes on
 after a slide is refused, by host tests; the show that ended on a Pi 5 at
 3840×2160 has played once round there, and twice round is next.
 [0094](0094-network-data-shared.md), network data kept as bytes and in
-shared memory, is ready: a file reaches a Pi 5 at 1.3 MB/s now, and first
-`inet` keeps a segment's data as bytes, not a list.
+shared memory, is active: a file reached a Pi 5 at 1.3 MB/s, and `inet`
+now keeps what comes as bytes, not a list, a tenth of the work on a Mac;
+timing it on a Pi 5 is next.
 [0097](0097-player-text-from-font.md), the player's own text from the font
 service, is ready: `showoff` asks `font` for a strike first, then draws its
 menu with it, and then its loading message.

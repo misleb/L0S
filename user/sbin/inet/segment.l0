@@ -26,7 +26,19 @@
 ; first byte (or of its SYN or FIN), the sequence number it acknowledges
 ; (read only if the ACK flag is set), its flags, the window it offers, the
 ; maximum segment size its SYN option gives (0 if it has none), and its data.
-(data Seg (Seg (sport int) (dport int) (seq int) (ack int) (flags int) (window int) (mss int) (body (list int))))
+(data Seg (Seg (sport int) (dport int) (seq int) (ack int) (flags int) (window int) (mss int) (body bytes)))
+
+; The data of a segment that carries none.
+(def no_data () bytes (bytes_from_list (nil int)))
+
+; The bytes of b from i up to j, each first brought within b, and j no
+; less than i: so a length a peer made up can cut too much away, but not
+; ask for bytes that are not there, which would end inet.
+(def bytes_cut ((b bytes) (i int) (j int)) bytes
+  (let (n (bytes_len b)
+        lo (max 0 (min i n))
+        hi (max lo (min j n)))
+    (if (and (eq lo 0) (eq hi n)) b (bytes_slice b lo hi))))
 
 ; Whether segment s has flag f set.
 (def seg_has ((s Seg) (f int)) bool
@@ -37,7 +49,7 @@
 (def seg_space ((s Seg)) int
   (match s
     ((Seg sport dport seq ack flags window mss body)
-      (add (length body) (add (if (eq (bit_and flags (tcp_syn)) 0) 0 1) (if (eq (bit_and flags (tcp_fin)) 0) 0 1))))))
+      (add (bytes_len body) (add (if (eq (bit_and flags (tcp_syn)) 0) 0 1) (if (eq (bit_and flags (tcp_fin)) 0) 0 1))))))
 
 ; ------------------------------------------------------------ the checksum
 
@@ -52,22 +64,26 @@
 (def tcp_options ((mss int)) (list int)
   (if (eq mss 0) (nil int) (cons 2 (cons 4 (be16 mss)))))
 
-; The segment's bytes with the checksum field sum.
-(def tcp_with_sum ((s Seg) (sum int)) (list int)
+; The header of segment s with the checksum field sum, before the bytes
+; after.
+(def tcp_header ((s Seg) (sum int) (after (list int))) (list int)
   (match s
     ((Seg sport dport seq ack flags window mss body)
       (let opts (tcp_options mss)
         (append (be16 sport) (append (be16 dport) (append (be32 seq) (append (be32 ack)
           (cons (shl_nibble (div (add (tcp_header_len) (length opts)) 4)) (cons flags
-            (append (be16 window) (append (be16 sum) (append (be16 0) (append opts body))))))))))))))
+            (append (be16 window) (append (be16 sum) (append (be16 0) (append opts after))))))))))))))
 
 ; A data offset in the high four bits of a byte.
 (def shl_nibble ((n int)) int (bit_shl n 4))
 
 ; The segment from src to dst, as bytes, with its checksum.
 (def tcp_bytes ((src int) (dst int) (s Seg)) (list int)
-  (let zero (tcp_with_sum s 0)
-    (tcp_with_sum s (checksum_of (sum16 zero (tcp_pseudo_sum src dst (length zero)))))))
+  (let (body (.body s)
+        n (bytes_len body)
+        zero (tcp_header s 0 (nil int))
+        sum (sum16_bytes body 0 n (sum16 zero (tcp_pseudo_sum src dst (add (length zero) n)))))
+    (tcp_header s (checksum_of sum) (bytes_to_list body))))
 
 ; ------------------------------------------------------------------ reading
 
@@ -97,7 +113,7 @@
           (if (or (lt hl (tcp_header_len)) (gt hl n)) ((None Seg))
               (not (eq (checksum_of (sum16_bytes b i j (tcp_pseudo_sum src dst n))) 0)) ((None Seg))
               (Some (Seg (be16_at b i) (be16_at b (add i 2)) (be32_at b (add i 4)) (be32_at b (add i 8)) (bytes_get b (add i 13))
-                         (be16_at b (add i 14)) (tcp_mss_of b (add i (tcp_header_len)) (add i hl)) (bytes_range b (add i hl) j))))))))
+                         (be16_at b (add i 14)) (tcp_mss_of b (add i (tcp_header_len)) (add i hl)) (bytes_cut b (add i hl) j))))))))
 
 ; ------------------------------------------------------ sequence numbers
 

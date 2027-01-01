@@ -1,6 +1,6 @@
 # 0094: Network data stays bytes, in shared memory, from the card to the program
 
-Track: Network · Status: ready · Needs: – · Spec: network.md, programs.md, testing.md
+Track: Network · Status: active · Needs: – · Spec: network.md, syscalls.md, programs.md, testing.md
 
 ## Why
 
@@ -43,15 +43,22 @@ The rest is in how the data travels. Only its last step is shared memory:
   waiting to be sent.
 - On a Pi 5, plain TCP comes at 20 MB/s or more, and a file by `sftp` at
   10 MB/s or more, read back identical. Both are aims, to be set again by
-  what step 1 measures.
+  what step 2 measures.
 - What works today still does: the network's e2e cases pass on QEMU, a
   client that knows only today's requests among them.
 
 ## Steps
 
-- [ ] **Bytes in `inet`.** A segment's body, what is held out of order and
-  the send queue are bytes and ranges of them (`segment.l0`, `tcp.l0`,
-  `tcpstack.l0`), with no change to any protocol. Timed on a Pi 5 again.
+- [x] **What comes is bytes in `inet`.** A segment's body, what is held out
+  of order and what goes in the ring are bytes and ranges of them
+  (`segment.l0`, `tcp.l0`, `tcpstack.l0`), with no change to any protocol.
+- [x] **An interrupt's notice is never dropped.** The kernel queues it on
+  its driver's port though that is full (`irq_queue_limit`, `ipc.l0`).
+- [x] **A window the queues hold.** `inet` offers 32 KB, 23 segments, where
+  it offered 64 KB, 45, and `gem`'s ring and a port hold 32.
+- [x] **Timed on a Pi 5 again**: a segment's steps, plain TCP and a file.
+- [ ] **What is sent is bytes in `inet`**: the send queue, and the datagram
+  and frame built from it.
 - [ ] **Frames received in shared pages.** `nic` takes a `listen` that
   shares a pool of frames with its listener: a notice names a frame's
   place and length, and the listener says when it is done with it. Served
@@ -65,14 +72,14 @@ The rest is in how the data travels. Only its last step is shared memory:
   it has 32; and `inet` acknowledges every second segment, not every one.
 - [ ] **The Pi 5**: each figure above timed again, and a show sent.
 
-## To settle before step 2
+## To settle before frames are shared
 
 Whether the data is to be in one segment of memory all the way from the
 driver through `inet` to the program, with no copy at all, or in two, the
 driver's frames shared with `inet` alone and a ring for each connection.
 One segment saves a copy, but a program given the driver's frames could
 read every other program's. Two keep connections apart, as the rings do
-now, for one copy of each segment. Step 1 times that copy on a Pi 5, which
+now, for one copy of each segment. Step 2 times that copy on a Pi 5, which
 says what it is worth. Kept apart is what the steps above assume.
 
 ## Spec changes
@@ -89,3 +96,30 @@ says what it is worth. Kept apart is what the steps above assume.
   USB adapter that carried 106 MB/s to the same board under Raspberry Pi
   OS. Shared memory from the driver through `inet` to the program, with no
   raw data in messages, as asked.
+- 2026-12-31: what comes is bytes in `inet`, sending as it was. On a Mac a
+  segment of 1460 bytes takes `inet` 7.5 µs, where it took 78: read 2.6
+  (10.3), taken in 1.9 (55), made bytes again no more (9.9), acknowledged
+  3.0 (3.0). A length a peer made up cannot ask for bytes that are not
+  there (`bytes_cut`), which would end `inet`. The code before and after
+  gave the same answers to 400,000 random events on 7,500 connections and
+  to 375,000 segments of random bytes.
+- 2026-12-31: on a Pi 5, a segment read in 4.5 µs and taken in 5.0, and
+  plain TCP at 10 MB/s, but a file over SSH at 0.2 to 0.5, and pings of an
+  idle board at up to 0.5 s, `gem`'s look at the link. The kernel dropped
+  an interrupt's notice when the port it is bound to was full, and as its
+  driver never acknowledged it, the interrupt never came again; seen so
+  on QEMU with the clock's interrupt, and taken to be what `gem` met once
+  `inet` was fast enough to fill its queue. Now the notice has room of its
+  own. To be timed on the Pi again.
+- 2026-12-31: on the Pi with the notice kept, pings stay under 1 ms after
+  transfers and plain TCP comes at 9.9 MB/s, but a file over SSH at 0.5 to
+  0.6: a burst past what the queues hold is lost, and is sent again a
+  segment every 230 ms. With the Mac held to 16 to 40 KB unacknowledged,
+  the same file came at 3.7 to 4.0 MB/s, five times of five.
+- 2026-12-31: on the Pi with the window of 32 KB, an 8 MB file over SSH
+  comes at 5.4 to 5.7 MB/s, three times of three, read back identical,
+  where it came at 1.3 before this goal. Plain TCP comes at 10 MB/s with
+  nothing sent again, as the Mac counts it, `inet` at 9% of a CPU by `ps`
+  where it was at 80 to 86, and pings stay under 1 ms before and after. The
+  file goes back at 1.1 MB/s: sending is as it was, 129 µs of `inet`'s a
+  full segment.

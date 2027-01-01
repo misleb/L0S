@@ -21,7 +21,7 @@
       (unwords (cons (flags_text flags) (cons (append (digits sport) (append ">" (digits dport)))
         (cons (append "s" (digits seq)) (cons (append "a" (digits ack)) (cons (append "w" (digits window))
           (append (if (eq mss 0) (nil (list int)) (cons (append "m" (digits mss)) (nil (list int))))
-                  (if (is_empty body) (nil (list int)) (cons (cons 39 (append body "'")) (nil (list int))))))))))))))
+                  (if (eq (bytes_len body) 0) (nil (list int)) (cons (cons 39 (append (bytes_to_list body) "'")) (nil (list int))))))))))))))
 
 ; An act, as text.
 (def act_line ((a TcpAct)) (list int)
@@ -29,7 +29,7 @@
     ((SendSeg addr s) (append "send " (seg_line s)))
     ((ConnUp) "up")
     ((ConnAccepted) "accepted")
-    ((GotData d) (append "data " d))
+    ((GotData d) (append "data " (bytes_to_list d)))
     ((GotFin) "fin")
     ((ConnOver) "over")
     ((ConnGone why) (if (is_empty why) "gone" (append "gone " why)))
@@ -55,12 +55,12 @@
 
 ; The peer's SYN and ACK: sequence 5000, acknowledging 1001, a window of
 ; 4096 and a segment size of 1200.
-(def synack ((window int) (mss int)) Seg (Seg 80 49152 5000 1001 (bit_or (tcp_syn) (tcp_ack)) window mss (nil int)))
+(def synack ((window int) (mss int)) Seg (Seg 80 49152 5000 1001 (bit_or (tcp_syn) (tcp_ack)) window mss (no_data)))
 
 ; A segment of the peer's, in order: it acknowledges ack, its data comes
 ; at sequence seq.
 (def from_peer ((seq int) (ack int) (flags int) (window int) (body (list int))) Seg
-  (Seg 80 49152 seq ack flags window 0 body))
+  (Seg 80 49152 seq ack flags window 0 (bytes_from_list body)))
 
 ; The connection once open, the peer's window and segment size window and mss.
 (def open_conn ((window int) (mss int)) Conn
@@ -101,12 +101,12 @@
 
 ; The peer answers with a reset: refused. With one for another SYN, not.
 (def test_refused () int
-  (add (check_str "refused" (says (.conn (opening)) 0 (Seg 80 49152 0 1001 (bit_or (tcp_rst) (tcp_ack)) 0 0 (nil int))) "gone refused")
-       (check_str "not ours" (says (.conn (opening)) 0 (Seg 80 49152 0 77 (bit_or (tcp_rst) (tcp_ack)) 0 0 (nil int))) "")))
+  (add (check_str "refused" (says (.conn (opening)) 0 (Seg 80 49152 0 1001 (bit_or (tcp_rst) (tcp_ack)) 0 0 (no_data))) "gone refused")
+       (check_str "not ours" (says (.conn (opening)) 0 (Seg 80 49152 0 77 (bit_or (tcp_rst) (tcp_ack)) 0 0 (no_data))) "")))
 
 ; An acknowledgement of what was not sent is answered with a reset.
 (def test_syn_sent_bad_ack () int
-  (check_str "reset" (says (.conn (opening)) 0 (Seg 80 49152 0 5 (tcp_ack) 0 0 (nil int))) "send RST 49152>80 s5 a0 w8192"))
+  (check_str "reset" (says (.conn (opening)) 0 (Seg 80 49152 0 5 (tcp_ack) 0 0 (no_data))) "send RST 49152>80 s5 a0 w8192"))
 
 ; Time runs out before an answer: the SYN again, the timeout twice as long.
 (def test_syn_retransmitted () int
@@ -126,7 +126,7 @@
 
 ; The passive side: the peer's SYN answered with SYN and ACK, a segment size
 ; kept; the ACK of it makes the connection, and tells its listener.
-(def syn_from_peer () Seg (Seg 49152 80 7000 0 (tcp_syn) 4096 1000 (nil int)))
+(def syn_from_peer () Seg (Seg 49152 80 7000 0 (tcp_syn) 4096 1000 (no_data)))
 
 (def accepting () TcpStep (tcp_passive 2 20 5 (peer) (syn_from_peer) 9000 0))
 
@@ -136,14 +136,14 @@
             (check_int "its segment size" (c_mss (.conn (accepting))) 1000))))
 
 (def test_passive_established () int
-  (let st (tcp_arrive (.conn (accepting)) 0 (Seg 49152 80 7001 9001 (tcp_ack) 4096 0 (nil int)))
+  (let st (tcp_arrive (.conn (accepting)) 0 (Seg 49152 80 7001 9001 (tcp_ack) 4096 0 (no_data)))
     (add (check_str "accepted" (acts_text st) "accepted")
          (add (check_str "state" (state_text st) "ESTABLISHED")
               (check_int "timer off" (c_deadline (.conn st)) 0)))))
 
 ; The ACK may carry the first data.
 (def test_passive_data_with_ack () int
-  (check_str "accepted, then data" (says (.conn (accepting)) 0 (Seg 49152 80 7001 9001 (tcp_ack) 4096 0 "GET"))
+  (check_str "accepted, then data" (says (.conn (accepting)) 0 (Seg 49152 80 7001 9001 (tcp_ack) 4096 0 (bytes_from_list "GET")))
              "accepted ; data GET ; send ACK 80>49152 s9001 a7004 w8192"))
 
 ; An established connection holding n bytes of notices for its
@@ -190,9 +190,9 @@
   (check_str "refused" (says (ringed 65536 0) 0 (from_peer 5001 1001 (tcp_ack) 4096 "hi"))
              "send ACK 49152>80 s1001 a5001 w0"))
 
-; An empty ring's 65536 bytes are more than a window can say: 65535.
+; An empty ring's 65536 bytes are more than is offered at once: 32768.
 (def test_ring_window_max () int
-  (check_int "65535" (tcp_room (ringed 70000 70000)) 65535))
+  (check_int "32768" (tcp_room (ringed 70000 70000)) 32768))
 
 ; The SYN again, because the SYN and ACK was lost: it is sent again.
 (def test_passive_syn_again () int
@@ -200,18 +200,18 @@
 
 ; An ACK of something else is answered with a reset, and does not open it.
 (def test_passive_bad_ack () int
-  (let st (tcp_arrive (.conn (accepting)) 0 (Seg 49152 80 7001 1 (tcp_ack) 4096 0 (nil int)))
+  (let st (tcp_arrive (.conn (accepting)) 0 (Seg 49152 80 7001 1 (tcp_ack) 4096 0 (no_data)))
     (add (check_str "reset" (acts_text st) "send RST 80>49152 s1 a7001 w8192")
          (check_str "still waiting" (state_text st) "SYN-RECEIVED"))))
 
 (def test_passive_reset () int
-  (check_str "refused" (says (.conn (accepting)) 0 (Seg 49152 80 7001 0 (tcp_rst) 0 0 (nil int))) "gone refused"))
+  (check_str "refused" (says (.conn (accepting)) 0 (Seg 49152 80 7001 0 (tcp_rst) 0 0 (no_data))) "gone refused"))
 
 ; The first sequence number is 2 before the wrap: the handshake and the
 ; first bytes cross it.
 (def test_across_the_wrap () int
   (let (c0 (.conn (tcp_active 1 10 3 49152 (peer) 80 4294967294 0))
-        c1 (after c0 0 (Seg 80 49152 5000 4294967295 (bit_or (tcp_syn) (tcp_ack)) 4096 1200 (nil int)))
+        c1 (after c0 0 (Seg 80 49152 5000 4294967295 (bit_or (tcp_syn) (tcp_ack)) 4096 1200 (no_data)))
         st (tcp_send c1 0 "abc"))
     (add (check_str "the data" (acts_text st) "send ACK|PSH 49152>80 s4294967295 a5001 w8192 'abc'")
          (add (check_int "SND.NXT wrapped" (c_nxt (.conn st)) 2)
@@ -341,7 +341,7 @@
   (if (is_empty as)
       (rev acc)
       (match (act_seg (head as))
-        ((Some s) (sent_sizes_of (tail as) (cons (append "s" (append (digits (.seq s)) (append ":" (digits (length (.body s)))))) acc)))
+        ((Some s) (sent_sizes_of (tail as) (cons (append "s" (append (digits (.seq s)) (append ":" (digits (bytes_len (.body s)))))) acc)))
         ((None) (sent_sizes_of (tail as) acc)))))
 
 ; The segment an act sends, if it sends one.
@@ -461,7 +461,7 @@
   (let c (after (established) 0 (from_peer 9000 1001 (bit_or (tcp_fin) (tcp_ack)) 4096 (take_n_a 5000)))
     (match (head (.held c))
       ((TcpHeld seq body fin)
-        (add (check_int "kept" (length body) 4193)
+        (add (check_int "kept" (bytes_len body) 4193)
              (check_bool "no FIN" fin false))))))
 
 ; At most tcp_held_limit segments are held: the seventeenth is dropped.
@@ -595,10 +595,10 @@
 (def reset_text ((r (Option Seg))) (list int) (match r ((None) "none") ((Some s) (seg_line s))))
 
 (def test_reset_for () int
-  (add (check_str "a SYN" (reset_text (tcp_reset_for (Seg 49152 80 7000 0 (tcp_syn) 4096 1000 (nil int)))) "RST|ACK 80>49152 s0 a7001 w0")
-       (add (check_str "an ACK" (reset_text (tcp_reset_for (Seg 49152 80 7000 333 (tcp_ack) 4096 0 "abc"))) "RST 80>49152 s333 a0 w0")
-            (add (check_str "data without ACK" (reset_text (tcp_reset_for (Seg 49152 80 7000 0 (tcp_psh) 4096 0 "abc"))) "RST|ACK 80>49152 s0 a7003 w0")
-                 (check_str "a reset" (reset_text (tcp_reset_for (Seg 49152 80 7000 0 (tcp_rst) 0 0 (nil int)))) "none")))))
+  (add (check_str "a SYN" (reset_text (tcp_reset_for (Seg 49152 80 7000 0 (tcp_syn) 4096 1000 (no_data)))) "RST|ACK 80>49152 s0 a7001 w0")
+       (add (check_str "an ACK" (reset_text (tcp_reset_for (Seg 49152 80 7000 333 (tcp_ack) 4096 0 (bytes_from_list "abc")))) "RST 80>49152 s333 a0 w0")
+            (add (check_str "data without ACK" (reset_text (tcp_reset_for (Seg 49152 80 7000 0 (tcp_psh) 4096 0 (bytes_from_list "abc")))) "RST|ACK 80>49152 s0 a7003 w0")
+                 (check_str "a reset" (reset_text (tcp_reset_for (Seg 49152 80 7000 0 (tcp_rst) 0 0 (no_data)))) "none")))))
 
 (def test_state_names () int
   (add (check_str "first" (tcp_state_name (tcp_syn_sent)) "SYN-SENT")
@@ -631,7 +631,7 @@
       (Kept (rev acc) seen)
       (match (head out)
         ((Seg sport dport seq ack flags window mss body)
-          (if (is_empty body)
+          (if (eq (bytes_len body) 0)
               (lossy (tail out) seen lose (cons (head out) acc))
               (lossy (tail out) (add seen 1) lose (if (eq seen lose) acc (cons (head out) acc))))))))
 
@@ -648,7 +648,7 @@
         ((ConnOver) (absorbed s (tail acts) out))
         ((ConnGone why) (absorbed s (tail acts) out))
         ((ConnRoom n) (absorbed s (tail acts) out))
-        ((GotData d) (match s ((Side c inbox got) (absorbed (Side c inbox (push d got)) (tail acts) out)))))))
+        ((GotData d) (match s ((Side c inbox got) (absorbed (Side c inbox (push (bytes_to_list d) got)) (tail acts) out)))))))
 
 ; The end a took the step st of, and what it sends, to b.
 (def apply_a ((d Duo) (st TcpStep)) Duo
@@ -691,7 +691,7 @@
 
 ; The SYN of a step's acts.
 (def first_seg ((acts (list TcpAct))) Seg
-  (if (is_empty (segs_of acts (nil Seg))) (Seg 0 0 0 0 0 0 0 (nil int)) (head (segs_of acts (nil Seg)))))
+  (if (is_empty (segs_of acts (nil Seg))) (Seg 0 0 0 0 0 0 0 (no_data)) (head (segs_of acts (nil Seg)))))
 
 ; Two connections, the first opened to the second, which a listener would
 ; have made of its SYN, after every segment of the handshake: both open.
@@ -774,3 +774,46 @@
         b2 (tcp_arrive (.conn stb) 0 (head (step_segs sent))))
     (add (check_str "b is open" (state_text b2) "ESTABLISHED")
          (check_str "and has the data" (acts_text b2) "accepted ; data hi ; send ACK 80>49152 s901 a103 w8192"))))
+
+; ------------------------------------------------- segments in any order
+
+; What a connection has been given of the peer's stream, whose byte i is i
+; mod 251: how far, and whether any of it was not what the stream has.
+(data Fed (Fed (conn Conn) (upto int) (bad bool)))
+
+; f given n segments, each of 0 to 1460 bytes of the stream from somewhere
+; between 600 bytes before the next byte and 9400 after it.
+(def fed ((f Fed) (seed int) (n int)) Fed
+  (if (eq n 0)
+      f
+      (let (s2 (rand_next seed)
+            s3 (rand_next s2)
+            near (eq (rand_below seed 3) 0)
+            at (max 0 (if near (.upto f) (add (.upto f) (sub (rand_below s2 10000) 600))))
+            st (tcp_arrive (.conn f) 0 (from_peer (seq_add 5001 at) 1001 (tcp_ack) 4096 (pattern_from at (add at (rand_below s3 1461)) (nil int)))))
+        (fed (given (.acts st) (.conn f (.conn st))) (rand_next s3) (sub n 1)))))
+
+; f after acts: the data they give looked at.
+(def given ((acts (list TcpAct)) (f Fed)) Fed
+  (if (is_empty acts)
+      f
+      (given (tail acts)
+        (match (head acts)
+          ((GotData d)
+            (let (from (.upto f) to (add from (bytes_len d)))
+              (Fed (.conn f) to (or (.bad f) (not (eq (bytes_to_list d) (pattern_from from to (nil int))))))))
+          ((SendSeg addr s) f)
+          ((ConnUp) f)
+          ((ConnAccepted) f)
+          ((GotFin) (.bad f true))
+          ((ConnOver) (.bad f true))
+          ((ConnGone why) (.bad f true))
+          ((ConnRoom n) f)))))
+
+; Early, late, overlapping and past the window, the stream is given in
+; order, once, and all that is acknowledged was given.
+(def test_any_order () int
+  (let f (fed (Fed (established) 0 false) 7 600)
+    (add (check_bool "as it was sent" (.bad f) false)
+         (add (check_int "all acknowledged" (c_rcv (.conn f)) (add 5001 (.upto f)))
+              (check_bool "some hundreds of segments" (gt (.upto f) 100000) true)))))
