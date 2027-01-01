@@ -320,6 +320,21 @@ other system once and restarts, or, from the desktop, Back to the
 Desktop, which ends the player; Restart; and Power off. Where the driver
 serves no `stack` there is no menu, and Esc ends the player.
 
+The menu, the line under it that says why Back to Raspberry Pi OS was
+refused, and `Loading` are in Source Sans 3, smoothed, from strikes of
+the font service's (`letters.l0`), painted in the screen's own pixels: the
+menu at a line height a 36th of its rows, 30 at 1080 and 60 at 2160, and
+`Loading` at two thirds of that. The player asks `font` for them as it
+starts, and again later if `font` was not there yet, and never waits for
+them: the answer is taken when the slideshows screen
+next waits for a message, a show is chosen there or the menu opens, or,
+in a show played without that screen, when a slide takes the screen.
+Until then, and for good if `font` is not running or refuses, they are in
+the player's own letters, 5 by 7 squares made larger (`menutext.l0`), so
+the menu, the way out, needs no other program; it is in those too if the
+display refuses it smoothed. A show's captions are
+pictures the show brings, and have nothing to do with either.
+
 What it does it says on standard output, each line beginning `PLAYER `:
 the slides as they are read and shown, how late, each fade's frames and
 those missed, reckoned at 60 a second, and
@@ -458,8 +473,9 @@ and a show plays on a screen of the size it was made for, or on one twice
 as large each way where the display lists `enlarge`, as `hvs` does on D0.
 So a show for 1920×1080, as the sample is, plays on a 4K monitor at
 3840×2160, every pixel of it two each way, made larger by the display's
-filter: its photographs, captions and clips, the slideshows screen and the
-menu. The player works in the show's pixels throughout, and only what it
+filter: its photographs, captions and clips and the slideshows screen. The
+menu's and `Loading`'s text, smoothed, is made from the screen's own
+pixels. The player works in the show's pixels throughout, and only what it
 asks of the display is twice as large (`showoff.l0`'s `show_scale`). This
 has not been seen on a board ([Limits](#limits)).
 

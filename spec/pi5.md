@@ -110,7 +110,8 @@ sample show and what [a 4K monitor](slideshow.md#on-a-4k-monitor) needs) makes t
 the console, `rtc clock`, the network as the desktop starts it (`gem`,
 `rng200`, `inet dhcp` and `sshd`, the first two of whose `dev` lines
 the first stage has too),
-[`hvs`](display.md#photographs-stacks-and-clips), and `showoff` in place
+[`hvs`](display.md#photographs-stacks-and-clips), `font`, for the letters
+of the player's menu, which it does not wait for, and `showoff` in place
 of `wm`, straight on it ([slideshow.md](slideshow.md)), which plays
 the show bundle in the folder `showoff` on a volume named `SHOW`, waited
 for up to 20 s. That can be the card's own FAT32 partition, named `SHOW`,

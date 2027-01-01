@@ -1,6 +1,6 @@
 # 0097: The player's own text is drawn from the font service
 
-Track: Display · Status: ready · Needs: 0019 (met), 0095 (met) · Spec: slideshow.md, programs.md, pi5.md, testing.md
+Track: Display · Status: active · Needs: 0019 (met), 0095 (met) · Spec: slideshow.md, programs.md, pi5.md, testing.md
 
 ## Why
 
@@ -41,12 +41,12 @@ brings, so that whoever made the show decides how they look.
 
 ## Steps
 
-- [ ] **A strike in the player**: `font` asked for the menu's as the player
+- [x] **A strike in the player**: `font` asked for the menu's as the player
   starts, its answer taken as a message whenever it comes, never waited
   for; `font` started by `pi5/show`.
-- [ ] **The menu** and its refusal line painted from it, or in the letters
+- [x] **The menu** and its refusal line painted from it, or in the letters
   it has now without it.
-- [ ] **The loading message**, the same way.
+- [x] **The loading message**, the same way.
 - [ ] The Pi 5.
 
 ## Spec changes
@@ -61,3 +61,18 @@ brings, so that whoever made the show decides how they look.
 
 - 2026-12-31: written. `showoff` type checks linked with `render.l0` and
   the toolkit's painting, no name of theirs clashing; nothing else tried.
+- 2026-12-31: the strike, the menu and `Loading` (`letters.l0`). The player
+  links the toolkit's painting and no widget, the Makefile's `UI_PAINT`.
+  Host tests have the sizes at 1080 and 2160 rows and for a 1080 show
+  doubled by a 2160 screen, the letters before a strike comes, when none
+  does and when it is refused, and the painting. On QEMU a program of the
+  player's letters alone, started before `font`, was given the strike at
+  80 once `font` served, and painted the menu's titles with as many
+  pixels inked as on a Mac, 16,910; it was not kept. The menu itself is
+  still to be seen, on a Pi 5.
+- 2026-12-31: seen on a Pi 5 at 3840×2160, smoothed: the menu, 1920 wide at
+  a line height of 80, was too large and far too wide, and `Loading` twice
+  too large. Now the menu is at 60 and half as wide, and `Loading` at 40,
+  from a strike of its own; to be seen again.
+- 2026-12-31: seen again there, the strikes at 60 and 40 held: both sizes
+  right. What is left of the last step is the menu with `font` not started.

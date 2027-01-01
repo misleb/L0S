@@ -738,6 +738,11 @@ times more F11 closes it, the same each time, and `ps` lists nothing it
 left. A player killed gives the desktop back, and Slideshow's window says
 it failed; and with the volume unmounted its window comes with no player
 started. The menu cannot be drawn on this display, so none of it is seen.
+Its text and `Loading`'s are tested on the host (`letters_test.l0`), from a
+strike made as `font` makes it: how large each is at 1080 and 2160 rows,
+and where the display doubles the show; that a title's ink is smoothed and
+inside its line, and no refusal is cut short; and the player's own letters
+before the strike comes, when `font` is not there and when it refuses.
 
 virtio-gpu plays no clips, so the player's are tested on the host.
 `films_test.l0` plays whole shows of the player's own state, clock and
