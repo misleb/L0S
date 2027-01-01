@@ -136,9 +136,9 @@ active: `hvs` keeps the line buffer's free units together and `showoff` goes on
 after a slide is refused, by host tests; the show that ended on a Pi 5 at
 3840×2160 has played once round there, and twice round is next.
 [0094](0094-network-data-shared.md), network data kept as bytes and in
-shared memory, is active: a file reached a Pi 5 at 1.3 MB/s, and `inet`
-now keeps what comes as bytes, not a list, a tenth of the work on a Mac;
-timing it on a Pi 5 is next.
+shared memory, is active: a file over SSH reaches a Pi 5 at 5.4 to 5.7
+MB/s, where it came at 1.3, and goes back at 1.1; keeping what is sent as
+bytes in `inet` is next.
 [0097](0097-player-text-from-font.md), the player's own text from the font
 service, is ready: `showoff` asks `font` for a strike first, then draws its
 menu with it, and then its loading message.
