@@ -104,6 +104,11 @@ waits_for '^PLAYER set: Slide time 75%'
 printf 'longer\n' >&3
 waits_for '^PLAYER set: Slide time 100%'
 ok "the key 2 and the word longer change the slide time"
+monitor "sendkey 4"
+waits_for '^PLAYER set: Transitions off'
+printf 'pans\n' >&3
+waits_for '^PLAYER set: Pans and zooms off'
+ok "the key 4 and the word pans leave transitions and pans out"
 printf 'pause\n' >&3
 waits_for '^PLAYER resumed'
 

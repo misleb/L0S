@@ -71,6 +71,8 @@ once shows have sound, and settings kept from one start to the next.
   150 asked on a Pi 5 took one such sleep, 1.0 ms, so the player can ask
   once a second itself. It waits up to a second for a firmware that does
   not answer, so after one such the player asks no more.
+- What joined slides hold back to be said is said all at once, and may hold
+  the display up (the log below); it could go a line at a time.
 - A buffer the display reads is not to be painted, so the readout needs two,
   in turn.
 
@@ -82,7 +84,7 @@ once shows have sound, and settings kept from one start to the next.
   same as typed words, captions and repeat by it, and the line that says
   what was done.
 - [x] **Slide time**, its pans, zooms and joined slides with it.
-- [ ] **Transitions, and pans and zooms**, left out.
+- [x] **Transitions, and pans and zooms**, left out.
 - [ ] **Shuffle**.
 - [ ] **The panel**.
 - [ ] **The readout**: the four numbers in a corner.
@@ -115,4 +117,22 @@ once shows have sound, and settings kept from one start to the next.
   the key, the word and what is said, on QEMU.
 - 2026-12-31: on a Pi 5 at 3840×2160 the slide time was changed 23 times in
   a show of joined zooms, from 50 to 300 hundredths and back. By eye it
-  stayed smooth and joined; the frames missed have not been read.
+  stayed smooth and joined. Of the zooms the log has whole, at 50 to 200
+  hundredths, the longest gap between frames was 20 ms: none missed.
+- 2026-12-31: in that run a pause was followed by 350 ms with no frame, and
+  `hvs` said that no end of frame came in 50 ms and polled from then on.
+  The player says what joined slides held back, up to 4,000 characters, at
+  its first pause; that many take 347 ms on the serial line at 115,200
+  baud, which is likely the cause and has not been tried.
+- 2026-12-31: transitions, and pans and zooms, left out by key and by word,
+  tested on the host and, for the key, the word and what is said, on QEMU.
+  Not seen on a Pi 5 yet.
+- 2026-12-31: on a Pi 5 at 3840×2160 both keys do what they say, and what
+  was set carried from a show of fades to one of joined zooms. A fade had
+  its 30 frames in 500 ms again once transitions were back. With pans left
+  out the photographs were read at 3840×2160, in about 0.95 s and not 1.9,
+  and the key pressed twice within a slide had the next one read again each
+  time and still shown within 34 ms of its time. Of the zooms that ran
+  whole after that, the longest gap was 20 ms: none missed.
+  Leaving the joined show after its second round, `hvs` said again that no
+  end of frame came in 50 ms, as what was held back was said.

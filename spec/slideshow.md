@@ -314,11 +314,14 @@ notices, and no byte is written to one that is not the player's.
 | Q, or F11 from the desktop | end | end | end |
 | 1 | captions shown, or left out | | |
 | 2, 3 | slides shorter, longer | | |
+| 4 | transitions as the show says, or every one a cut | | |
+| 5 | pans and zooms, or the fitted photograph, still | | |
 | 7 | the show goes round, or ends after its last slide | | |
 
 The serial line takes the same as words, a line each: `next`, `prev`,
 `pause`, `quit`, `up`, `down`, `left`, `right`, `enter`, `esc`,
-`captions` (the key 1), `shorter` (2), `longer` (3) and `repeat` (7). The menu is Back to Raspberry Pi
+`captions` (the key 1), `shorter` (2), `longer` (3),
+`transitions` (4), `pans` (5) and `repeat` (7). The menu is Back to Raspberry Pi
 OS, which asks the Pi's firmware to boot its other system once and restarts, or, from the desktop, Back to the
 Desktop, which ends the player; Restart; and Power off. Where the driver
 serves no `stack` there is no menu, and Esc ends the player.
@@ -332,7 +335,12 @@ keeps its own time, and so does one shown until a key. A pan or zoom is
 stretched with its slide, so that slides joined stay joined. The slide on
 the screen has its time left reckoned again, and is over at once if it has
 had it, but not before its transition has ended; its pan goes on from where
-it is. Transitions and the captions' delay are as they were. A caption that is up goes at
+it is. Transitions and the captions' delay are as they were. Transitions,
+and pans and zooms, left out stay out until the player ends too, and a
+change to either is seen from the next slide: what is under way goes on as
+it began. What is read ahead of a slide that pans is then given up and read
+again as the other of its two photographs, so that slide may come late if
+the key was pressed near its time. A caption that is up goes at
 once, and comes back at once. What a key did is said on a short line over
 the slide, `Captions off`, at the top of the screen for 2 s, and as
 `PLAYER set: ` on standard output (`toast.l0`). Its two buffers are made

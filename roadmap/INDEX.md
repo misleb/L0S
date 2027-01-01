@@ -56,7 +56,7 @@ move independently, so several can be active at once.
 | [0092](0092-key-releases-not-lost.md) No key release is lost between the keyboard and a program | Desktop | idea | – | 0076 (met) | devices.md, desktop.md, sound.md |
 | [0093](0093-large-zooms-in-turn.md) Large zooms one after another at 4K, and a refused slide that does not end the show | Display | active | 2/3 | 0078 (met), 0074 (met) | display.md, slideshow.md |
 | [0094](0094-network-data-shared.md) Network data stays bytes, in shared memory, from the card to the program | Network | active | 4/9 | – | network.md, syscalls.md, programs.md, testing.md |
-| [0098](0098-settings-while-a-show-plays.md) Settings changed while a show plays | Display | active | 3/8 | 0097 (met) | slideshow.md, programs.md, testing.md |
+| [0098](0098-settings-while-a-show-plays.md) Settings changed while a show plays | Display | active | 4/8 | 0097 (met) | slideshow.md, programs.md, testing.md |
 | [0099](0099-one-show-one-file.md) One show as one file, to give and to take in | Display | idea | – | 0100 | slideshow.md, programs.md, testing.md |
 | [0100](0100-slideshows-screen-drawn.md) The slideshows screen, drawn from each show's cover and title, and scrolled | Display | ready | 0/6 | 0097 (met) | slideshow.md, programs.md, testing.md |
 | [0101](0101-pi5-power-button.md) The Pi 5's power button | Pi 5 | idea | – | – | pi5.md, devices.md, slideshow.md |
@@ -144,8 +144,8 @@ MB/s, where it came at 1.3, and goes back at 1.1; keeping what is sent as
 bytes in `inet` is next.
 [0098](0098-settings-while-a-show-plays.md), settings changed while a show
 plays, is active: what the remote's Menu button sends and how long a
-temperature takes are known, and captions, repeat and the slide time have
-their keys; transitions, and pans and zooms, left out are next.
+temperature takes are known, and captions, the slide time, transitions, pans
+and zooms, and repeat have their keys; shuffle is next.
 [0100](0100-slideshows-screen-drawn.md), the slideshows screen drawn from
 each show's cover and title, is ready: first what a show says of itself.
 Every other goal left is an `idea`, without steps. On the display,
