@@ -33,12 +33,12 @@
 ; scroll: how far down the rows are now, in the show's pixels; the row that
 ; will be the first whole one where they are going, which is top once every
 ; row on the way has a strip; how they are going there; and its frames.
-; Last, the ink with which nothing was left to do for the rows, or -1 once
-; anything of them has changed.
+; Then the ink with which nothing was left to do for the rows, or -1 once
+; anything of them has changed; and what lies over them (over.l0).
 (data Shelves
   (Shelves (s Shelf) (per int) (top int) (places (Map int Known)) (strips (array Strip)) (bare (array Mem)) (more (array Mem))
            (read (Option CoverRead)) (work (Option Work)) (titles Letters) (sent (list StackedFine)) (bad (list int))
-           (at int) (goal int) (glide Glide) (tally Scrolled) (settled int)))
+           (at int) (goal int) (glide Glide) (tally Scrolled) (settled int) (over Over)))
 
 ; A scroll's frames so far: how many were shown, or -1, no scroll; when the
 ; first was and the last, and the longest from one to the next, in
@@ -66,10 +66,13 @@
 (def shelves_ink ((x Shelves)) int
   (match (.strike (.titles x)) ((StrikeGot f) 2) ((StrikeAsked) 0) ((StrikeUnasked) 1) ((StrikeNone) 1)))
 
+; The ink of a strip on the screen whose row has other shows now.
+(def ink_stale () int -2)
+
 ; How good strip a is, for its row: 3, with nothing left to do for it now;
-; 2, its covers in it; 1, its titles alone.
+; 2, its covers in it; 1, its titles alone; 0, the shows there before.
 (def strip_worth ((a Strip) (ink int)) int
-  (if (not (.full a)) 1 (or (eq ink 0) (eq (.ink a) ink)) 3 2))
+  (if (eq (.ink a) (ink_stale)) 0 (not (.full a)) 1 (or (eq ink 0) (eq (.ink a) ink)) 3 2))
 
 ; The best strip there is of row r, or -1: i on, best so far.
 (def strip_of ((x Shelves) (r int) (i int) (best int)) int
@@ -78,16 +81,24 @@
         (strip_of x r (add i 1)
           (if (and (eq (.row a) r) (or (lt best 0) (gt (strip_worth a ink) (strip_worth (array_get (.strips x) best) ink)))) i best)))))
 
+; Whether row r has a strip with its own shows, if only their titles.
+(def row_told ((x Shelves) (r int)) bool
+  (let i (strip_of x r 0 -1) (and (ge i 0) (gt (strip_worth (array_get (.strips x) i) (shelves_ink x)) 0))))
+
+; Whether the strip row r has is on the screen and has its own shows: not
+; so for a moment once they are sorted again.
+(def row_shown ((x Shelves) (r int)) bool (and (row_told x r) (layers_have (.sent x) (strip_id (strip_of x r 0 -1)))))
+
 ; Whether row r has a strip nothing is left to do for.
 (def row_ready ((x Shelves) (r int)) bool
   (let i (strip_of x r 0 -1) (and (ge i 0) (eq (strip_worth (array_get (.strips x) i) (shelves_ink x)) 3))))
 
 ; A strip that may be painted: the player's, and of no row that is wanted,
-; or there being a better one of its row. -1 for none.
+; or there being a better one of its row, or its shows others'. -1 for none.
 (def strip_spare ((x Shelves) (wanted (list int)) (i int)) int
   (if (ge i (array_len (.strips x))) -1
       (let a (array_get (.strips x) i)
-        (if (and (eq (.hold a) 0) (or (not (any_eq (.row a) wanted)) (not (eq (strip_of x (.row a) 0 -1) i)))) i
+        (if (and (eq (.hold a) 0) (or (eq (.ink a) (ink_stale)) (or (not (any_eq (.row a) wanted)) (not (eq (strip_of x (.row a) 0 -1) i))))) i
             (strip_spare x wanted (add i 1))))))
 
 ; What is next to do for the rows: nothing; nothing until something comes,
@@ -113,9 +124,10 @@
               t)))))
 
 ; What the rows need: first each on the screen that has no strip at all is
-; given one; then each wanted, in turn, its covers.
+; given one, and then each that has one of other shows, which can be seen
+; meanwhile; then each wanted, in turn, its covers.
 (def shelves_todo ((x Shelves)) Todo
-  (let (wanted (shelves_wanted x) t (todo_bare x wanted wanted))
+  (let (wanted (shelves_wanted x) t0 (todo_bare x wanted wanted true) t (if (eq t0 (TodoNone)) (todo_bare x wanted wanted false) t0))
     (if (eq t (TodoNone)) (todo_full x wanted wanted) t)))
 
 ; The rows from those on the screen now to those on it where the box is.
@@ -138,11 +150,11 @@
   (if (is_empty rs) (nil int) (any_eq (head rs) others) (rows_without (tail rs) others) (cons (head rs) (rows_without (tail rs) others))))
 
 ; What the first of rows that is on the screen, or on the way, with no
-; strip needs.
-(def todo_bare ((x Shelves) (wanted (list int)) (rows (list int))) Todo
+; strip needs, or, unless any will do, with none of its own shows.
+(def todo_bare ((x Shelves) (wanted (list int)) (rows (list int)) (any bool)) Todo
   (if (is_empty rows) (TodoNone)
       (let r (head rows)
-        (if (or (not (rows_has (shelves_path x) r)) (ge (strip_of x r 0 -1) 0)) (todo_bare x wanted (tail rows))
+        (if (or (not (rows_has (shelves_path x) r)) (if any (ge (strip_of x r 0 -1) 0) (row_told x r))) (todo_bare x wanted (tail rows) any)
             (let i (tile_unknown x (row_first r) (row_end x r))
               (if (ge i 0) (TodoFace i) (todo_paint x wanted r (lt (tile_undone x (row_first r) (row_end x r)) 0))))))))
 
@@ -211,6 +223,26 @@
 (def shelves_still ((x Shelves)) Shelves
   (let at (shelf_at (.s x) (.top x)) (.at (.goal (.glide x (Glide at 0 -1)) (.top x)) at)))
 
+; x with the shows in order now, which was was, and the box on tile, the
+; rows there at once. A row with the same shows keeps its strip, and one on
+; the screen keeps what it has until its own can take its place.
+(def shelves_reordered ((x Shelves) (was (array int)) (now (array int)) (tile int)) Shelves
+  (let (a (.s x (.n (.s x) (array_len now)))
+        b (strips_stale (.work (.read (.places a ((MapEmpty int Known))) ((None CoverRead))) ((None Work))) was now 0))
+    (.settled (shelves_still (shelves_boxed (.tally (.top b 0) (scrolled_none)) tile)) -1)))
+(def strips_stale ((x Shelves) (was (array int)) (now (array int)) (i int)) Shelves
+  (if (ge i (array_len (.strips x))) x
+      (let a (array_get (.strips x) i)
+        (strips_stale
+          (if (or (lt (.row a) 0) (row_same was now (row_first (.row a)) (row_first (add (.row a) 1)))) x
+              (strip_put x i (if (eq (.hold a) 2) (.ink a (ink_stale)) (.row a -1))))
+          was now (add i 1)))))
+
+; Whether tiles i up to end are the same shows in both orders.
+(def row_same ((was (array int)) (now (array int)) (i int) (end int)) bool
+  (if (ge i end) true (eq (order_at was i) (order_at now i)) (row_same was now (add i 1) end) false))
+(def order_at ((order (array int)) (i int)) int (if (ge i (array_len order)) -1 (array_get order i)))
+
 ; What is known of the shows of rows that are wanted, of m's keys.
 (def places_kept ((m (Map int Known)) (keys (list int)) (wanted (list int))) (Map int Known)
   (if (is_empty keys) m
@@ -258,14 +290,25 @@
 ; ----------------------------------------------------------------- on the screen
 
 ; The layers of the screen with the box on tile: the rows that have a
-; strip and the black round them, the box, and the triangles.
+; strip and the black round them, the box and what is on the cover it is
+; on, and the triangles; or, with the bar up, that in place of the box.
 (def shelves_layers ((x Shelves) (tile int)) (list StackedFine)
-  (let (s (.s x) at (.at x) seen (shelf_seen s at))
+  (let (s (.s x) at (.at x) seen (shelf_seen s at) o (.over x) r (shelf_spot s tile at)
+        boxed (if (is_empty (.bar o)) (append (peek_layers x r) (append (gold_layers r) (mark_layers x r))) (nil StackedFine)))
         (append (bare_layers x (shelf_bare s at))
           (append (row_layers x at (.from seen) (.to seen))
-            (append (layers_on (gold_layers (shelf_spot s tile at)) (.h s))
+            (append (layers_on boxed (.h s))
               (append (if (shelf_above (.top x)) (more_layer x false) (nil StackedFine))
-                      (if (shelf_below s (.top x)) (more_layer x true) (nil StackedFine))))))))
+                      (append (if (shelf_below s (.top x)) (more_layer x true) (nil StackedFine)) (.bar o))))))))
+
+; The preview in the cover's place at r, and the heart and the eye on it,
+; those there are.
+(def peek_layers ((x Shelves) (r Rect)) (list StackedFine)
+  (if (lt (.peek (.over x)) 0) (nil StackedFine) (cons (shelf_layer x (peek_id (.peek (.over x))) r) (nil StackedFine))))
+(def mark_layers ((x Shelves) (r Rect)) (list StackedFine)
+  (let (o (.over x) s (.s x))
+    (append (if (eq (.fav o) 0) (nil StackedFine) (cons (shelf_layer x (heart_id (eq (.fav o) 2)) (mark_place s r false)) (nil StackedFine)))
+            (if (.eye o) (cons (shelf_layer x (eye_id) (mark_place s r true)) (nil StackedFine)) (nil StackedFine)))))
 
 ; Those of ls that are on a screen h high, at all.
 (def layers_on ((ls (list StackedFine)) (h int)) (list StackedFine)
@@ -302,25 +345,27 @@
 ; x once the layers ls are asked for: the strips among them the display's,
 ; and those it had and are not leaving it.
 (def shelves_sent ((x Shelves) (ls (list StackedFine)) (i int)) Shelves
-  (if (ge i (array_len (.strips x))) (.settled (.sent x ls) -1)
+  (if (ge i (array_len (.strips x))) (.settled (.sent (.over x (.held (.over x) (over_sent (.held (.over x)) ls))) ls) -1)
       (let a (array_get (.strips x) i)
         (shelves_sent (strip_put x i (.hold a (if (layers_have ls (strip_id i)) 2 (eq (.hold a) 2) 3 (.hold a)))) ls (add i 1)))))
 (def layers_have ((ls (list StackedFine)) (id int)) bool
   (if (is_empty ls) false (eq (.id (.layer (head ls))) id) true (layers_have (tail ls) id)))
 
-; x once the display has given buffer id up, if it is a strip's.
+; x once the display has given buffer id up, if it is of the rows or over
+; them.
 (def shelves_released ((x Shelves) (id int)) Shelves
   (let i (sub id (strip_id 0))
-    (if (or (lt i 0) (ge i (array_len (.strips x)))) x (strip_put x i (.hold (array_get (.strips x) i) 0)))))
+    (if (over_has id) (.over x (.held (.over x) (map_remove (.held (.over x)) id)))
+        (or (lt i 0) (ge i (array_len (.strips x)))) x (strip_put x i (.hold (array_get (.strips x) i) 0)))))
 
 ; x with nothing of it on the screen any more: every strip the player's.
 (def shelves_owned ((x Shelves) (i int)) Shelves
-  (if (ge i (array_len (.strips x))) (.settled (.sent x (nil StackedFine)) -1) (shelves_owned (strip_put x i (.hold (array_get (.strips x) i) 0)) (add i 1))))
+  (if (ge i (array_len (.strips x))) (.settled (.sent (.over x (.held (.over x) ((MapEmpty int bool)))) (nil StackedFine)) -1) (shelves_owned (strip_put x i (.hold (array_get (.strips x) i) 0)) (add i 1))))
 
-; Whether a strip among the layers ls is still leaving the screen, from
-; strip i on: it cannot go back until it has left.
+; Whether a strip among the layers ls, or a buffer over the rows, is still
+; leaving the screen, from strip i on: it cannot go back until it has left.
 (def strips_awaited ((x Shelves) (ls (list StackedFine)) (i int)) bool
-  (if (ge i (array_len (.strips x))) false
+  (if (ge i (array_len (.strips x))) (layers_any ls (over_leaving (map_keys (.held (.over x))) (.sent x)))
       (and (eq (.hold (array_get (.strips x) i)) 3) (layers_have ls (strip_id i))) true
       (strips_awaited x ls (add i 1))))
 
@@ -341,9 +386,10 @@
   (append "scroll: " (append (digits (.n t)) (append " frames in " (append (digits (div (sub (.last t) (.first t)) 1000000))
     (append " ms, the longest gap " (append (digits (div (.gap t) 1000000)) " ms")))))))
 
-; The strips still leaving the screen, and every buffer last asked for.
+; The strips still leaving the screen, and what was over them; and every
+; buffer last asked for.
 (def strips_leaving ((x Shelves) (i int)) (list int)
-  (if (ge i (array_len (.strips x))) (nil int)
+  (if (ge i (array_len (.strips x))) (over_leaving (map_keys (.held (.over x))) (.sent x))
       (let rest (strips_leaving x (add i 1)) (if (eq (.hold (array_get (.strips x) i)) 3) (cons (strip_id i) rest) rest))))
 (def layer_ids ((ls (list StackedFine))) (list int)
   (if (is_empty ls) (nil int) (cons (.id (.layer (head ls))) (layer_ids (tail ls)))))
@@ -351,16 +397,25 @@
 ; ------------------------------------------------------------------ covers
 
 ; A reply of w bytes, b's from i up to j, for the cover r being read, or
-; its file opened, or a failure; root is the bundle's folder. What is wrong
-; with a cover is said, and its place is left plain.
+; its file opened, or a failure: there is more to come, or it is over, got
+; or not.
+(data Took (TookOn CoverRead) (TookOver (r CoverRead) (got (Result Cover (list int)))))
+(def read_took ((t (array int)) (r0 CoverRead) (w int) (b bytes) (i int) (j int)) Took
+  (let r (.out r0 (sub (.out r0) 1))
+    (if (lt w 0) (TookOver r ((Err Cover (list int)) (append "cannot be read: code " (digits w))))
+        (lt (.file r) 0) (TookOn (.file r w))
+        (eq w 0) (TookOver r (cover_of t (bytes_concat (rev (.parts r)))))
+        (gt (add (.n r) (sub j i)) (cover_most)) (TookOver r ((Err Cover (list int)) "is larger than a cover can be"))
+        (TookOn (.n (.parts r (cons (bytes_slice b i j) (.parts r))) (add (.n r) (sub j i)))))))
+
+; The same for a cover of the rows: x then, the file to shut, or -1, and how
+; many replies to it are still to come. What is wrong with a cover is said,
+; and its place is left plain.
 (data CoverStep (CoverStep (x Shelves) (shut int) (late int)))
 (def cover_reply ((x Shelves) (t (array int)) (r0 CoverRead) (w int) (b bytes) (i int) (j int)) CoverStep
-  (let r (.out r0 (sub (.out r0) 1))
-    (if (lt w 0) (cover_over x r ((Err Cover (list int)) (append "cannot be read: code " (digits w))))
-        (lt (.file r) 0) (CoverStep (.read x (Some (.file r w))) -1 0)
-        (eq w 0) (cover_over x r (cover_of t (bytes_concat (rev (.parts r)))))
-        (gt (add (.n r) (sub j i)) (cover_most)) (cover_over x r ((Err Cover (list int)) "is larger than a cover can be"))
-        (CoverStep (.read x (Some (.n (.parts r (cons (bytes_slice b i j) (.parts r))) (add (.n r) (sub j i))))) -1 0))))
+  (match (read_took t r0 w b i j)
+    ((TookOn r) (CoverStep (.read x (Some r)) -1 0))
+    ((TookOver r got) (cover_over x r got))))
 
 ; r over, its cover got or not: its place done, its file to shut, and how
 ; many replies to it are still to come.
@@ -384,18 +439,19 @@
 
 ; The rows of shelf s made, per of their pixels to one of the show's: every
 ; buffer, the black and the triangles painted; or why not, all given back.
-(def shelves_made ((d Display) (s Shelf) (per int) (l Letters)) (Result Shelves (list int))
-  (let (big (shelf_times s per) h (more_h big)
+; There will never be fewer shows than least, so no more black below them.
+(def shelves_made ((d Display) (s Shelf) (per int) (l Letters) (least int)) (Result Shelves (list int))
+  (let (big (shelf_times s per) few (.n big least) h (more_h big)
         sizes (append (strip_sizes big (add (shelf_strips s) 1) 0)
                 (cons (BufSize (bare_id false) (.w big) (max 1 (shelf_strip big 0 0)))
-                  (cons (BufSize (bare_id true) (.w big) (max 1 (sub (.h big) (shelf_strip big (shelf_rows s) (shelf_at big (shelf_last_top s))))))
+                  (cons (BufSize (bare_id true) (.w big) (max 1 (sub (.h big) (shelf_strip few (shelf_rows few) (shelf_at few (shelf_last_top few))))))
                     (cons (BufSize (more_id false) (mul 2 h) h) (cons (BufSize (more_id true) (mul 2 h) h) (nil BufSize)))))))
     (match (bufs_made d sizes (nil Mem))
       ((Err why) ((Err Shelves (list int)) why))
       ((Ok ms)
         (let (n (sub (length ms) 4) rest (drop ms n) black (array_from (take rest 2) (mem_blank)) more (array_from (drop rest 2) (mem_blank)))
           ((Ok Shelves (list int))
-            (Shelves s per 0 ((MapEmpty int Known)) (strips_new (take ms n) n) black more ((None CoverRead)) ((None Work)) l (nil StackedFine) "" 0 0 (Glide 0 0 -1) (scrolled_none) -1)))))))
+            (Shelves s per 0 ((MapEmpty int Known)) (strips_new (take ms n) n) black more ((None CoverRead)) ((None Work)) l (nil StackedFine) "" 0 0 (Glide 0 0 -1) (scrolled_none) -1 (over_none))))))))
 
 ; A buffer to make: its id and its size.
 (data BufSize (BufSize (id int) (w int) (h int)))

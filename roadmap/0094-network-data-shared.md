@@ -318,6 +318,16 @@ page shared with the driver, which may be slower memory to read.
   written at 16.8 and 20.4; over SSH 9.9 to 11.1 onto the card and 11.3
   to 12.5 off it. 575 frames overran, none timing out; every copy was
   identical.
+- 2027-01-01: the slideshow with `uhs` on another Pi 5, its card of 63 GB:
+  SDR50 kept, and no transfer failed. The player's own times, the median,
+  beside those of runs at 3.3 V, whose `fs` and `sdhci` were those of
+  before: 26.2 MB in 1.26 s from 1.92 (6 and 56 photographs), 12.4 MB in
+  0.62 from 0.87 (4 and 74), 9.3 MB in 0.51 from 0.65 (5 and 287), 5.2 MB in
+  0.30 from 0.37 (6 and 490). That is 17 to 21 MB/s where a file is read
+  at 36.7, so the rest is likely the player's, its CRCs and copies; not
+  measured. Restarted with its card at 1.8 V, L0S came up with it at SDR50
+  again, and Raspberry Pi OS to its login. So `pi5/show/inittab` starts
+  `sdhci pi5 uhs` too.
 - 2027-01-02: why frames were lost as the card was written. Bursts of 23
   and 40 frames sent as UDP lost some whenever a program wrote to the
   card, and none while programs copied memory at 3.6 GB/s or wrote to

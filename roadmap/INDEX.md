@@ -58,8 +58,8 @@ move independently, so several can be active at once.
 | [0094](0094-network-data-shared.md) Network data stays bytes, in shared memory, from the card to the program | Network | active | 13/14 | – | network.md, syscalls.md, programs.md, testing.md, storage.md, kernel.md |
 | [0099](0099-one-show-one-file.md) One show as one file, to give and to take in | Display | idea | – | 0100 (met) | slideshow.md, programs.md, testing.md |
 | [0101](0101-pi5-power-button.md) The Pi 5's power button | Pi 5 | idea | – | – | pi5.md, devices.md, slideshow.md |
-| [0103](0103-favorites-and-order.md) Favorites, other orders, and a show played small on the slideshows screen | Display | idea | – | 0100 (met) | slideshow.md, programs.md, testing.md |
 | [0104](0104-sample-show-of-photographs.md) A sample show of photographs, its screen drawn | Display | idea | – | 0100 (met) | slideshow.md, testing.md |
+| [0105](0105-pointer-on-the-slideshows-screen.md) A pointer on the slideshows screen | Display | idea | – | 0103 (met) | slideshow.md, display.md |
 
 ## Ready
 
@@ -206,6 +206,7 @@ graph LR
   0100 --> 0099[0099 one show one file]
   0100 --> 0103[0103 favorites and order]
   0100 --> 0104[0104 sample show of photographs]
+  0103 --> 0105[0105 pointer on the slideshows screen]
   0098 --> 0102[0102 settings menu in a show]
   0073 --> 0083[0083 H.265 decoder]
   0078 --> 0083
@@ -288,6 +289,7 @@ graph LR
 | [0098](0098-settings-while-a-show-plays.md) Settings changed while a show plays | Display | 2027-01-01 |
 | [0100](0100-slideshows-screen-drawn.md) The slideshows screen, drawn from each show's cover and title, and scrolled | Display | 2027-01-01 |
 | [0102](0102-settings-menu-in-a-show.md) A settings menu in a show, and settings that are kept | Display | 2027-01-01 |
+| [0103](0103-favorites-and-order.md) Favorites, other orders, and a show played small on the slideshows screen | Display | 2027-01-01 |
 
 ## Template
 

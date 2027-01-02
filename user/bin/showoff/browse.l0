@@ -5,8 +5,10 @@
 ; when it can be drawn. When it cannot, Esc ends the player. Esc while
 ; that show plays comes back here. Q ends the player from anywhere.
 
-; What the slideshows screen does with a key or a typed word.
-(data Act (ActMove Way) (ActEnter) (ActQuit) (ActMenu) (ActNone))
+; What the slideshows screen does with a key or a typed word. ActFavorite
+; turns the heart of the show the box is on, and ActPreview begins or ends
+; its preview.
+(data Act (ActMove Way) (ActEnter) (ActQuit) (ActMenu) (ActNone) (ActFavorite) (ActPreview))
 
 ; A page buffer: which page it holds, -1 for none; 0 the client's, 1 being
 ; filled, 2 on the screen; and the picture, once read.
@@ -32,11 +34,12 @@
 ; when the one the box is on may be; tried the tile that could not be;
 ; letters what the menu is in, and small what msg is; set what the viewer
 ; has set, for the next show; shelves the rows, where they are drawn here,
-; and then no page is ever read.
+; and then no page is ever read; and front what is done besides them
+; (front.l0).
 (data View
   (View (tile int) (on int) (box int) (slots (array PageSlot)) (load (Option Read)) (stale (list bool))
         (busy int) (need int) (keypid int) (key_at int) (status int) (why (list int)) (intro int) (line_held bool) (kept int) (clip int)
-        (pre (Option Pre)) (rest_at int) (tried int) (letters Letters) (small Letters) (set Settings) (shelves (Option Shelves))))
+        (pre (Option Pre)) (rest_at int) (tried int) (letters Letters) (small Letters) (set Settings) (shelves (Option Shelves)) (front Front)))
 
 ; Whether the player opens the slideshows screen. Empty when it does.
 ; "selected" plays the selected show and says nothing. Any other text is a
@@ -64,7 +67,7 @@
 
 ; The command a slideshows key is. Arrows move. Enter, a remote's OK
 ; (Select) or Play/Pause plays. Esc or a remote's Back opens the menu.
-; Q ends the player.
+; 1 or F turns the heart, 2 or P the preview. Q ends the player.
 (def act_key ((k KeyEvent)) Act
   (let c (.code k)
     (if (not (eq (.value k) 1)) (ActNone)
@@ -75,6 +78,8 @@
         (any_eq c (cons 28 (cons (key_select) (cons (key_playpause) (nil int))))) (ActEnter)
         (eq c 16) (ActQuit)
         (any_eq c (cons 1 (cons (key_back) (nil int)))) (ActMenu)
+        (or (eq c 2) (eq c 33)) (ActFavorite)
+        (or (eq c 3) (eq c 25)) (ActPreview)
         (ActNone))))
 
 ; The command a typed word is, on the slideshows screen.
@@ -85,20 +90,32 @@
     ((CmdEnter) (ActEnter)) ((CmdEsc) (ActMenu)) ((CmdQuit) (ActQuit))
     ((CmdNext) (ActNone)) ((CmdPrev) (ActNone)) ((CmdPause) (ActNone)) ((CmdNone) (ActNone)) ((CmdSet n) (ActNone))))
 
+; What typed line t asks for: one of the two words that are this screen's
+; alone, or a command that a show has too.
+(def act_line ((t (list int))) Act
+  (let w (line_word t) (if (eq w "favorite") (ActFavorite) (eq w "preview") (ActPreview) (act_cmd (cmd_of t)))))
+
 ; v with the box moved, the show played, or the player ended. Once Enter
 ; or quit is chosen, a later key is dropped, so the show is the tile
-; that was boxed then.
+; that was boxed then. With the bar up every key but Q is the bar's, which
+; Up brings from the first row. What moves the box, plays a show or opens
+; the menu ends a preview.
 (def act_done ((e BEnv) (v View) (a Act)) View
-  (if (ge (.status v) 0) v
+  (if (or (ge (.status v) 0) (eq a (ActNone))) v
+      (and (bar_up (.bar (.front v))) (not (eq a (ActQuit)))) (bar_keyed e v a)
       (match a
         ((ActNone) v)
-        ((ActEnter) (.status v 5))
-        ((ActMenu) (.status v (menu_asked)))
+        ((ActEnter) (.status (peek_ended e v) 5))
+        ((ActMenu) (.status (peek_ended e v) (menu_asked)))
+        ((ActFavorite) (if (view_drawn v) (front_favorite e v) v))
+        ((ActPreview) (if (view_drawn v) (front_preview e v) v))
         ((ActQuit) (.why (.status v 0) "quit asked"))
         ((ActMove w)
           (match (.shelves v)
             ((None) (let k (grid_move (.g e) (.tile v) (length (.shows (.cat e))) w) (if (eq k (.tile v)) v (.tile v k))))
-            ((Some x) (let k (shelf_move (.s x) (.tile v) w) (if (or (eq k (.tile v)) (not (shelves_may x k))) v (.tile (.shelves v (Some (shelves_boxed x k))) k)))))))))
+            ((Some x)
+              (if (and (eq w (WayUp)) (eq (shelf_row (.tile v)) 0)) (bar_brought e v)
+                  (let k (shelf_move (.s x) (.tile v) w) (if (or (eq k (.tile v)) (not (shelves_may x k))) v (.tile (peek_ended e (.shelves v (Some (shelves_boxed x k)))) k))))))))))
 
 ; The ids of the four gold strips.
 (def gold_top () int 301)
@@ -196,7 +213,7 @@
         drawn (match (.shelves v) ((Some x) true) ((None) false))
         pages (match (.shelves v) ((Some x) (shelf_rows (.s x))) ((None) (.pages (.g e))))
         each (if drawn "row " "page ")
-        name (show_named (.shows (.cat e)) (.tile v))
+        name (show_on e v (.tile v))
         p (add (if drawn (shelf_row (.tile v)) (.page (grid_spot (.g e) (.tile v)))) 1)
         page (append (digits p) (append " of " (digits pages))))
     (if (eq (.intro v) 0)
@@ -304,7 +321,7 @@
       (if (not (is_empty (.stale v)))
           (let z (if (and (head (.stale v)) (ge w 0)) (fs_close_told (.fsp e) w) 0) (.stale v (tail (.stale v))))
           (match (.load v)
-            ((None) (match (.shelves v) ((None) v) ((Some x) (shelf_reply e v x w b i j))))
+            ((None) (match (.shelves v) ((None) v) ((Some x) (match (.read x) ((None) (peek_reply e v w b i j)) ((Some r) (shelf_reply e v x w b i j))))))
             ((Some r0)
               (let r (.out r0 (sub (.out r0) 1))
                 (if (lt w 0) (.why (.status (read_drop e v r) 1) (append "the page cannot be read: code " (digits w)))
@@ -368,16 +385,17 @@
     ((RecvFailed) 0)
     ((Message from b) (add 1 (keys_drained keys)))))
 
-; A typed line, and another one asked for, unless this line ends the page
+; A typed line, and another one asked for, unless this line ends the page,
+; as Enter does where it is not the bar's,
 ; or one is already outstanding.
 (def view_line ((e BEnv) (v View) (m Message)) View
   (match m
     ((RecvFailed) v)
     ((Message from b)
       (if (ge (.status v) 0) v
-          (let (a (act_cmd (cmd_of (msg_text b)))
+          (let (a (act_line (msg_text b))
                 v1 (.line_held v false))
-            (act_done e (if (or (eq a (ActEnter)) (eq a (ActQuit))) v1 (b_line e v1)) a))))))
+            (act_done e (if (or (and (eq a (ActEnter)) (not (bar_up (.bar (.front v))))) (eq a (ActQuit))) v1 (b_line e v1)) a))))))
 
 ; One message.
 (def view_message ((e BEnv) (v View) (port int) (m Message)) View
@@ -548,7 +566,7 @@
 ; with the message over it if that takes loading_ns.
 (def browse_enter ((e BEnv) (v0 View)) int
   (let (t0 (clock_ns)
-        v1 (view_lettered e (reads_dropped e v0))
+        v1 (front_saved (view_lettered e (reads_dropped e v0)))
         v (if (pre_is v1 (.tile v1)) v1 (pre_dropped v1)))
     (match (match (.pre v) ((Some x) ((Ok Pre (list int)) x)) ((None) (pre_made e v)))
       ((Err why)
@@ -561,9 +579,9 @@
               p (.own (.wait_at (.p x) (if (is_empty over) -1 (add t0 (loading_ns)))) (own_new (.letters v) (.set v))))
           (match (show_begun (.waiting (.page (.e x) under) over) (any_eq "background" (.can e)) p in)
             ((ShowOut s kp line late clip up set letters)
-              (let v2 (view_after (.pre v ((None Pre))) up)
+              (let v2 (front_played (view_after (.pre v ((None Pre))) up) (show_on e v (.tile v)) (if up 0 (sub (clock_ns) t0)))
                 (if (not (eq s 4)) (browse_free e v2 s (nil int))
-                    (let (v3 (.letters (.set (.clip (show_back v2 kp line late) clip) set) letters)
+                    (let (v3 (front_back e (.letters (.set (.clip (show_back v2 kp line late) clip) set) letters))
                           z (if (and up (not (home_ready e v))) (page_bared e under) 0))
                       (browse_back e (if up (.intro v3 1) v3))))))))))))
 
@@ -584,7 +602,7 @@
 ; The show the box is on opened, nothing of it read yet; or why it cannot
 ; be played.
 (def pre_made ((e BEnv) (v View)) (Result Pre (list int))
-  (let id (show_named (.shows (.cat e)) (.tile v))
+  (let id (show_on e v (.tile v))
     (match (bundle_open_id (.dir (.o e)) id)
       ((Err why) ((Err Pre (list int)) why))
       ((Ok b)
@@ -605,9 +623,9 @@
         (.pre (.stale v (owed_opens (.owed p))) ((None Pre)))))))
 
 ; When the show the box is on is to be read ahead, or -1: once it has rested
-; there, unless it is being read, or could not be.
+; there, unless it is being read, or could not be, or is played small.
 (def pre_due ((v View)) int
-  (if (or (not (eq (.box v) (.tile v))) (or (eq (.tried v) (.tile v)) (match (.pre v) ((None) false) ((Some x) true)))) -1 (.rest_at v)))
+  (if (or (or (not (eq (.box v) (.tile v))) (peek_on (.peek (.front v)))) (or (eq (.tried v) (.tile v)) (match (.pre v) ((None) false) ((Some x) true)))) -1 (.rest_at v)))
 
 ; The page is up and there is nothing to do for it: the show the box is on
 ; opened, or more of its first photograph asked for, or a message waited for.
@@ -738,7 +756,7 @@
             ((None) (one_freed (.d e) (page_id 1) (.mem (array_get (.slots v) 1)) held))
             ((Some x) (shelves_freed (.d e) x held)))
         l (match (.msg e) ((None) 0) ((Some m) (one_freed (.d e) (loading_id) m held))))
-    (add a (add b (add c (add d (add f (add g l))))))))
+    (let n (front_freed (.d e) (.front v) held) (add n (add a (add b (add c (add d (add f (add g l))))))))))
 
 ; The rows' buffers the same, of which held are the display's: how many were
 ; kept.
@@ -778,7 +796,7 @@
 ; The player ended from the slideshows screen. The screen is cleared
 ; first. A buffer the display kept is not unmapped. The result is said here.
 (def browse_finish ((e BEnv) (v0 View) (status int) (why (list int))) int
-  (let v1 (pre_dropped (reads_dropped e v0))
+  (let v1 (front_saved (pre_dropped (reads_dropped e v0)))
     (match (view_clear e v1)
       ((Cleared v held)
         (let bad (and (ge (.status v) 1) (not (menu_end (.status v))))
@@ -811,9 +829,10 @@
 ; What is left to do once Enter is taken, before its show is entered: 0
 ; nothing; 1 a message to wait for, as a stack is on its way or a page's
 ; release, which the show would not know; 2 the box to be asked for where
-; it was as Enter came, if its page is read; 3 the rows to come to rest.
+; it was as Enter came, if its page is read; 3 the rows to come to rest, or
+; to show what they were sorted into, so that no show but the one seen plays.
 (def enter_turn ((e BEnv) (v View)) int
-  (if (match (.shelves v) ((None) false) ((Some x) (and (ge (.on v) 0) (shelves_moving x)))) 3
+  (if (match (.shelves v) ((None) false) ((Some x) (and (ge (.on v) 0) (or (shelves_moving x) (not (row_shown x (shelf_row (.tile v)))))))) 3
       (or (gt (.busy v) 0) (not (is_empty (view_leaving v)))) 1
       (and (ge (.on v) 0) (and (not (eq (.box v) (.tile v))) (home_ready e v))) 2
       0))
@@ -824,27 +843,34 @@
 ; Whether what the box is on can be shown now, its page read or its rows
 ; painted; and that asked for.
 (def home_ready ((e BEnv) (v View)) bool
-  (match (.shelves v) ((None) (ge (enter_slot e v) 0)) ((Some x) (and (shelves_whole x) (not (strips_awaited x (shelves_layers x (.tile v)) 0))))))
+  (match (.shelves v) ((None) (ge (enter_slot e v) 0)) ((Some x0) (let x (front_over e v x0) (and (shelves_whole x) (not (strips_awaited x (shelves_layers x (.tile v)) 0)))))))
 (def home_show ((e BEnv) (v View)) View
-  (match (.shelves v) ((None) (box_show e v (enter_slot e v))) ((Some x) (shelf_show e v x (shelves_layers x (.tile v)) (clock_ns)))))
+  (match (.shelves v) ((None) (box_show e v (enter_slot e v))) ((Some x0) (let x (front_over e v x0) (shelf_show e v x (shelves_layers x (.tile v)) (clock_ns))))))
 
-; v with no page or cover being read.
+; v with no page or cover being read, nor a preview.
 (def reads_dropped ((e BEnv) (v0 View)) View
-  (let v (match (.load v0) ((Some r) (read_drop e v0 r)) ((None) v0))
+  (let v (peek_ended e (match (.load v0) ((Some r) (read_drop e v0 r)) ((None) v0)))
     (match (.shelves v) ((None) v) ((Some x) (match (.read x) ((None) v) ((Some r) (cover_drop e v x r)))))))
 
 ; ---------------------------------------------------------------- the rows
 
 ; What the drawn screen should do now, as shelves_next says, a piece of it;
-; or, with nothing to do for the rows, the show the box rests on read. That
-; is given up if a row needs work after all, as when the titles' strike
-; comes.
+; or, before that, of what is over them; or, with nothing to do for the
+; rows, the show the box rests on read, or played small. That is given up if
+; a row needs work after all, as when the titles' strike comes.
 (def shelf_step ((e BEnv) (v0 View) (now int)) View
   (match (.shelves v0)
     ((None) v0)
-    ((Some x0)
-      (if (and (eq (.busy v0) 0) (and (eq (.box v0) (.tile v0)) (shelves_rested x0))) (pre_step e v0 now)
-          (shelf_turn e v0 x0 now)))))
+    ((Some x)
+      (match (front_step e v0 x now)
+        ((Fronted v did) (if did v (shelf_rows_step e v (front_over e v x) now)))))))
+(def shelf_rows_step ((e BEnv) (v View) (x Shelves) (now int)) View
+  (if (and (eq (.busy v) 0) (and (eq (.box v) (.tile v)) (shelves_rested x))) (rest_step e (.shelves v (Some x)) x now)
+      (shelf_turn e v x now)))
+
+; What is done while the rows are at rest.
+(def rest_step ((e BEnv) (v View) (x Shelves) (now int)) View
+  (if (peek_on (.peek (.front v))) (peek_step e v x now) (pre_step e v now)))
 (def shelf_turn ((e BEnv) (v0 View) (x0 Shelves) (now int)) View
       (let (x1 (.titles x0 (letters_now (.titles x0)))
             idle (or (eq (.busy v0) 0) (and (and (eq (.busy v0) 1) (ge (.client e) 0)) (ge (.n (.tally x0)) 0)))
@@ -857,10 +883,11 @@
             x (if done (.tally x2 (scrolled_none)) x2) v (.shelves v0 (Some x))
             ahead (match (.pre v) ((None) false) ((Some p) true)))
         (if (not (is_empty (.bad x))) (.why (.status v 1) (.bad x))
-            (eq todo (TodoNone)) (pre_step e (.shelves v (Some (.settled x (shelves_ink x)))) now)
+            (eq todo (TodoNone)) (let y (.settled x (shelves_ink x)) (rest_step e (.shelves v (Some y)) y now))
             (eq todo (TodoWait)) (view_wait e v now)
             (eq todo (TodoShow)) (shelf_show e v x (shelves_layers x (.tile v)) t)
             ahead (pre_dropped v)
+            (peek_on (.peek (.front v))) (peek_ended e v)
             (shelf_does e v x todo now))))
 
 ; How soon a scroll that is where it was last shown is looked at again.
@@ -876,17 +903,19 @@
     ((TodoWait) v)
     ((TodoShow) v)
     ((TodoDrop) (match (.read x) ((None) v) ((Some r) (cover_drop e v x r))))
-    ((TodoFace i) (.shelves v (Some (place_known x i (face_read e i)))))
+    ((TodoFace i) (match (face_read e (place_on v i)) ((Faced f n) (.shelves (if (lt n 2) v (.front v (.many (.front v) (map_put (.many (.front v)) (place_on v i) true)))) (Some (place_known x i f))))))
     ((TodoRead i) (cover_step e v x i now))
     ((TodoPaint i r full) (.shelves v (Some (work_begun x i r full))))
     ((TodoPiece) (match (.work x) ((None) v) ((Some w) (.shelves v (Some (work_step x (.d e) w))))))))
 
-; What tile's show is known by, its manifest read; or the catalog's word.
-(def face_read ((e BEnv) (tile int)) Face
-  (let (listed (array_get (.faces (.cat e)) tile) id (show_named (.shows (.cat e)) tile))
+; What the catalog's show i is known by, its manifest read, and how many of
+; its slides have a small picture; or the catalog's word, and none.
+(data Faced (Faced (face Face) (smalls int)))
+(def face_read ((e BEnv) (i int)) Faced
+  (let (listed (array_get (.faces (.cat e)) i) id (show_named (.shows (.cat e)) i))
     (match (if (bundle_id_ok id) (show_json (.dir (.o e)) id) ((Err Json (list int)) "no such ID"))
-      ((Err why) (let z (told (cons "no manifest for " (cons id (cons ": " (cons why (nil (list int))))))) listed))
-      ((Ok show) (face_of show listed)))))
+      ((Err why) (let z (told (cons "no manifest for " (cons id (cons ": " (cons why (nil (list int))))))) (Faced listed 0)))
+      ((Ok show) (Faced (face_of show listed) (length (smalls_of show)))))))
 
 ; The cover of tile opened, or more of the one being read asked for, or a
 ; message waited for.
@@ -924,7 +953,9 @@
 ; each is told of only two frames after it is asked for.
 (def shelf_show ((e BEnv) (v View) (x Shelves) (ls (list StackedFine)) (t int)) View
   (match (box_ask e ls)
-    ((Err why) (.why (.status v 1) (append "the display refused the rows: " why)))
+    ((Err why)
+      (if (eq (.over x) (.held (over_none) (.held (.over x)))) (.why (.status v 1) (append "the display refused the rows: " why))
+          (front_plain e v why)))
     ((Ok ticket)
       (let (moved (not (eq (.box v) (.tile v)))
             rest (if moved (add (clock_ns) (rest_ns)) (.rest_at v))
@@ -954,7 +985,7 @@
   (let (v (view_lettered e v0)
         t0 (if (eq (.keypid v) (no_keyboard)) (max (.key_at v) (add now 1000000)) (add now 60000000000))
         due (pre_due v)
-        t1 (if (lt due 0) t0 (min t0 (max due (add now 1000000))))
+        t1 (front_wait v (if (lt due 0) t0 (min t0 (max due (add now 1000000)))) now)
         t (match (.shelves v) ((None) t1) ((Some x) (if (and (lt (.busy v) 2) (shelves_moving x)) (min t1 (add now (glide_look_ns))) (eq (shelves_ink x) 2) t1 (min t1 (add now (titles_ns)))))))
     (if (not (eq (alarm_at (.alarm e) t) 0)) (.why (.status v 1) "no alarm could be set")
         (match (port_receive_set)
@@ -1002,7 +1033,7 @@
             (match (two_given d (pages_for (packed_bytes sw sh)) sw sh (gold_left) (gold_right) true)
               ((TwoMiss why3 kept) (let z (add kept (pair_back d (gold_top) (gold_bottom) bars)) (failed_start (append "the gold box refused: " why3))))
               ((TwoGot sides)
-                (match (if (not drawn) (rows_or_pages d cat yuv) (rows_given d s (letters_bold (.letters o))))
+                (match (if (not drawn) (rows_or_pages d cat yuv) (rows_given d s (letters_bold (.letters o)) (shows_fewest cat)))
                   ((Err why4)
                     (let (z (pair_back d (gold_top) (gold_bottom) bars) z2 (pair_back d (gold_left) (gold_right) sides))
                       (failed_start why4)))
@@ -1012,9 +1043,10 @@
 ; that are none.
 (data Under (Under (pages (array Mem)) (shelves (Option Shelves))))
 
-; Either made, or why not, with what was made given back.
-(def rows_given ((d Display) (s Shelf) (l Letters)) (Result Under (list int))
-  (match (shelves_made d s (display_scale d) l)
+; Either made, or why not, with what was made given back; least is the
+; fewest shows the rows will ever have.
+(def rows_given ((d Display) (s Shelf) (l Letters) (least int)) (Result Under (list int))
+  (match (shelves_made d s (display_scale d) l least)
     ((Err why) ((Err Under (list int)) why))
     ((Ok x) ((Ok Under (list int)) (Under (array_new 2 (mem_blank)) (Some x))))))
 (def rows_or_pages ((d Display) (cat Catalog) (yuv bool)) (Result Under (list int))
@@ -1042,10 +1074,13 @@
         small (letters_small (.letters o))
         e (BEnv d note keys line alarm rd fsp con o cat raw g yuv client can (crc32_table) bars sides slides (loading_made d small))
         set (b_set e)
-        tile (show_at (.shows cat) (.selected cat) 0)
+        drawn (match shelves ((None) false) ((Some x) true))
+        front (front_start cat (.history o) drawn (.start o))
+        sel (show_at (.shows cat) (.selected cat) 0)
+        tile (if drawn (order_place (.order front) sel 0) sel)
         v0 (View tile -1 -1
                 (array_set (array_set (array_new 2 (slot_new (array_get pages 0))) 0 (slot_new (array_get pages 0))) 1 (slot_new (array_get pages 1)))
-                ((None Read)) (nil bool) 0 0 (if (lt kp 0) (no_keyboard) kp) 0 -1 "" 0 false 0 0 ((None Pre)) 0 -1 (.letters o) small (.set o) (match shelves ((None) shelves) ((Some x) (Some (shelves_still (shelves_boxed x tile))))))
+                ((None Read)) (nil bool) 0 0 (if (lt kp 0) (no_keyboard) kp) 0 -1 "" 0 false 0 0 ((None Pre)) 0 -1 (.letters o) small (.set o) (match shelves ((None) shelves) ((Some x) (Some (shelves_reordered x (array_new 0 0) (.order front) tile)))) front)
         v (act_done e (b_line e (view_lettered e v0)) (browse_first o)))
     (if (not (is_empty set)) (let z (buffers_freed e v (nil int)) (failed_start set))
         (eq fsp 0) (let z (buffers_freed e v (nil int)) (failed_start (append "no file server for " (.dir o))))
@@ -1054,7 +1089,8 @@
 ; The page put back, or the screen cleared when none is ready yet.
 (def browse_restore ((e BEnv) (v View)) View
   (if (home_ready e v) (home_show e v)
-      (let why (display_layers (.d e) (nil Placed)) v)))
+      (let why (display_layers (.d e) (nil Placed))
+        (match (.shelves v) ((None) v) ((Some x) (.shelves v (Some (shelves_sent x (nil StackedFine) 0))))))))
 
 ; The page and gold already on the screen, so the menu can sit over them
 ; and the display does not release them. Empty when no page is up.
