@@ -289,7 +289,10 @@ Things to try:
   messages run on CPU 0, the kernel's, beside its calls, and a process
   that computes on one of the others. %CPU is its share of one CPU over
   the quarter second `ps` watches, or over its life if it started
-  meanwhile; the shell's own is over its life. SERVES is the names its
+  meanwhile; the shell's own is over its life. Each process's is measured
+  between the kernel's own two readings of it, so `ps` being held up
+  between processes does not change it; a run in progress is counted once
+  it ends, within its 10 ms slice, so a share can be about 4 points off. SERVES is the names its
   ports are registered as, `-` for none. Ports are numbered as the
   drivers make them, which on four CPUs differs from boot to boot. A
   process waiting on a set of ports, as `usb-hid` waits on its own, its
