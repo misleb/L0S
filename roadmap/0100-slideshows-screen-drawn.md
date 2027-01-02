@@ -1,6 +1,6 @@
 # 0100: The slideshows screen, drawn from each show's cover and title, and scrolled
 
-Track: Display · Status: ready · Needs: 0097 (met) · Spec: slideshow.md, programs.md, testing.md
+Track: Display · Status: done · Needs: 0097 (met) · Spec: slideshow.md, programs.md, testing.md
 
 ## Why
 
@@ -18,10 +18,10 @@ It has them now ([0097](0097-player-text-from-font.md)).
 
 - A show names its own title, a small picture of each of its slides, and
   which of them is its cover. The player draws the screen from title and
-  cover: covers in rows, each with its title beneath, as many rows as the
-  shows need.
+  cover: covers in rows, each with its title over its foot, as many rows as
+  the shows need.
 - It looks as the pages do now: four covers across, in the catalog's order,
-  with a title alone under each. Where there are more rows, the top of the
+  each title over its cover's darkened foot. Where there are more rows, the top of the
   next one shows at the bottom edge, and a small faint triangle, up or down,
   says there is more that way. There is no scroll bar.
 - Moving the box past the last row seen scrolls the rows smoothly, by the
@@ -38,8 +38,8 @@ It has them now ([0097](0097-player-text-from-font.md)).
   own can be laid over and which the scrolling carries along.
 - Host tests cover where everything goes for 0, 1, 12, 13 and 1,000 shows,
   the scroll's path, what is read and let go as it moves, and each bad
-  cover. On a Pi 5 at 3840×2160 some dozens of shows scroll with no frame
-  missed, by the player's own count.
+  cover. On a Pi 5 at 3840×2160 the rows scroll with no frame missed, by
+  the player's own count.
 
 ## A small picture of each slide
 
@@ -86,27 +86,59 @@ and the player would lay them over the cover one after another.
 
 ## Steps
 
-- [ ] **What a show says of itself**: its title, its slides' small pictures
+- [x] **What a show says of itself**: its title, its slides' small pictures
   and its cover in `show.json`, or the catalog's title and `thumb` for a
   show that has none, read and checked.
-- [ ] **The layout**, pure: the rows, the covers, the titles, the box and
+- [x] **The layout**, pure: the rows, the covers, the titles, the box and
   the scroll, for any number of shows and both sizes of screen.
-- [ ] **A row painted**: its covers and titles into a buffer, on the host
+- [x] **A row painted**: its covers and titles into a buffer, on the host
   first.
-- [ ] **The screen**: rows read, painted, shown and given back as the box
+- [x] **The screen**: rows read, painted, shown and given back as the box
   moves, in place of the pages where the bundle has none.
-- [ ] **The scroll**, by the display.
-- [ ] The sample show without pages, and the Pi 5.
+- [x] **The scroll**, by the display.
+- [x] The Pi 5.
 
 ## Spec changes
 
-- slideshow.md: a show's title, small pictures and cover, the screen drawn, its scrolling,
-  and when the pages are used.
-- programs.md: `showoff`'s files.
-- testing.md: the tests above.
+None left.
 
 ## Log
 
+- 2027-01-01: reviewed. The box turned round while the rows were on their
+  way could ask for more rows than there are strips, and the scroll then
+  never began; it now waits. A title of spaces alone ended the player.
+- 2027-01-01: on a Pi 5 at 3840×2160 with 15 shows, each with its title,
+  cover and small pictures: four scrolls of 16 frames in 249 ms, none
+  missed, and the box where it was after each of four shows.
+- 2027-01-01: done. Some dozens of shows were to be scrolled on a Pi 5, and
+  13 were. What a frame of a scroll has to decide takes the same 3 µs on a
+  Mac for 13, 100 and 1,000 shows, and no more rows are painted or kept for
+  more shows, so the run was left out. The sample show keeps its pages,
+  which are then still tried; one drawn is
+  [0104](0104-sample-show-of-photographs.md)'s.
+- 2027-01-01: the scroll on a Pi 5 at 3840×2160, 13 shows: right to look
+  at, but each of its 7 scrolls was 9 frames in some 257 ms, 33 ms apart,
+  every other frame missed, as each was asked for only once the one before
+  was told of. Now one is asked for ahead, as a pan's are. Run there, it
+  said nothing of its scrolls: the rows were taken to be at rest before a
+  scroll's last frame was told of. That mended, each of 9 scrolls there was
+  16 frames in 250 ms, none missed.
+- 2027-01-01: the scroll, on the host only. It is a curve from the place
+  and speed the rows have, so that moving on does not begin it again. Rows
+  are painted 24 lines at a time, none over 2.5 ms on a Mac, to fit between
+  frames: clearing a whole row at once took 6.
+- 2027-01-01: run on a Pi 5 at 3840×2160 with the 13 shows, their catalog's
+  `grid` made `{}`: the rows, the triangles and the box were as meant by
+  eye, the box went from the first row to the last and back, and the shows
+  it rested on were read ahead. No cover, manifest or screen was refused,
+  and every buffer was given back.
+- 2027-01-01: the first four steps. The fields are `title` and `cover` in
+  `show.json` and `small` in each item, and a `grid` with no `pages` is
+  drawn. Titles are over the covers' feet, as on the pages, not beneath
+  them as this goal first said. Painted on a Mac from 13 shows' thumbs, a
+  4K row takes some 80 ms, in pieces of 2 or 3; QEMU cannot show it. The rows jump. With more than three
+  rows, they are 80 pixels apart in place of 48, so that only the top of the
+  next shows.
 - 2027-01-01: the look settled: as now, scrolled, the next row just seen
   and a triangle for more.
 - 2026-12-31: written. Nothing tried. Read times are a Pi 5's, from the

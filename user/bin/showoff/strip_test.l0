@@ -1,0 +1,157 @@
+; strip_test.l0 -- a row of the slideshows screen painted on an array: how
+; a cover fills its place, what a title does to it, and each bad cover.
+
+; A packed picture's file, w by h, its pixels px, one of its bytes changed
+; by what is not 0: the last of the header's size, or of the pixels.
+(def packed_file ((w int) (h int) (px (list int)) (crc int)) bytes
+  (let (b (bytes_from_list px) sum (add (crc32 b 0 (bytes_len b)) crc)
+        head (append "GL0WRAW1" (words_le (cons 48 (cons w (cons h (cons (mul w 4) (cons 1 (cons 1 (cons (mul (mul w h) 4) (cons sum (cons sum (nil int))))))))))))
+        hb (bytes_from_list head))
+    (bytes_concat (cons hb (cons (bytes_from_list (u32_le (crc32 hb 0 44))) (cons b (nil bytes)))))))
+(def words_le ((ws (list int))) (list int) (if (is_empty ws) "" (append (u32_le (head ws)) (words_le (tail ws)))))
+
+; An NV12 picture's file, w by h, all of one luma and one pair of chroma.
+(def planar_file ((w int) (h int) (y int) (u int) (v int)) bytes
+  (let (a (bytes_from_list (array_to_list (array_new (mul w h) y)))
+        c (bytes_from_list (repeated (cons u (cons v (nil int))) (div (mul w h) 4) (nil int)))
+        an (bytes_len a) cn (bytes_len c)
+        head (append "GL0WRAW2" (words_le (append (cons 96 (cons w (cons h (cons 1 (cons 1 (cons 709 (cons 1 (cons 1 (cons 1 (nil int))))))))))
+               (append (cons 96 (cons w (cons h (cons w (cons an (cons (crc32 a 0 an) (nil int)))))))
+                       (cons (add 96 an) (cons (div w 2) (cons (div h 2) (cons w (cons cn (cons (crc32 c 0 cn) (nil int)))))))))))
+        hb (bytes_from_list head))
+    (bytes_concat (cons hb (cons (bytes_from_list (u32_le (crc32 hb 0 92))) (cons a (cons c (nil bytes))))))))
+
+; What cover_of says of b: its size, or why not.
+(def cover_said ((b bytes)) (list int)
+  (match (cover_of (crc32_table) b) ((Err why) why) ((Ok c) (picture_size (.pic c)))))
+
+; Four pixels' bytes: blue, green, red, white.
+(def four_px () (list int) (append (cons 255 (cons 0 (cons 0 (cons 255 (cons 0 (cons 255 (cons 0 (cons 255 (nil int)))))))))
+                                   (cons 0 (cons 0 (cons 255 (cons 255 (cons 255 (cons 255 (cons 255 (cons 255 (nil int)))))))))))
+
+; A cover is taken in either form, and refused for a wrong CRC, an end cut
+; short, a byte too many, no header, or a size past a cover's.
+(def test_covers () int
+  (let good (packed_file 2 2 (four_px) 0)
+    (add (add (check_str "packed" (cover_said good) "2x2") (check_str "NV12" (cover_said (planar_file 4 2 90 128 128)) "4x2"))
+         (add (add (check_str "CRC" (cover_said (packed_file 2 2 (four_px) 1)) "the first plane's CRC is wrong")
+                   (check_str "short" (cover_said (bytes_slice good 0 60)) "the file's length is not its picture's"))
+              (add (add (check_str "long" (cover_said (bytes_concat (cons good (cons good (nil bytes))))) "the file's length is not its picture's")
+                        (check_str "no header" (cover_said (bytes_slice good 0 20)) "the file ends within its header"))
+                   (check_str "large" (cover_said (packed_file 769 1 (array_to_list (array_new 3076 0)) 0)) "769x1 is larger than 768x432"))))))
+
+; A fit in numbers.
+(def fit_said ((f Fit)) (list int)
+  (unwords (numbers_words (cons (.x f) (cons (.y f) (cons (.w f) (cons (.h f) (cons (.sx f) (cons (.sy f) (cons (.sw f) (cons (.sh f) (nil int))))))))))))
+
+; In a place of 384 by 216: one of its shape as it is; 3 to 2 and square
+; fill it, cut above and more below; a wide one is cut at its sides; and a
+; tall one is whole, in the middle.
+(def test_fit () int
+  (add (add (check_str "16:9" (fit_said (fit_of 768 432 384 216)) "0 0 384 216 0 0 768 432")
+            (check_str "3:2" (fit_said (fit_of 648 432 384 216)) "0 0 384 216 0 10 648 364"))
+       (add (check_str "square" (fit_said (fit_of 432 432 384 216)) "0 0 384 216 0 28 432 243")
+            (add (check_str "wide" (fit_said (fit_of 768 256 384 216)) "0 0 384 216 156 0 455 256")
+                 (check_str "tall" (fit_said (fit_of 288 432 384 216)) "120 0 144 216 0 0 288 432")))))
+
+; No picture's fit reads outside it or paints outside its place.
+(def fit_bad ((w int) (h int)) int
+  (let f (fit_of w h 384 216)
+    (if (and (and (and (ge (.x f) 0) (ge (.y f) 0)) (and (le (add (.x f) (.w f)) 384) (le (add (.y f) (.h f)) 216)))
+             (and (and (ge (.sx f) 0) (ge (.sy f) 0)) (and (le (add (.sx f) (.sw f)) w) (le (add (.sy f) (.sh f)) h)))) 0 1)))
+(def fits_bad ((i int) (seed int)) int
+  (if (eq i 0) 0 (let (a (rand_next seed) b (rand_next a)) (add (fit_bad (add 1 (rand_below a 768)) (add 1 (rand_below b 432))) (fits_bad (sub i 1) b)))))
+(def test_fits_inside () int
+  (add (check_int "any" (fits_bad 500 7) 0) (check_int "thin" (add (fit_bad 1 432) (fit_bad 768 1)) 0)))
+
+; A cover of a place's own size is read pixel for pixel; half as large, two
+; pixels are mixed between; and the last pixel is never read past.
+(def mid_said ((m Mid)) (list int) (unwords (numbers_words (cons (.a m) (cons (.b m) (cons (.f m) (nil int)))))))
+(def test_mid () int
+  (add (add (check_str "same" (mid_said (mid_of 5 10 0 10 9)) "5 6 0") (check_str "first" (mid_said (mid_of 0 20 0 10 9)) "0 1 0"))
+       (add (check_str "doubled" (mid_said (mid_of 2 20 0 10 9)) "0 1 192")
+            (add (check_str "halved" (mid_said (mid_of 1 5 0 10 9)) "2 3 128") (check_str "last" (mid_said (mid_of 19 20 0 10 9)) "9 9 64")))))
+
+; The band leaves the top two fifths alone, and a quarter at the foot.
+(def test_band () int
+  (add (check_int "top" (band_keep 86 216) 256) (add (check_int "foot" (band_keep 216 216) 64) (check_int "between" (band_keep 151 216) 161))))
+
+; Colors of a cover: its own pixels, and NV12's by BT.709.
+(def color_of ((b bytes) (x int) (y int)) (list int)
+  (match (cover_of (crc32_table) b) ((Err why) why) ((Ok c) (hex_digits (cover_at c (Mid x x 0) (Mid y y 0) 256) 6))))
+(def test_colors () int
+  (add (add (check_str "blue" (color_of (packed_file 2 2 (four_px) 0) 0 0) "0000ff") (check_str "red" (color_of (packed_file 2 2 (four_px) 0) 0 1) "ff0000"))
+       (add (check_str "gray" (color_of (planar_file 4 2 90 128 128) 3 1) "5a5a5a") (check_str "toward red" (color_of (planar_file 4 2 90 128 168) 0 0) "99475a"))))
+
+; ------------------------------------------------------------------ titles
+
+; Print with no strike, a dot a pixel: every character is 6 wide.
+(def plain_print () Print (Print 0 ((None UiFace)) "" 1))
+(def lines_said ((t (list int)) (w int)) (list int) (join_with "|" (title_lines (plain_print) t w)))
+
+; One line if it fits; else two, as even as can be; what fits neither way
+; is cut, with dots and no mark before them; a long word too.
+(def test_title_lines () int
+  (add (add (check_str "one" (lines_said "Pan Test" 60) "Pan Test") (add (check_str "none" (lines_said "" 60) "") (check_str "spaces alone" (lines_said "                    " 60) "...")))
+       (add (add (check_str "even" (lines_said "2017.06 Sequoia NP Close-ups" 120) "2017.06 Sequoia|NP Close-ups")
+                 (check_str "cut" (lines_said "one two three four five six seven" 60) "one two|three f..."))
+            (add (check_str "a long word" (lines_said "Megalithicthoughts" 60) "Megalit...")
+                 (check_str "a long first" (lines_said "Megalithicthoughts, now" 60) "Megalit...|now")))))
+
+; Nothing is wider than it may be, whatever the title and the width, down
+; to the dots.
+(def wides ((i int) (seed int)) int
+  (if (eq i 0) 0
+      (let (a (rand_next seed) b (rand_next a) w (add 18 (rand_below b 200)))
+        (add (wide_lines (title_lines (plain_print) (title_ended (words_any a 30 (nil int))) w) w) (wides (sub i 1) b)))))
+(def words_any ((seed int) (n int) (acc (list int))) (list int)
+  (if (eq n 0) acc (let a (rand_next seed) (words_any a (sub n 1) (cons (if (eq (rand_below a 5) 0) 32 (add 97 (rand_below a 26))) acc)))))
+(def wide_lines ((ls (list (list int))) (w int)) int
+  (if (is_empty ls) 0 (add (if (gt (print_w (plain_print) (head ls)) w) 1 0) (wide_lines (tail ls) w))))
+(def test_titles_fit () int (check_int "too wide" (wides 300 11) 0))
+
+; ------------------------------------------------------------------ strips
+
+; All of a strip of cards painted, on a shelf at 1080p.
+(def painted ((cards (list Card)) (k int) (c Canvas)) Canvas
+  (let s (shelf_of 1920 1080 4)
+    (if (ge k (strip_pieces s (length cards))) c (painted cards (add k 1) (strip_piece c s (Print 0 ((None UiFace)) "" 3) cards k)))))
+(def strip_new () Canvas (canvas_new 1920 264 16711935))
+(def px_said ((c Canvas) (x int) (y int)) (list int) (hex_digits (canvas_pixel c x y) 6))
+
+; A plain place and one with a cover, each at its place; the rest black,
+; whatever was there before.
+(def test_strip () int
+  (match (cover_of (crc32_table) (planar_file 4 2 200 128 128))
+    ((Err why) (fail_because "cover" why))
+    ((Ok v)
+      (let c (painted (cons (Card "" ((None Cover))) (cons (Card "" (Some v)) (nil Card))) 0 (strip_new))
+        (add (add (check_str "plain" (px_said c 120 24) "26262a") (check_str "its end" (px_said c 503 239) "26262a"))
+             (add (add (check_str "cover" (px_said c 552 24) "c8c8c8") (check_str "its foot" (px_said c 935 239) "c8c8c8"))
+                  (add (add (check_str "left" (px_said c 119 24) "000000") (check_str "above" (px_said c 120 23) "000000"))
+                       (add (check_str "no third" (px_said c 1000 100) "000000") (check_str "corner" (px_said c 1919 263) "000000")))))))))
+
+; A title darkens the foot of its place and is white there, over a cover or
+; none; and every pixel of it is in its place.
+(def whites ((c Canvas) (x int) (y int) (x1 int) (y1 int) (x0 int)) int
+  (if (ge y y1) 0 (ge x x1) (whites c x0 (add y 1) x1 y1 x0)
+      (add (if (eq (canvas_pixel c x y) 16777215) 1 0) (whites c (add x 1) y x1 y1 x0))))
+(def test_strip_title () int
+  (let c (painted (cons (Card "Hi" ((None Cover))) (nil Card)) 0 (strip_new))
+    (add (check_str "foot" (px_said c 121 239) "09090a")
+         (add (check_bool "white" (gt (whites c 120 24 504 240 120) 100) true)
+              (check_int "only there" (sub (whites c 0 0 1920 264 0) (whites c 120 24 504 240 120)) 0)))))
+
+; A strip is painted in as many pieces as it says: thirteen clear it, and
+; nine are each cover's rows and one its title.
+(def test_pieces () int
+  (let s (shelf_of 1920 1080 13) (add (check_int "four" (strip_pieces s 4) 53) (check_int "one" (strip_pieces s 1) 23))))
+
+; The triangles, a row of text a row of pixels.
+(def art ((c Canvas) (i int)) (list int)
+  (if (ge i (mul (canvas_w c) (canvas_h c))) ""
+      (append (if (and (gt i 0) (eq (mod i (canvas_w c)) 0)) "/" "")
+              (append (if (eq (canvas_pixel c (mod i (canvas_w c)) (div i (canvas_w c))) 0) "." "#") (art c (add i 1))))))
+(def test_triangles () int
+  (add (check_str "up" (art (more_painted (canvas_new 6 3 1) 3 false 0) 0) "..##../.####./######")
+       (check_str "down" (art (more_painted (canvas_new 6 3 1) 3 true 0) 0) "######/.####./..##..")))

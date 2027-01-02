@@ -27,6 +27,7 @@ assets/xx/DIGEST.hvr        that clip's record
 ```
 
 [format/showbundle.l0](../user/lib/format/showbundle.l0),
+[format/showface.l0](../user/lib/format/showface.l0),
 [format/showclip.l0](../user/lib/format/showclip.l0) and
 [format/showextras.l0](../user/lib/format/showextras.l0) read the JSON,
 with the program's `files.l0` opening the files. A field not named here is
@@ -47,10 +48,10 @@ the image are.
 | `format`, `version` | `"showoff-catalog"`, 1 |
 | `screen` | `width` and `height`, the pixels every image is fitted to; the display's mode must be the same |
 | `selected` | the ID of the show that plays unless another is chosen |
-| `shows` | at most 1,000 of `{"id": ID, "show": PATH}`; the one played must be there once, by its own path |
-| `grid` | optional, the slideshows screen: `columns` and `rows` (1 to 32), `x`, `y`, `width` and `height` of the first tile, `stepX` and `stepY` from one to the next, and `pages`, the assets drawn behind them, one for each `columns * rows` shows |
+| `shows` | at most 1,000 of `{"id": ID, "show": PATH}`; the one played must be there once, by its own path. Each may have a `title`, and a `thumb`, an asset, for a show whose manifest has no title or cover ([below](#a-shows-title-and-cover)) |
+| `grid` | optional, the slideshows screen. `{}`, or any object without `pages`: the player draws it. With `pages`, it is those pictures: `columns` and `rows` (1 to 32), `x`, `y`, `width` and `height` of the first tile, `stepX` and `stepY` from one to the next, and `pages`, the assets drawn behind them, one for each `columns * rows` shows |
 
-A grid's tiles must have 8 clear pixels round each, for the box that marks
+With pages, a grid's tiles must have 8 clear pixels round each, for the box that marks
 one. A grid that is wrong here is said, and the selected show plays; a
 page's image that cannot be read ends the player.
 
@@ -61,6 +62,8 @@ page's image that cannot be read ends the player.
 | `format`, `version`, `id` | `"showoff-show"`, 1, the ID the catalog has |
 | `background` | `"#RRGGBB"`, the color round a photograph smaller than the screen |
 | `loop` | `true` or `false` |
+| `title` | optional, what the show is called on the slideshows screen |
+| `cover` | optional, which slide's `small` is its cover there, by its place in `items` from 0; the first's without it, or if there is no such slide |
 | `defaultDurationMs` | how long a slide without its own time is shown |
 | `transition` | how each slide comes unless it says |
 | `captionDelayMs` | how long into a slide its caption appears, and not before its transition has ended; 180 without it, and no captions at all if it is no such number. A slide that ends sooner shows none |
@@ -72,6 +75,7 @@ and each item:
 |---|---|
 | `image` | the asset of its photograph |
 | `durationMs` | how long it is shown; 0, until a key |
+| `small` | optional, the asset of a small picture of the slide, at most 768 by 432 |
 | `transition` | `{"kind": "cut"}`; `{"kind": "fade", "durationMs": MS}`; or `{"kind": "push", "durationMs": MS, "direction": D, "easing": "smooth"}`, D `left`, `right`, `up` or `down`; MS at most 10,000 |
 | `caption` | `{"image": ASSET, "x": X, "y": Y}`: an image with its text drawn in it, and where on the screen its top left goes, off the edge if it says so |
 | `panSource` | `{"image": ASSET, "from": VIEW, "to": VIEW, "durationMs": MS, "easing": E}`: a larger photograph, and the part of it on the screen as the slide begins and once MS have gone, a VIEW being `x`, `y`, `width` and `height` in its pixels with at most two decimals. Views the size of the screen pan; others zoom. E is `linear`, the view's edges going evenly, or `steady`, its size changing by the same ratio each frame |
@@ -216,10 +220,15 @@ a zoom:
   its slide, a `to` that is the next one's `from` in the picture, and the
   same ratio between the two, and it goes in as one. A player from before
   `steady` shows each such slide still.
-- **A grid's pages** are pictures of the screen's size with every tile
+- **The slideshows screen** is the player's to draw: give the catalog
+  `"grid": {}`, each show a `title`, and each slide a `small`
+  ([A show's title and cover](#a-shows-title-and-cover)). Leave `grid` out
+  for a show that plays at once.
+- **A grid's pages**, for a screen drawn elsewhere, are pictures of the screen's size with every tile
   drawn, and any title: the player adds only the gold box. Tiles go in the
   order of `shows`, row by row, and there are exactly as many pages as they
-  need. Leave `grid` out for a show that plays at once.
+  need. A player from before the screen was drawn here needs them: without
+  `pages` it says the grid is wrong, and plays the selected show.
 - **Clips** need a record that agrees with the stream frame by frame, so it
   cannot be written by hand. `SETTINGS` in
   [make.py](../tools/hevc-testdata/make.py) are x265's for a stream the
@@ -227,6 +236,52 @@ a zoom:
   [facts.py](../tools/hevc-testdata/facts.py) make the record from one.
   They are the test clips' tools, and need `x265` and `ffmpeg`. Without
   them, leave `clip` out: the video is its still picture.
+
+### A show's title and cover
+
+Four fields, all optional, say what a show is on the slideshows screen that
+the player draws. In `catalog.json`:
+
+```
+"grid": {},
+"shows": [
+  {"id": "coast", "show": "shows/coast/show.json", "title": "The coast",
+   "thumb": "assets/3f/3f....raw"}
+]
+```
+
+and in the show's own `show.json`:
+
+```
+"title": "The coast",
+"cover": 2,
+"items": [
+  {"image": "assets/a1/a1....raw", "durationMs": 5000,
+   "small": "assets/b2/b2....raw"},
+  ...
+]
+```
+
+| Field | Without it, or wrong |
+|---|---|
+| `title` in `show.json` | the catalog's `title`, and without that the show's ID |
+| `small` | if it is the cover's, the catalog's `thumb`, and without that a plain dark place with the title on it |
+| `cover` | the first slide's `small` |
+| `title` and `thumb` in `catalog.json` | as above: they are for a show whose manifest has none |
+
+- A **small picture** is a raw image, NV12 or packed, as large as fits 768
+  by 432 in the photograph's own shape: the whole photograph, or a video's
+  still, without its caption. In NV12 it is at most half a megabyte. Every
+  slide should have one; the cover is the only one shown now.
+- One **wider than tall, or square,** fills its place, which is 16 by 9:
+  what is too much is cut evenly at the sides, or 15 parts in 100 of it
+  above and the rest below. A **tall** one is shown whole.
+- A **title** is UTF-8, its first 120 characters kept, and drawn in the
+  characters 32 to 126: a letter loses its accent, a curly quote or a dash
+  is typed, and any other character is `?`. It is over the cover's foot, in
+  one line or two, and cut with `...` if it needs more.
+- `version` stays 1. These fields are passed over by a player from before
+  them, and a bundle without them plays as it did.
 
 **What fails unsaid.** A show, a photograph or a clip that is refused is
 said on the `PLAYER ` lines, with why. A `transition`, `caption` or
@@ -277,13 +332,35 @@ with `fine` and `zoom`; with `background` the ground is the show's color. Withou
 uncaptioned and still, on black, and NV12 is made packed pixels here.
 
 Where the catalog has a grid and the driver serves `stack`, it opens on
-the **slideshows screen**: a page of the grid with a gold box on a tile.
-Enter plays the show boxed, and Esc from it comes back. Otherwise the
-selected show plays.
+the **slideshows screen**: the shows' covers, or a page of the grid, with a
+gold box on one. Enter plays the show boxed, and Esc from it comes back.
+Otherwise the selected show plays.
+
+**Drawn by the player**, the screen is rows of four covers in the catalog's
+order, each with its title over its darkened foot. Three rows fit. With
+more, the top of the next row shows at the bottom edge, and a small gray
+triangle there, or at the top edge, says there are more that way. Right from
+a row's end goes on to the next row, and down from above an empty place goes
+to the last show. The rows scroll by whole rows, so that the box's own is
+whole: in a quarter of a second, easing in and out, by the display moving
+what is painted. Moved on meanwhile, they go on from where they are at the
+speed they have. They set off once every row on the way is painted, and a
+key that would take the box more than three rows ahead of them is passed
+over. Each frame of it is asked for with the one before still on its way,
+as the display tells of one only two frames after it was asked for. Enter
+waits for them to stop. `scroll: N frames in MS ms, the longest
+gap MS ms` is said of each scroll. A row is painted in one buffer, as wide as the screen: those on the
+screen first, with their titles alone if their covers are not read yet, and
+then with their covers, and the next row each way is made ready before the
+box comes to it. What a row was painted from is let go. Titles are in
+bold letters from `font`, at the menu's size, left out while those are being
+made, and in the player's own where there are none. A cover that cannot be
+read leaves its place plain, and `no cover for TITLE: WHY` is said.
 
 That page stays up while the show loads, until its first slide takes its
 place in one step, cut to, whatever its transition. Once the box has
-rested on a show for 300 ms, and the page is read, the show's first
+rested on a show for 300 ms, and the page is read, or every row near is
+painted, the show's first
 photograph is read, so that Enter then plays it at once; moved on before
 that, the reading is given up. A show whose first photograph is not ready
 250 ms after Enter has `Loading` laid over its picture until it is. Esc
@@ -631,6 +708,11 @@ a change to the player with no board, not for seeing a show.
 
 - **A show's first photograph is read again** each time the box comes back
   to it, and only one show's is kept.
+- **The slideshows screen drawn by the player** has been seen on a Pi 5
+  at 3840×2160 alone, with 13 shows, which scroll by one row; no emulator shows
+  it. Its titles have only the
+  characters 32 to 126. The cover of a show it goes back to, off the screen
+  and then on it, is read again.
 - **On QEMU slides are cut**, with no captions, pans, slideshows screen or
   menu, and on black whatever `background` says: `virtio-gpu` lists none
   of the abilities they need.

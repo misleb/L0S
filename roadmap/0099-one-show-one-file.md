@@ -1,6 +1,6 @@
 # 0099: One show as one file, to give and to take in
 
-Track: Display · Status: idea · Needs: 0100 · Spec: slideshow.md, programs.md, testing.md
+Track: Display · Status: idea · Needs: 0100 (met) · Spec: slideshow.md, programs.md, testing.md
 
 ## Why
 
