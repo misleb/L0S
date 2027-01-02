@@ -10,7 +10,8 @@
 ; 160 + v. It writes those only when the chip ID and the MSI-X table do
 ; not already answer, so every driver of RP1 calls it first, in any
 ; order; and it sets, every time, the inbound window by which RP1's DMA
-; reaches memory, which bootloaders leave differently (roadmap 0064).
+; reaches memory, which bootloaders leave differently (roadmap 0064),
+; and the priority that DMA's reads and writes have in the board's memory.
 ;
 ; A network boot leaves RP1's Ethernet receiving into the firmware's
 ; buffers, in memory L0 gives as frames, and pciex4_reset=0 keeps it so:
@@ -65,6 +66,29 @@
   (cons (Rp1Write 16564 1)
   (cons (Rp1Write 16568 0)
   (nil Rp1Write))))))
+
+; The priority, 0 to 15, RP1's DMA has in the board's memory for each of
+; the eight traffic classes RP1 may ask for, class 0 in the low four
+; bits: 8, 8, 8, 9, 10, 10, 11, 11, Linux's brcm,vdm-qos-map for RP1. The
+; bootloader leaves every one 0, and the Ethernet's receive buffer then
+; overran as the SD card was written, its writes kept waiting.
+(def rp1_priority_map () int 3148519560)   ; 0xBBAA9888
+
+; What gives RP1's DMA those priorities: the map, for reads and writes
+; (0x4164, 0x4168), and no other class mapped by a message's (0x0A0C).
+(def rp1_priority_writes () (list Rp1Write)
+  (cons (Rp1Write 16740 (rp1_priority_map))
+  (cons (Rp1Write 16744 (rp1_priority_map))
+  (cons (Rp1Write 2572 0)
+  (nil Rp1Write)))))
+
+; The bits then turned on, the rest of each register kept: priorities by
+; RP1's messages (MISC_CTRL_1, 0x40A0), and those messages taken
+; (RC_TL_VDM_CTL0, 0x0A20).
+(def rp1_priority_bits () (list Rp1Write)
+  (cons (Rp1Write 16544 32)
+  (cons (Rp1Write 2592 458752)
+  (nil Rp1Write))))
 
 ; RP1's MSI-X capability's first word, in its configuration space, whose
 ; bit 31 enables MSI-X: a read, with the bit set, written back.
@@ -124,8 +148,8 @@
 (data Rp1 (Rp1Up) (Rp1Down (list int)))
 
 ; RP1's window made to answer, if it does not already, and the
-; controller's inbound window for RP1's DMA set whatever the bootloader
-; left (rp1_inbound_writes): Rp1Up once its chip ID reads right, else
+; controller's inbound window for RP1's DMA, and that DMA's priority, set
+; whatever the bootloader left (rp1_inbound_set): Rp1Up once its chip ID reads right, else
 ; why not.
 (def rp1_up () Rp1
   (match (open_region (rp1_window) (rp1_window_bytes))
@@ -136,13 +160,25 @@
             c (close_region w))
         up))))
 
-; The controller's inbound window for RP1's DMA written: 0, or -1 if the
-; controller's region will not open.
+; The controller's inbound window for RP1's DMA written, and that DMA's
+; priority: 0, or -1 if the controller's region will not open.
 (def rp1_inbound_set () int
   (match (open_region (rp1_pcie) (rp1_pcie_bytes))
     ((IoRegionFailed fault why) -1)
     ((IoRegionOpened r)
-      (let (a (rp1_write_all r (rp1_inbound_writes)) c (close_region r)) 0))))
+      (let (a (rp1_write_all r (rp1_inbound_writes))
+            p (rp1_write_all r (rp1_priority_writes))
+            b (rp1_turn_on r (rp1_priority_bits))
+            c (close_region r))
+        0))))
+
+; Each of ws's bits turned on in its register of r, in order: 0.
+(def rp1_turn_on ((r IoRegion) (ws (list Rp1Write))) int
+  (if (is_empty ws)
+      0
+      (match (head ws)
+        ((Rp1Write off v)
+          (let x (region_set32 r off (bit_or (region_get32 r off) v)) (rp1_turn_on r (tail ws)))))))
 
 ; Whether the window is set up already, as far as MSI-X: the chip ID
 ; reads, and so does the table.

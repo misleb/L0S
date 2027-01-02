@@ -100,7 +100,7 @@ done, which is how its tests see it. It serves **the inet protocol**
 | `connect ADDR PORT NPORT` | a TCP connection opened to PORT at ADDR, its notices to the client's port NPORT: `connecting ID LPORT`, the connection's number and local port. It is open once a notice says so |
 | `listen PORT NPORT` | `listening PORT`: TCP connections to PORT are made, and told to NPORT; `listen 0` for a port `inet` picks, from 49152. Refused if PORT is listened to |
 | `unlisten PORT` | `ok`: no more are made; those made go on. Only by the process that listens |
-| `write ID` | then a newline and the data: given to connection ID, which sends it as the peer's window lets it. A request that names a reply port is answered `ok HELD`, the bytes the connection now holds not yet acknowledged, or, if they would pass 16384, `error: full HELD`: the data is not taken, the connection is kept, and its notice port is told `tcp ID room N` once what it holds falls to half. One that names none is answered nothing, and more than 16384 resets the connection |
+| `write ID` | then a newline and the data: given to connection ID, which sends it as the peer's window lets it. A request that names a reply port is answered `ok HELD`, the bytes the connection now holds not yet acknowledged, or, if they would pass 32768, `error: full HELD`: the data is not taken, the connection is kept, and its notice port is told `tcp ID room N` once what it holds falls to half. One that names none is answered nothing, and more than 32768 resets the connection |
 | `sending ID` | `sending VA`: two pages connection ID's owner shares with `inet` and may write, at VA; the same if asked again. Refused for a connection with no ring |
 | `put ID AT N` | the N bytes at AT in those pages given to connection ID, and answered, as a `write`'s are. `inet` has copied them once it answers, so the pages are the owner's again |
 | `finish ID` | `ok`: connection ID is closed once its data is sent (a FIN) |
@@ -148,7 +148,7 @@ What the owner sends goes the other way through two more pages, which
 `inet` allocates with the ring and shares once the owner asks
 (`sending`): it fills them from their start, says `put`, and waits for
 the answer before it fills them again. They are no ring: `inet` holds
-what it was given itself, at most 16384 bytes, until it is acknowledged.
+what it was given itself, at most 32768 bytes, until it is acknowledged.
 
 Every second full segment is acknowledged, not each. One that comes alone,
 in order, with room in the window for two more, waits up to 20 ms for the
@@ -1023,12 +1023,10 @@ for.
 
 On a Pi 5, wired to a Linux machine, plain TCP comes at 24 MB/s to a
 program that throws it away and goes at 17.5, and a ping takes under
-0.25 ms. A file by `sftp` goes from the board at 12 MB/s out of
-memory and 10.3 to 10.7 off the card, and comes into memory at 21 and
-onto the card at 9 to 11 (with the card at 1.8 V, 11.2 to 12.5 off it
-and 9.8 to 11.1 onto it), its receive buffer overrunning now and then as the card is
-written. A program on the
-board writes a file to the card at 13.7 to 15.2 MB/s and reads it at 20.
+0.25 ms. A file of 67 MB by `sftp` comes onto the card, at 1.8 V, at
+10.7 to 11.0 MB/s and goes off it at 13.2 to 13.6, with no frame lost, its CPU at the
+2.4 GHz `hvs` sets (see [the Pi 5](pi5.md)). A program on the
+board, its card at 3.3 V, writes a file to the card at 13.7 to 15.2 MB/s and reads it at 20.
 
 On a board where `gem` does not come up, check, beside `gem`'s line, which names its address and the PHY's ID (0x600d84a2
 for this PHY's revision 2):
@@ -1049,7 +1047,9 @@ for this PHY's revision 2):
 - the AXI pipelining register, AMP at 0x54 (`cdns,ar2r-max-pipe`,
   `cdns,aw2w-max-pipe`, `cdns,use-aw2b-fill`), as Linux sets it: 8 reads
   and 8 writes at once. `dmesg`'s "the GEM lost frames: N overran" says
-  memory took the frames too slowly
+  memory took the frames too slowly, as it did while the card was
+  written until `rp1_up` gave RP1's DMA its priority in memory (see
+  [the Pi 5](pi5.md))
 - that DCFG1 gives the bus's width, and DCFG6 the queues there are
 
 ## Limits
@@ -1084,7 +1084,7 @@ for this PHY's revision 2):
   it, with none of the options for bigger blocks or a window, so a file
   comes at one block a round trip.
 - **TCP has the essentials, and little else.** `inet` holds 32
-  connections, each with at most 16384 bytes of the client's data not
+  connections, each with at most 32768 bytes of the client's data not
   yet acknowledged (more is refused, or resets it if the write named no
   reply port), and offers a window of at most 32 KB, a ring's room
   (no window scaling, so a ring of more would gain nothing). Each

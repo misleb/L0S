@@ -274,10 +274,13 @@ boot should check these, on the debug UART (`dmesg` repeats them):
   says, not the Pi 4's 0xC0000000 above it, which has run: the RTC is
   read, and written once `ntp` sets the clock
 - `xhci`'s lines and `usb-hid`'s (see [USB](devices.md#usb))
-- `hvs`'s lines: how many displays the firmware brought up, the clocks,
+- `hvs`'s lines: the CPU set to its highest rate, if the firmware has it
+  lower, monitor or none (it starts at 2400 MHz but is left set to 1500,
+  which it falls to, and a program then takes 1.6 times as long);
   the CPU's and the RAM's speed as the firmware measures them (seen:
-  ARM measured 2400 MHz, its most; SDRAM measured 250 MHz, set 0, at
-  most 400), and each step of its stage, the last of them before any
+  ARM measured 2400 MHz, set 2400, its most; SDRAM measured 250 MHz, set
+  0, at most 400); how many displays the firmware brought up, the
+  clocks, and each step of its stage, the last of them before any
   hang; then
   the screen: black from the firmware's handover, then the wallpaper,
   `branding/wallpaper-dark.svg`, as `hvs` serves, before `wm`'s desktop
@@ -425,6 +428,12 @@ for 64 GB, and its UBUS remap (0x40B4) `0x1`; 2026-10-30's 8 MB at
 that `xhci` found its ports but no device and `gem` its link but no
 frame. `rp1_up` (`common/rp1.l0`) writes the first every time it is
 called, whatever the bootloader left; each maps an address to itself.
+It sets there too the priority RP1's DMA has in memory, by traffic class,
+as Linux's `brcm,vdm-qos-map` for RP1 has it: 8, 8, 8, 9, 10, 10, 11, 11
+(`0xBBAA9888` at 0x4164 and 0x4168, 0 at 0x0A0C, bit 5 of 0x40A0 and bits
+16 to 18 of 0x0A20). The bootloader leaves every class 0, and then the
+Ethernet's receive buffer overran as the SD card was written, by 74 to
+87 frames in each 16 MB copied onto it; with the priorities, by none.
 `make pi5-eeprom
 [EEPROM_ORDER=0xf21]` gives a board the pinned one over the
 network: the netboot's root with `pieeprom.upd` and `pieeprom.sig` of
@@ -435,6 +444,10 @@ the board flashes it as it boots.
 
 ## Limits
 
+- **The CPU runs at its highest rate all the time** it runs anything:
+  L0S does not lower it when there is little to do, reads the board's
+  temperature only for a slideshow's readout, and drives no fan. Slowing
+  a board that is too hot is left to the firmware.
 - **The HEVC decoder has been tried with eight clips alone**, on one Pi 5
   with its clock at 910 MHz: the pattern clip, 136 by 96, and seven of a
   camera's, 608, 816, 1440 and 1920 by 1080, of 59 to 150 frames and up

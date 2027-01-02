@@ -81,14 +81,10 @@ The rest was in how the data travelled. Only one step was shared memory:
 - [x] **The card written by DMA**: `sdhci` writes by ADMA2, as it reads,
   and reads its first writes back. On a Pi 5 it takes a tenth of the CPU
   time, and the card no less of its own.
-- [ ] **A file at 10 MB/s, each way, on the card's volume too.** In memory
-  it came at that; on the card, where a program on the board now writes at
-  13.7 to 15.2, with writes of up to 256 KB. Left: time uploads again now
-  that a lost frame is sent again at once, and find why frames are lost as
-  the card is written; and, for the way back, 7.9 from memory too, let a
-  connection hold more than 16 KB unacknowledged. Past 25 MB/s the card
-  needs 1.8 V, whose pin L0 now gives
-  ([REQUEST-pi5-gpio.md](../probes/driver/REQUEST-pi5-gpio.md)).
+- [x] **A file at 10 MB/s, each way, on the card's volume too.** 10.7 to
+  11.0 onto the card of a Pi 5 and 13.2 to 13.6 off it, with no frame
+  lost: RP1's DMA has its priority in memory, a connection holds 32 KB
+  unacknowledged, and the CPU is set to 2.4 GHz.
 - [ ] **A show sent** to the Pi 5, and timed.
 
 ## Settled before frames were shared: two segments
@@ -322,3 +318,23 @@ page shared with the driver, which may be slower memory to read.
   written at 16.8 and 20.4; over SSH 9.9 to 11.1 onto the card and 11.3
   to 12.5 off it. 575 frames overran, none timing out; every copy was
   identical.
+- 2027-01-02: why frames were lost as the card was written. Bursts of 23
+  and 40 frames sent as UDP lost some whenever a program wrote to the
+  card, and none while programs copied memory at 3.6 GB/s or wrote to
+  `tmp`, nor while `sdhci` cleaned its pages 1000 times with the card
+  left alone; cleaning fewer at once did not help. The PCIe controller's
+  priorities for RP1's DMA were all 0. Set as Linux sets them, by a
+  request made for the test, no burst lost any, and six files of 16 MB
+  none, where six with them put back to 0 lost 74 to 87 each, twice
+  over. `rp1_up` sets them now. Linux's AXI setting beside them
+  (0x416C) changed nothing and was left alone.
+- 2027-01-02: the speeds of 2027-01-01 did not come again: 9.1 to 9.2
+  onto the card and 8.0 off it, minutes after a start. The firmware runs
+  the CPU at 2.4 GHz at first but leaves it set to 1.5, and a loop of
+  fixed length took 1.6 times as long by then, so the runs before were
+  probably made soon after a restart. `hvs` sets it to its highest rate,
+  and the loop takes the same time 20 s and 3.5 minutes after a start.
+  With that, the priorities and 32 KB unacknowledged, 67 MB went onto
+  the card four times at 10.7 to 11.0 MB/s and off it at 13.2 to 13.6,
+  each copy identical and no frame lost. How much each of the last two
+  gave was not timed apart.
