@@ -2,8 +2,8 @@
 # sdhci.sh -- the SD card's driver in every mode, on QEMU's sdhci-pci
 # with cards tests/sdhci/qemu.py makes. Three parts, side by side:
 #
-#   modes   seven boots: one line and four, High Speed and not, reads by
-#           ADMA2 and by words, read-only and not. Sectors and files are
+#   modes   ten boots: one line and four, High Speed and not, reads by
+#           ADMA2 and by words, read-only and not, and 1.8 V refused. Sectors and files are
 #           read back the same, the trace shows each mode checked by
 #           reads before it is kept, and a read-only card is not written
 #   client  tests/sdhci/read-bench.l0, which times reads, over three
@@ -26,4 +26,4 @@ wait $client || { bad=1; echo "not ok - sdhci: client"; tail -30 "$work/client.l
 wait $write || { bad=1; echo "not ok - sdhci: write"; tail -30 "$work/write.log" | sed 's/^/  # /'; }
 [ $bad = 0 ] || { echo "  # kept: $work"; exit 1; }
 rm -rf "$work"
-echo "ok - sdhci: seven modes, the timing client in three, and the write test over two boots"
+echo "ok - sdhci: ten modes, the timing client in three, and the write test over two boots"

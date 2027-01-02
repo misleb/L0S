@@ -78,11 +78,17 @@ The rest was in how the data travelled. Only one step was shared memory:
   delivering 64 KB at a time.
 - [x] **CPU 0 shared out**: the kernel hands a process that computes while
   a device waits to another CPU, as `sshd` does deciphering a file.
+- [x] **The card written by DMA**: `sdhci` writes by ADMA2, as it reads,
+  and reads its first writes back. On a Pi 5 it takes a tenth of the CPU
+  time, and the card no less of its own.
 - [ ] **A file at 10 MB/s, each way, on the card's volume too.** In memory
-  it is; on the card it comes at 5.6 to 7.8 and goes at 5.8 to 8, where a
-  program on the board writes the card at 9 to 11.8. What is left is most
-  of it the card's own time: see what reading it costs, and whether its
-  driver can go faster, or settle for less.
+  it came at that; on the card, where a program on the board now writes at
+  13.7 to 15.2, with writes of up to 256 KB. Left: time uploads again now
+  that a lost frame is sent again at once, and find why frames are lost as
+  the card is written; and, for the way back, 7.9 from memory too, let a
+  connection hold more than 16 KB unacknowledged. Past 25 MB/s the card
+  needs 1.8 V, whose pin L0 now gives
+  ([REQUEST-pi5-gpio.md](../probes/driver/REQUEST-pi5-gpio.md)).
 - [ ] **A show sent** to the Pi 5, and timed.
 
 ## Settled before frames were shared: two segments
@@ -208,3 +214,111 @@ page shared with the driver, which may be slower memory to read.
 
   CPU 0 is then 55 to 58% busy and the kernel 12, CPU 1 52 to 59 and CPU 2
   35 to 37.
+- 2027-01-01: where the card's time goes, by a program on the Pi 5 that
+  asks `sdhci` and `fs` directly. Reads are at the bus's limit: 64 KB in
+  2.97 ms, 22 MB/s of the 25 that four lines at 50 MHz carry, with 0.16 ms
+  of `sdhci`'s CPU. Through `fs` a file is read at 18.2. A file is written
+  at 10.7 to 11.3, 64 KB in 5.8 to 6.1 ms, of which `sdhci` computes for
+  2.06, moving each word to the controller, and `fs` for 0.81; the bus
+  needs 2.6. So writing by ADMA2, as reading does, frees up to 2 ms; how
+  much of it overlaps the bus is not known until it is tried. A file sent
+  from the card, 5.8 to 8 MB/s, is what 18.2 off the card and then 13 over
+  SSH give one after the other, 7.6: `fs` reading the next piece while the
+  last is sent would gain there, not a faster driver. 1.8 V, for up to 104
+  MB/s, needs `gio_aon`'s pin 3, which L0 gives no region for.
+- 2027-01-01: `sdhci` writes by ADMA2. The client's bytes are copied into
+  the driver's own pages, as a read's are copied out. Until one of more
+  than a page is found right, each write is read back and compared before
+  it is answered; one that differs is made again by PIO, and one that
+  fails is reported and the driver goes on by PIO. `tests/sdhci.sh` has
+  two modes more, writing by 32-bit descriptors and by words. Both ways
+  out were seen once on QEMU, with drivers made to fail: the card held
+  what was written and nothing else had changed. Not yet run on a board.
+- 2027-01-01: writes by ADMA2 on the Pi 5, with the same program as
+  before. 64 KB of a file takes 5.6 to 6.4 ms, 10.3 to 11.8 MB/s, where by
+  PIO it took 5.8 to 6.1: no faster. `sdhci` computes for 0.15 to 0.21 ms
+  of it, from 2.06. So moving the words overlapped the bus, and what is
+  left beside the bus's 2.6 ms and `fs`'s 0.5 is the card's own, some 3 ms
+  a command. Over SSH files of 8 and 25 MB reach the card at 7.4 to 8.1
+  MB/s, from 5.6 to 7.8, and come back at 7.9 to 8. Seven copies were
+  identical, and the log has no failed transfer.
+- 2027-01-01: larger writes and reading ahead in `fs`, on the Pi 5. `fs`
+  holds a handle's writes back and makes up to 256 KB of them as one. A
+  program there writes a file at 12.5 to 14.3 MB/s, from 10.3 to 11.8,
+  but a file over SSH came at 2.8 to 6.5, from 7.4 to 8.1, where the
+  same path carries 14 into memory: `fs` served nothing for the 20 ms the
+  card takes over 256 KB, and `inet`'s window is 32 KB, so the network
+  waited for the card instead of overlapping it. Now `fs` goes on taking
+  the handle's writes while the disk is at the last. Files sent back were
+  no faster, 8.1: the file's clusters had a break in them, after which
+  runs ended inside each 64 KB read, and `fs` reads ahead only where the
+  two end together. Runs now end at multiples of 32 KB in the file. Every
+  copy was identical and no transfer failed. Both changes are still to be
+  timed on the board.
+- 2027-01-01: for 1.8 V, read on the Pi 5 and changed nowhere: `gio_aon`'s
+  pin 4, the card's power, is an output and high; pin 3, which chooses
+  1.8 V, is an output and low; and the controller's second capabilities
+  word is 0x8000A527, so it offers SDR50, tuned first.
+- 2027-01-01: the fixed `fs` timed on the Pi 5. A program writes a file at
+  13.7 to 15.2 MB/s and reads it at 20, but one over SSH comes at 1.3 to
+  3.9, where into memory it still comes at 14. Frames go missing before
+  `gem` sees them while the card is busy: 94 of 6900 sent as UDP in one
+  stretch as a file was written, none in the others nor with the card
+  idle. Each loss held a connection up for 200 ms or more: `inet` held 16
+  segments past a gap where 23 may come, dropped the rest, and told
+  nothing of what it held, so Linux took the order to be loose, no longer
+  sent again early and waited for its timer. `inet` now holds 64 and tells
+  of them (SACK). With QEMU on a Linux tap that loses 2% of what goes in,
+  3 MB there and back takes 1.85 s, from 6.30 with 15 timeouts, and 1.86
+  with no loss, before or after. Why the frames go missing is not known;
+  `gem` now logs what the GEM's own statistics say. Files go back at 7.9
+  MB/s from memory as from the card, so the card no longer limits that
+  way: `sshd`, `inet` and `gem` take turns, a connection holding 16 KB
+  unacknowledged at most. SACK is still to be timed on the board.
+- 2027-01-01: SACK timed on the Pi 5. Files come onto the card at 8.2 to
+  9.3 MB/s over SSH, from 1.3 to 3.9, with no timeout, and go at 7.8 to
+  8.1. The GEM's statistics say every lost frame overran its receive
+  buffer, so memory took frames too slowly while the card's controller
+  used it, 4 to 47 in each half second of writing; none lacked a
+  descriptor. `gem` had never set how many writes the GEM may have under
+  way, `cdns,aw2w-max-pipe`, which Linux sets to 8: it does now. If
+  frames are still lost, the PCIe controller's `brcm,vdm-qos-map` is
+  next, which Linux sets for RP1 and L0S does not.
+- 2027-01-01: 1.8 V and SDR50 in `sdhci`, when asked by the disk request
+  `uhs`, so that a board starts as before until it has been seen to
+  work. QEMU's card offers neither, so a driver made to pretend the
+  answers ran the steps after the switch: the mode was kept with 66
+  reads right, and given up, with the card served at 3.3 V, when the
+  tuning block did not come and when the reads differed. The switch
+  itself, and the way back through the card's power, are still to be
+  tried on the board.
+- 2027-01-01: 8 writes at once in `gem`, on the Pi 5. Files of 16 and 64
+  MB come onto the card at 9.0 to 11.0 MB/s over SSH, from 8.2 to 9.3,
+  and go at 10.3 to 10.7, from 7.8 to 8.1; into memory 21, from 14, and
+  out of it 12, from 7.9. Every copy was identical and nothing timed
+  out, but 552 frames still overran as the card was written. Then `uhs`
+  was asked: the card took 1.8 V and chose SDR50, and the driver gave up
+  at tuning, waiting for data lines the controller calls busy between
+  tuning blocks. The card's power was cut and it was served at 3.3 V
+  again 1.4 s after the request, a file read back the same. Linux does
+  not wait for those lines, and goes on untuned if tuning fails; `sdhci`
+  now does both, still to be tried there.
+- 2027-01-01: SDR50 on the Pi 5, asked for with `uhs`: tuned, 65 reads
+  of 64 KB right, and ready 0.36 s after the request. Raw reads of 256
+  KB go at 45 MB/s, from 23; a program reads a file at 36.5, from 20.9,
+  and writes one at 16.1 and 21.8, from 14.0 and 16.4. Over SSH files
+  come at 9.8 to 11.0, as before, and go at 11.5 to 11.8, from 10.3 to
+  10.7: the network's side is the limit now. 624 frames overran, no
+  fewer, none timing out. Every copy was identical and no transfer
+  failed. To be seen before it is asked for at the start: that the Pi
+  starts again with its card left at 1.8 V.
+- 2027-01-01: the Pi 5 was restarted with its card at 1.8 V and came up
+  as ever, the supply pin low again and the card at 3.3 V, a file read
+  back the same. So `pi5/etc/inittab` starts `sdhci pi5 uhs`; the
+  slideshow's stays at 3.3 V. Starting this way is still to be seen there.
+- 2027-01-01: the Pi 5 started with `uhs`: SDR50 tuned and kept, the
+  card served 0.58 s after the kernel began, from 0.30, and the volumes
+  mounted at 2.4 s, from 3.1. Raw reads 45 MB/s, files read at 36.7 and
+  written at 16.8 and 20.4; over SSH 9.9 to 11.1 onto the card and 11.3
+  to 12.5 off it. 575 frames overran, none timing out; every copy was
+  identical.

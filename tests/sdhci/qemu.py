@@ -33,6 +33,8 @@ BASE_CAPS = 0x057832B4  # ADMA2 and a 50 MHz base clock.
 CAP_ADMA64 = 0x10000000
 CAP_ADMA2 = 0x00080000
 CAP_HIGH_SPEED = 0x00200000
+CAP_SDR50 = 1 << 32
+CAP_TUNE_SDR50 = 1 << 45
 PROMPT = b"l0s> "
 
 
@@ -147,7 +149,8 @@ def check_mode_probes(events, slow, high_speed, dma):
             assert ("sdhci_adma" in events[bulk_at:end]) == dma
 
 
-def boot(work, root, reference, manifest, name, caps, flags, expected_mode, dma):
+def boot(work, root, reference, manifest, name, caps, flags, expected_mode, dma, uhs=""):
+    """uhs, if given, is the sd-card's spec_version, on a UHS-I controller."""
     case = work / name
     etc = case / "etc"
     etc.mkdir(parents=True)
@@ -167,8 +170,8 @@ def boot(work, root, reference, manifest, name, caps, flags, expected_mode, dma)
         os.environ.get("L0_QEMU", "qemu-system-aarch64"), "-M", "virt,virtualization=on", "-cpu", "cortex-a76",
         "-smp", "1", "-m", "2G", "-display", "none", "-monitor", "none", "-net", "none", "-no-reboot",
         "-serial", "stdio", "-semihosting", "-kernel", "build/kernel.img", "-append", "debug",
-        "-device", f"sdhci-pci,capareg={caps}", "-drive", f"file={card},if=none,format=raw,id=sd0",
-        "-device", "sd-card,drive=sd0", "-device", f"loader,addr=0x4ffffff8,data={cpio.stat().st_size},data-len=8",
+        "-device", f"sdhci-pci,capareg={caps}" + (",uhs=1,sd-spec-version=3" if uhs else ""), "-drive", f"file={card},if=none,format=raw,id=sd0",
+        "-device", "sd-card,drive=sd0" + (f",spec_version={uhs}" if uhs else ""), "-device", f"loader,addr=0x4ffffff8,data={cpio.stat().st_size},data-len=8",
         "-device", f"loader,file={cpio},addr=0x50000000,force-raw=on",
         "-trace", f"events={work / 'events'},file={trace}",
     ]
@@ -197,10 +200,18 @@ def boot(work, root, reference, manifest, name, caps, flags, expected_mode, dma)
     assert expected_mode in diagnostics, diagnostics
     assert "after a transfer error" not in diagnostics and "controller offline" not in diagnostics, diagnostics
     events = trace.read_text()
-    check_mode_probes(events, "slow" in flags.split(), "High Speed," in expected_mode, dma)
+    check_mode_probes(events, "slow" in flags.split(), ", High Speed" in expected_mode, dma)
     completed = events.count("sdhci_adma_transfer_completed")
     assert bool(completed) == dma, completed
     writes = 0 if read_only else 1
+    if writes:
+        # Written by DMA it is read back before it is answered, and then
+        # the command reads it again.
+        at = re.search(r"^sdcard_normal_command .* CMD24 ", events, re.M).end()
+        taken = events.index("sdcard_write_block ", at)
+        assert ("sdhci_adma" in events[at:taken]) == dma, events[at:taken]
+        reads = re.findall(r"^sdcard_normal_command .* CMD17 arg 0x00000600", events[taken:], re.M)
+        assert len(reads) == (2 if dma else 1), reads
     assert len(re.findall(r"^sdcard_normal_command .* CMD2[45] ", events, re.MULTILINE)) == writes
     assert events.count("sdcard_write_block ") == writes
     if read_only:
@@ -210,7 +221,7 @@ def boot(work, root, reference, manifest, name, caps, flags, expected_mode, dma)
             image.seek(3 * SECTOR)
             assert image.read(SECTOR) == b"sdhci test write\n".ljust(SECTOR, b"\0")
     print(f"{name}: {len(READS)} sector ranges, {len(manifest)} file digests, "
-          f"{completed} DMA completions, {'writes refused' if read_only else 'one PIO write verified'}")
+          f"{completed} DMA completions, {'writes refused' if read_only else 'one write verified'}")
 
 
 def modes_main(work):
@@ -227,6 +238,11 @@ def modes_main(work):
         ("no-high-speed", BASE_CAPS & ~CAP_HIGH_SPEED, "ro",
          "4 lines, 25000 kHz, Default Speed (no host High Speed capability), ADMA2 32-bit, ro", True),
         ("fast-write", BASE_CAPS | CAP_ADMA64, "", f"{fast}, ADMA2 64-bit", True),
+        ("write-32-bit", BASE_CAPS, "", f"{fast}, ADMA2 32-bit", True),
+        ("pio-write", BASE_CAPS, "pio", f"{fast}, PIO (forced by argument)", False),
+        # QEMU's card never takes 1.8 V, so this is the way back from asking.
+        ("uhs-refused", BASE_CAPS | CAP_ADMA64 | CAP_SDR50, "uhs",
+         f"{fast} (no SDR50: the card offers no 1.8 V), ADMA2 64-bit", True, "3"),
     ]:
         boot(work, root, reference, manifest, *case)
 

@@ -1,4 +1,5 @@
-; adma.l0 -- ADMA2 read descriptors and the driver-owned DMA buffers.
+; adma.l0 -- ADMA2 descriptors and the driver-owned DMA buffers, for
+; reads and writes.
 ; The controller uses the pre-v4 descriptor format. A frame's address is
 ; its bus address: QEMU's PCI host addresses frames directly, and so does
 ; the BCM2712's sdio1, whose device tree gives its bus no DMA translation.
@@ -55,8 +56,9 @@
             hi (if (eq m (Adma64)) (region_set32 q (add off 8) (.hi row)) 0))
         (write_adma_rows q m (tail rows) (add off (adma_stride m))))))
 
-; Read DMA is off with a reason, or owns one table and up to 64 KiB
-; of receive pages. Both regions belong only to this driver.
+; DMA is off with a reason, or owns one table and up to 256 KiB of pages,
+; which a read is received into and a write sent from. Both regions
+; belong only to this driver.
 (data ReadDma
   (ReadPio (list int))
   (ReadAdma AdmaMode IoRegion int int IoRegion int (array int)))
@@ -132,13 +134,42 @@
     ((ReadAdma m table table_va table_bus buffer data_va addrs)
       (match m ((Adma32) "ADMA2 32-bit") ((Adma64) "ADMA2 64-bit")))))
 
-; Whether a read completed, can safely be retried, or failed while the
-; device could still be using the private pages.
-(data AdmaRead (ReadDone) (SafeRetry (list int)) (NeedsRecovery (list int)))
+; Whether a transfer completed, can safely be made another way since
+; nothing was started, or failed while the device could still be using
+; the private pages.
+(data AdmaMoved (MoveDone) (SafeRetry (list int)) (NeedsRecovery (list int)))
 
-; Try one DMA read. Only the driver's buffer enters the table. The
-; caller must stop the controller before further I/O on NeedsRecovery.
-(def read_adma ((r IoRegion) (w Wait) (c Card) (dma ReadDma) (dst IoRegion) (sector int) (count int)) AdmaRead
+; Try one DMA read into the client's pages at dst. The caller must stop
+; the controller before further I/O on NeedsRecovery.
+(def read_adma ((r IoRegion) (w Wait) (c Card) (dma ReadDma) (dst IoRegion) (sector int) (count int)) AdmaMoved
+  (match (adma_moved r w c dma sector count true)
+    ((SafeRetry why) (SafeRetry why))
+    ((NeedsRecovery why) (NeedsRecovery why))
+    ((MoveDone)
+      (let (len (mul count 512)
+            copied (region_set_bytes dst 0 (adma_bytes dma len) 0 len))
+        (MoveDone)))))
+
+; Try one DMA write of the client's pages at src, copied first into the
+; driver's. Done, the card has taken the blocks, and has yet to say that
+; it put them down.
+(def write_adma ((r IoRegion) (w Wait) (c Card) (dma ReadDma) (src IoRegion) (sector int) (count int)) AdmaMoved
+  (match dma
+    ((ReadPio why) (SafeRetry why))
+    ((ReadAdma m table table_va table_bus buffer data_va addrs)
+      (let (len (mul count 512)
+            copied (region_set_bytes buffer 0 (region_get_bytes src 0 len) 0 len))
+        (adma_moved r w c dma sector count false)))))
+
+; The first len bytes of the driver's pages; none if it has none.
+(def adma_bytes ((dma ReadDma) (len int)) bytes
+  (match dma
+    ((ReadPio why) (bytes_from_list ""))
+    ((ReadAdma m table table_va table_bus buffer data_va addrs) (region_get_bytes buffer 0 len))))
+
+; count sectors from sector moved between the card and the driver's own
+; pages, read into them if read. Only those pages enter the table.
+(def adma_moved ((r IoRegion) (w Wait) (c Card) (dma ReadDma) (sector int) (count int) (read bool)) AdmaMoved
   (match dma
     ((ReadPio why) (SafeRetry why))
     ((ReadAdma m table table_va table_bus buffer data_va addrs)
@@ -149,38 +180,38 @@
                   pages (pages_for len)
                   rows (write_adma_rows table m (adma_rows addrs len 0) 0)
                   clean (dma_sync table_va 1 (dma_to_device))
-                  pre (dma_sync data_va pages (dma_both_ways)))
+                  pre (dma_sync data_va pages (if read (dma_both_ways) (dma_to_device))))
               (if (not (and (eq clean (DmaSynced 1)) (eq pre (DmaSynced pages))))
                   (SafeRetry "cannot sync the ADMA2 pages")
-                  (match (launch_adma r w c m table_bus sector count)
+                  (match (launch_adma r w c m table_bus sector count read)
                     ((Err why) (NeedsRecovery why))
                     ((Ok ignored)
-                      (if (not (eq (dma_sync data_va pages (dma_from_device)) (DmaSynced pages)))
-                          (NeedsRecovery "cannot sync the completed read")
-                          (let (b (region_get_bytes buffer 0 len)
-                                copied (region_set_bytes dst 0 b 0 len))
-                            (ReadDone))))))))))))
+                      (if (or (not read) (eq (dma_sync data_va pages (dma_from_device)) (DmaSynced pages)))
+                          (MoveDone)
+                          (NeedsRecovery "cannot sync the completed read")))))))))))
 
 ; Set the DMA address and command registers only after the pages are
-; ready. Transfer complete and a clean R1 confirm success.
-(def launch_adma ((r IoRegion) (w Wait) (c Card) (m AdmaMode) (bus int) (sector int) (count int)) (Result int (list int))
-  (match c
-    ((Card rca high sectors cid)
-      (let (st (region_set32 r (reg_status) 4294967295)
-            ctrl (region_set8 r (reg_host_control) (dma_control (region_get8 r (reg_host_control)) (Some m)))
-            lo (region_set32 r (reg_adma_low) (bit_and bus 4294967295))
-            hi (if (eq m (Adma64)) (region_set32 r (reg_adma_high) (bit_shr bus 32)) 0)
-            a (region_set16 r (reg_block_size) 512)
-            b (region_set16 r (reg_block_count) count)
-            t (region_set16 r (reg_transfer_mode) (bit_or (transfer_mode count true) 1))
-            addr (sd_address sector high)
-            arg (region_set32 r (reg_argument) addr)
-            cmd (region_set16 r (reg_command) (command_word (cmd_read addr count)))
-            done (adma_wait r w))
-        (if (failed done) ((Err int (list int)) (if (lt done 0) "ADMA2 completion timed out" (status_why done)))
-            (not (r1_ok (region_get32 r (reg_response)))) ((Err int (list int)) "the card refused the ADMA2 read")
-            (let clear (region_set32 r (reg_status) (bit_or (status_transfer) (status_command)))
-              ((Ok int (list int)) 0)))))))
+; ready. Transfer complete and a clean R1 confirm a read; a write of
+; several blocks needs a clean answer to the CMD12 that ended it too.
+(def launch_adma ((r IoRegion) (w Wait) (c Card) (m AdmaMode) (bus int) (sector int) (count int) (read bool)) (Result int (list int))
+  (let (st (region_set32 r (reg_status) 4294967295)
+        ctrl (region_set8 r (reg_host_control) (dma_control (region_get8 r (reg_host_control)) (Some m)))
+        lo (region_set32 r (reg_adma_low) (bit_and bus 4294967295))
+        hi (if (eq m (Adma64)) (region_set32 r (reg_adma_high) (bit_shr bus 32)) 0)
+        a (region_set16 r (reg_block_size) 512)
+        b (region_set16 r (reg_block_count) count)
+        t (region_set16 r (reg_transfer_mode) (bit_or (transfer_mode count read) 1))
+        addr (sd_address sector (.high c))
+        arg (region_set32 r (reg_argument) addr)
+        cmd (region_set16 r (reg_command) (command_word (if read (cmd_read addr count) (cmd_write addr count))))
+        done (adma_wait r w))
+    (if (failed done) ((Err int (list int)) (if (lt done 0) "ADMA2 completion timed out" (status_why done)))
+        (not (r1_ok (region_get32 r (reg_response))))
+        ((Err int (list int)) (if read "the card refused the ADMA2 read" "the card refused the ADMA2 write"))
+        (and (not read) (and (gt count 1) (not (stop_ok (region_get32 r (reg_auto_stop))))))
+        ((Err int (list int)) "the card reports that the write failed")
+        (let clear (region_set32 r (reg_status) (bit_or (status_transfer) (status_command)))
+          ((Ok int (list int)) 0)))))
 
 ; Wait for the transfer's single completion or error. The alarm shares
 ; the interrupt port, so a missing controller interrupt still wakes us.

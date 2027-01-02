@@ -701,18 +701,20 @@ step, composed by the host:
 It keeps the screen at scale 2 in `build/hidpi-2x.ppm`, to look at.
 
 [tests/sdhci.sh](../tests/sdhci.sh) drives the SD card's driver in each of
-its modes, on QEMU's `sdhci-pci` with cards that
+its modes, and refused 1.8 V, on QEMU's `sdhci-pci` with cards that
 [tests/sdhci/qemu.py](../tests/sdhci/qemu.py) makes: one line and four,
 High Speed and not, by ADMA2's 32-bit and 64-bit descriptors and by
 words, on controllers that lack one or the other. In each, eight runs of
 sectors and five files read back the same, QEMU's trace shows every mode
 checked by reads before it is kept, a card served `ro` ends as it began,
-and one sector written is the only one. Beside it
+and one sector written, by ADMA2's 32-bit and 64-bit descriptors and by
+words, is the only one, read back before it is answered if it went by
+ADMA2. Beside it
 [read-bench](../tests/sdhci/read-bench.l0), a program of the test's own,
 times reads and sums what it read, and refuses a card not served `ro`.
 [write-bench](../tests/sdhci/write-bench.l0) writes: files of 1 byte to
 9.8 MB on a FAT32 volume, one replaced, one added to and one removed, and
-runs of 1 to 128 sectors outside it, each read back and then put back as
+runs of 1 to 512 sectors outside it, each read back and then put back as
 it was. Started again on the same card it reads what the first start
 left, whose sums `check_written.py` works out by itself, for a card in
 another machine too.

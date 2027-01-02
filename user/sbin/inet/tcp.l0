@@ -13,11 +13,13 @@
 ; directions, every close of RFC 9293's state diagram but a simultaneous
 ; open; RST, checked against the window (RFC 5961); segments that arrive
 ; out of order, held within the window until what is missing before them
-; comes; and an acknowledgement for every second full segment in order,
-; one alone acknowledged after tcp_ack_delay_ns, and anything else at
-; once (RFC 5681, 4.2). What it does not: the timeout is fixed rather than
-; measured, and there is no congestion control, selective
-; acknowledgement, nor urgent data.
+; comes, and told of to a peer that takes selective acknowledgements (RFC
+; 2018), so that it sends again only what is missing; and an
+; acknowledgement for every second full segment in order, one alone
+; acknowledged after tcp_ack_delay_ns, and anything else at once (RFC
+; 5681, 4.2). What it does not: the timeout is fixed rather than
+; measured, a peer's selective acknowledgements are not read, and there is
+; no congestion control nor urgent data.
 
 ; ----------------------------------------------------------------- constants
 
@@ -100,10 +102,12 @@
 ; for the application that its port had no room for, in order, which
 ; inet holds and gives it as it takes what came before (tcpstack.l0's
 ; tcp_delivered); the ring its data is put in for the application, if
-; inet could make one; and the sequence number it last acknowledged, and
-; when an acknowledgement it owes must go, 0 if it owes none.
+; inet could make one; the sequence number it last acknowledged, and
+; when an acknowledgement it owes must go, 0 if it owes none; and the
+; sequence number of the segment it held last, or -1 if the peer does not
+; take selective acknowledgements.
 (data Conn (Conn (id int) (state int) (ends TcpEnds) (seqs TcpSeqs) (timer TcpTimer) (queue bytes) (fin bool) (held (list TcpHeld)) (wait bool)
-                 (late (list bytes)) (ring (Option TcpRing)) (acked int) (owed int)))
+                 (late (list bytes)) (ring (Option TcpRing)) (acked int) (owed int) (sack int)))
 
 ; The pages a connection's data is put in for its application, shared
 ; with it (inet.l0's tcp_ring_pages): where inet has them and where the
@@ -227,9 +231,57 @@
 ; --------------------------------------------------------------- segments
 
 ; A segment of c's: flags, from sequence number seq, offering mss if not 0,
-; carrying body, acknowledging all c has received.
+; carrying body, acknowledging all c has received. A SYN says selective
+; acknowledgements are taken, unless it answers one that did not.
 (def tcp_seg ((c Conn) (flags int) (seq int) (mss int) (body bytes)) Seg
-  (Seg (c_lport c) (c_rport c) seq (c_rcv c) flags (tcp_room c) mss body))
+  (let (syn (not (eq (bit_and flags (tcp_syn)) 0))
+        first (eq (bit_and flags (tcp_ack)) 0)
+        fs (if (and syn (or first (ge (.sack c) 0))) (bit_or flags (tcp_sack_ok)) flags))
+    (Seg (c_lport c) (c_rport c) seq (c_rcv c) fs (tcp_room c) mss body)))
+
+; What the SYN s says of selective acknowledgement, as Conn's sack keeps
+; it: 0, nothing held yet, if its sender takes them, or -1.
+(def sack_of ((s Seg)) int (if (seg_has s (tcp_sack_ok)) 0 -1))
+
+; The edges of the blocks c holds past what it acknowledges, for a SACK
+; option, tcp_sack_max of them at most: each block's first sequence number
+; and the one after its last, the block that the segment held last is in
+; before the others (RFC 2018, 4); none if the peer does not take them.
+(def tcp_sacks ((c Conn)) (list int)
+  (if (or (lt (.sack c) 0) (is_empty (.held c)))
+      (nil int)
+      (let bs (held_blocks (.held c) (nil SackBlock))
+        (sack_edges (append (blocks_with bs (.sack c) true) (blocks_with bs (.sack c) false)) (tcp_sack_max)))))
+
+; A run of held data: its first sequence number, and the one after its last.
+(data SackBlock (SackBlock (from int) (to int)))
+
+; The runs hs make, which are in order, those that touch or overlap one
+; run, after the reversed acc.
+(def held_blocks ((hs (list TcpHeld)) (acc (list SackBlock))) (list SackBlock)
+  (if (is_empty hs)
+      (rev acc)
+      (let (from (.seq (head hs))
+            to (seq_add from (add (bytes_len (.body (head hs))) (if (.fin (head hs)) 1 0))))
+        (held_blocks (tail hs)
+          (if (or (is_empty acc) (seq_lt (.to (head acc)) from))
+              (cons (SackBlock from to) acc)
+              (cons (SackBlock (.from (head acc)) (if (seq_lt (.to (head acc)) to) to (.to (head acc)))) (tail acc)))))))
+
+; Those of bs that hold sequence number n, or those that do not, in order.
+(def blocks_with ((bs (list SackBlock)) (n int) (holding bool)) (list SackBlock)
+  (if (is_empty bs)
+      bs
+      (let (b (head bs)
+            has (and (seq_le (.from b) n) (seq_lt n (.to b)))
+            rest (blocks_with (tail bs) n holding))
+        (if (eq has holding) (cons b rest) rest))))
+
+; The edges of the first n of bs, in order.
+(def sack_edges ((bs (list SackBlock)) (n int)) (list int)
+  (if (or (is_empty bs) (le n 0))
+      (nil int)
+      (cons (.from (head bs)) (cons (.to (head bs)) (sack_edges (tail bs) (sub n 1))))))
 
 ; The window c offers, so that a peer sends no faster than the
 ; application takes what it is sent: with a ring, its room, what is in
@@ -304,7 +356,7 @@
 (def tcp_active ((id int) (owner int) (pid int) (lport int) (raddr int) (rport int) (iss int) (now int)) TcpStep
   (let c (Conn id (tcp_syn_sent) (TcpEnds lport raddr rport owner pid)
                (TcpSeqs iss (seq_add iss 1) 0 0 (tcp_default_mss))
-               (TcpTimer (add now (tcp_rto_ns)) (tcp_rto_ns) 0) (no_data) false (nil TcpHeld) false (nil bytes) ((None TcpRing)) 0 0)
+               (TcpTimer (add now (tcp_rto_ns)) (tcp_rto_ns) 0) (no_data) false (nil TcpHeld) false (nil bytes) ((None TcpRing)) 0 0 -1)
     (step_done (say_seg (TcpStep c (nil TcpAct)) (tcp_syn) iss (tcp_our_mss) (no_data)))))
 
 ; The step that takes the SYN s, from raddr, to a port a listener holds,
@@ -315,7 +367,7 @@
     ((Seg sport dport seq ack flags window mss body)
       (let c (Conn id (tcp_syn_received) (TcpEnds dport raddr sport owner pid)
                    (TcpSeqs iss (seq_add iss 1) window (seq_add seq 1) (if (gt mss 0) mss (tcp_default_mss)))
-                   (TcpTimer (add now (tcp_rto_ns)) (tcp_rto_ns) 0) (no_data) false (nil TcpHeld) false (nil bytes) ((None TcpRing)) 0 0)
+                   (TcpTimer (add now (tcp_rto_ns)) (tcp_rto_ns) 0) (no_data) false (nil TcpHeld) false (nil bytes) ((None TcpRing)) 0 0 (sack_of s))
         (step_done (say_seg (TcpStep c (nil TcpAct)) (bit_or (tcp_syn) (tcp_ack)) iss (tcp_our_mss) (no_data)))))))
 
 ; -------------------------------------------------------------------- timer
@@ -498,7 +550,7 @@
     ((Seg sport dport seq ack flags window mss body)
       (let (c (.conn st)
             c2 (.state (c_set_seqs c ack (c_nxt c) window (seq_add seq 1) (if (gt mss 0) mss (tcp_default_mss))) (tcp_established)))
-        (say_ack (step_act (.conn st c2) (ConnUp)))))))
+        (say_ack (step_act (.conn st (.sack c2 (sack_of s))) (ConnUp)))))))
 
 ; The rules for every other state (3.10.7.4): the segment must be in the
 ; window; then a reset, a SYN, its acknowledgement, its data and its FIN
@@ -617,19 +669,33 @@
                 (say_ack (.conn st2 (tcp_hold c seq body (seg_has s (tcp_fin)))))
                 (taken st2 now (bytes_cut body (seq_diff (c_rcv c) seq) (bytes_len body)) (and (not (gt (seq_diff (c_rcv c) seq) (bytes_len body))) (seg_has s (tcp_fin))))))))))
 
-; How many segments a connection holds out of order at most: past that,
-; one more is dropped, and asked for again once those before it come.
-(def tcp_held_limit () int 16)
+; How many segments a connection holds out of order at most: more than
+; the 23 full ones of the widest window, since one dropped here is sent
+; again only as the peer's timer runs out. Past that, one more is dropped,
+; and asked for again once those before it come.
+(def tcp_held_limit () int 64)
 
 ; c holding the segment from seq of body, and whether a FIN follows it,
 ; which came before the bytes ahead of it: cut to the window, and kept in
-; order among the others, unless c holds as many as it may already.
+; order among the others, unless c holds it already, as when the peer
+; sent it again, or holds as many as it may.
 (def tcp_hold ((c Conn) (seq int) (body bytes) (fin bool)) Conn
   (let room (sub (tcp_room c) (seq_diff seq (c_rcv c)))
-    (if (or (le room 0) (ge (length (.held c)) (tcp_held_limit)))
+    (if (le room 0)
         c
-        (let kept (bytes_cut body 0 room)
-          (.held c (held_insert (.held c) (c_rcv c) (TcpHeld seq kept (and fin (eq (bytes_len kept) (bytes_len body))))))))))
+        (let (kept (bytes_cut body 0 room)
+              h (TcpHeld seq kept (and fin (eq (bytes_len kept) (bytes_len body))))
+              c2 (if (lt (.sack c) 0) c (.sack c seq)))
+          (if (or (held_has (.held c2) h) (ge (length (.held c2)) (tcp_held_limit)))
+              c2
+              (.held c2 (held_insert (.held c2) (c_rcv c2) h)))))))
+
+; Whether one of hs starts where h does and has all h has.
+(def held_has ((hs (list TcpHeld)) (h TcpHeld)) bool
+  (if (is_empty hs) false
+      (and (eq (.seq (head hs)) (.seq h))
+           (and (ge (bytes_len (.body (head hs))) (bytes_len (.body h))) (or (.fin (head hs)) (not (.fin h))))) true
+      (held_has (tail hs) h)))
 
 ; hs, in the order of their sequence numbers counted from rcv, with h in
 ; its place: after any that start where it does.

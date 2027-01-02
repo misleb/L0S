@@ -516,9 +516,51 @@
         (add (check_int "kept" (bytes_len body) 4193)
              (check_bool "no FIN" fin false))))))
 
-; At most tcp_held_limit segments are held: the seventeenth is dropped.
+; At most tcp_held_limit segments are held: the one after is dropped.
 (def test_receive_held_limit () int
-  (check_int "sixteen" (length (.held (after_all (established) (gapped 17 (nil Seg))))) 16))
+  (check_int "the limit" (length (.held (after_all (established) (gapped (add (tcp_held_limit) 1) (nil Seg))))) (tcp_held_limit)))
+
+; The full segments of the widest window are fewer than may be held, so
+; that none is dropped when the first of them was lost.
+(def test_receive_held_window_full () int
+  (check_bool "room for the widest window" (gt (mul (tcp_held_limit) (tcp_our_mss)) (tcp_window_max)) true))
+
+; A segment held already, sent again, is not held twice.
+(def test_receive_held_again () int
+  (let s (from_peer 5010 1001 (tcp_ack) 4096 "zzz")
+    (check_int "one" (length (.held (after_all (established) (cons s (cons s (one s)))))) 1)))
+
+; The connection to a peer that takes selective acknowledgements.
+(def sacking () Conn
+  (.conn (tcp_arrive (.conn (opening)) 0 (Seg 80 49152 5000 1001 (bit_or (tcp_sack_ok) (bit_or (tcp_syn) (tcp_ack))) 4096 1200 (no_data)))))
+
+; xs as words.
+(def ints_text ((xs (list int))) (list int) (unwords (numbers_words xs)))
+
+; What is held is told of as blocks, those that touch as one, the one the
+; last segment is in first: 5010 to 5016 in two, and then 5003.
+(def test_sacks () int
+  (let c (after_all (sacking) (cons (from_peer 5010 1001 (tcp_ack) 4096 "abc") (one (from_peer 5013 1001 (tcp_ack) 4096 "def"))))
+    (add (check_str "one block" (ints_text (tcp_sacks c)) "5010 5016")
+         (add (check_str "the newest first" (ints_text (tcp_sacks (after (after c 0 (from_peer 5003 1001 (tcp_ack) 4096 "x")) 0
+                                                                           (from_peer 5013 1001 (tcp_ack) 4096 "def"))))
+                         "5010 5016 5003 5004")
+              (check_str "none once all came" (ints_text (tcp_sacks (after c 0 (from_peer 5001 1001 (tcp_ack) 4096 "123456789")))) "")))))
+
+; A peer that did not ask for them is told nothing; and there are four
+; blocks at most, a FIN held counted in its own.
+(def test_sacks_limits () int
+  (let held (gapped 6 (nil Seg))
+    (add (check_str "not asked for" (ints_text (tcp_sacks (after_all (established) held))) "")
+         (add (check_int "four" (length (tcp_sacks (after_all (sacking) held))) 8)
+              (check_str "a FIN" (ints_text (tcp_sacks (after (sacking) 0 (from_peer 5004 1001 (bit_or (tcp_fin) (tcp_ack)) 4096 "end")))) "5004 5008")))))
+
+; A SYN says inet takes them, and a SYN and ACK only to a peer that does.
+(def test_sack_offered () int
+  (let asked (tcp_passive 1 10 3 (peer) (Seg 49152 80 7000 0 (bit_or (tcp_syn) (tcp_sack_ok)) 4096 1000 (no_data)) 9000 0)
+    (add (check_bool "a SYN" (seg_has (first_seg (.acts (opening))) (tcp_sack_ok)) true)
+         (add (check_bool "asked" (seg_has (first_seg (.acts asked)) (tcp_sack_ok)) true)
+              (check_bool "not asked" (seg_has (first_seg (.acts (accepting))) (tcp_sack_ok)) false)))))
 
 ; n one-byte segments, each with a gap before it, from 5003 on.
 (def gapped ((n int) (acc (list Seg))) (list Seg)

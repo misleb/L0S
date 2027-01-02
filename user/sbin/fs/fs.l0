@@ -67,14 +67,19 @@
   (match s ((StoreDisk d b) (disk_name_of d)) ((StoreMem m n r fl) (disk_name 0)) ((StoreRam m n p) "tmp")))
 
 ; The most sectors one read or write of the store moves, and its
-; buffer with a disk's driver holds: 64 KB, a client's whole window, and
-; the most a driver takes. An SD card takes nearly as long over a short
-; write as a long one, so the longer the better.
-(def store_chunk () int 128)
+; buffer with a disk's driver holds: 256 KB, four of a client's windows,
+; and the most a driver takes. An SD card takes nearly as long over a
+; short write as a long one, so the longer the better.
+(def store_chunk () int 512)
 
-; The most sectors read from a file at once: 32 KB, L0FS's and FAT32's
-; largest cluster, so that what open files hold goes around.
+; The most sectors read from a file at once to answer a read: 32 KB,
+; L0FS's and FAT32's largest cluster, so that what open files hold goes
+; around.
 (def read_chunk () int 64)
+
+; The most sectors read ahead of a client reading a file in order: 64 KB,
+; its whole window, so that its next read finds all it asks for.
+(def ahead_chunk () int 128)
 
 ; Sectors read, as bytes, and the store after; or why not.
 (data Got (Got Store bytes) (GotNot Store (list int)))
@@ -241,8 +246,11 @@
 ; port, its volumes, the open files by handle, the next handle to give,
 ; the pids it watches, a port of its own the clock answers on, 0 until
 ; it is first asked the time, each client's file window, by its pid, and
-; the metadata each handle's writes have changed and not yet written.
-(data Fs (Fs (stores (array Store)) (port int) (vols (array FsVol)) (handles (Map int Handle)) (next int) (ws (list int)) (cp int) (windows (Map int FsWin)) (dirty (Map int Pending))))
+; the metadata each handle's writes have changed and not yet written;
+; the writes answered and held back to be made as one; the handle to
+; read ahead for once nothing waits, or 0; and the write the disk is at.
+(data Fs (Fs (stores (array Store)) (port int) (vols (array FsVol)) (handles (Map int Handle)) (next int) (ws (list int)) (cp int) (windows (Map int FsWin)) (dirty (Map int Pending))
+              (late (Option Late)) (ahead int) (flying (Option Flying))))
 
 ; What a handle's writes changed of its volume's metadata, kept in
 ; memory until it is closed or its client exits, when it is written,
@@ -263,7 +271,7 @@
 (def fs_new ((s Store) (port int) (vols (array FsVol))) Fs
   (fs_new_on (cons s (nil Store)) port vols))
 (def fs_new_on ((ss (list Store)) (port int) (vols (array FsVol))) Fs
-  (Fs (array_from ss (StoreRam ((MapEmpty int bytes)) 0 0)) port vols ((MapEmpty int Handle)) 1 (nil int) 0 ((MapEmpty int FsWin)) ((MapEmpty int Pending))))
+  (Fs (array_from ss (StoreRam ((MapEmpty int bytes)) 0 0)) port vols ((MapEmpty int Handle)) 1 (nil int) 0 ((MapEmpty int FsWin)) ((MapEmpty int Pending)) ((None Late)) 0 ((None Flying))))
 
 ; Volume vi, the place of its disk among the stores, its partition's
 ; start, and its UUID.
@@ -310,9 +318,9 @@
 
 (def open_handle ((f Fs) (pid int) (vi int) (ei VolRef) (mode int)) Opened
   (match f
-    ((Fs s port vols hs next ws cp wins dirty)
+    ((Fs s port vols hs next ws cp wins dirty late ahead flying)
       (let ws2 (if (any_eq pid ws) ws (watched pid port ws))
-        (Opened (Fs s port vols (map_put hs next (Handle pid vi ei 0 mode (HeldNone))) (add next 1) ws2 cp wins dirty) next)))))
+        (Opened (Fs s port vols (map_put hs next (Handle pid vi ei 0 mode (HeldNone))) (add next 1) ws2 cp wins dirty late ahead flying) next)))))
 
 ; ws, with pid if it can be watched.
 (def watched ((pid int) (port int) (ws (list int))) (list int)
@@ -347,9 +355,9 @@
 ; unmapped.
 (def forget_pid ((f Fs) (pid int)) Fs
   (match (settled_all (.handles f) (map_keys (.handles f)) pid f)
-    ((Fs s port vols hs next ws cp wins dirty)
+    ((Fs s port vols hs next ws cp wins dirty late ahead flying)
       (let u (window_unmapped wins pid)
-        (Fs s port vols (drop_handles hs (map_keys hs) pid) next (drop_int ws pid) cp (map_remove wins pid) dirty)))))
+        (Fs s port vols (drop_handles hs (map_keys hs) pid) next (drop_int ws pid) cp (map_remove wins pid) dirty late ahead flying)))))
 
 ; f with the pending metadata of each of the handles keys that pid
 ; opened written, among hs.
@@ -425,12 +433,12 @@
 ; given back, as one whose exit notice was lost.
 (def window_kept ((f Fs) (pid int) (w FsWin)) Fs
   (match f
-    ((Fs s port vols hs next ws cp wins dirty)
+    ((Fs s port vols hs next ws cp wins dirty late ahead flying)
       (let u (window_unmapped wins pid)
         (match (proc_watch pid port)
-          ((Watched) (Fs s port vols hs next (if (any_eq pid ws) ws (cons pid ws)) cp (map_put wins pid w) dirty))
-          ((WatchNoProc) (let u2 (fs_win_unmapped w) (Fs s port vols hs next ws cp (map_remove wins pid) dirty)))
-          ((WatchFull) (Fs s port vols hs next ws cp (map_put wins pid w) dirty)))))))
+          ((Watched) (Fs s port vols hs next (if (any_eq pid ws) ws (cons pid ws)) cp (map_put wins pid w) dirty late ahead flying))
+          ((WatchNoProc) (let u2 (fs_win_unmapped w) (Fs s port vols hs next ws cp (map_remove wins pid) dirty late ahead flying)))
+          ((WatchFull) (Fs s port vols hs next ws cp (map_put wins pid w) dirty late ahead flying)))))))
 
 (def drop_handles ((hs (Map int Handle)) (keys (list int)) (pid int)) (Map int Handle)
   (if (is_empty keys)
@@ -892,7 +900,7 @@
               ((VolSpan c at count)
                 (let free (if (ge room 0) room
                               (sub (held_limit) (held_total (map_values (.handles f)) (sub 0 (held_bytes held)))))
-                  (match (fetch f vi ei (VolAt k c) cb ahead free)
+                  (match (fetch f vi ei (VolAt k c) cb ahead free (read_chunk))
                     ((FetchFailed f2) (if (is_empty acc) (word f2 -5) (read_done f2 h x acc cb room)))
                     ((Fetched f2 held2 ahead2) (read_on f2 h (Handle p vi ei off mode held2) n acc cb ahead2 free))))))))))))
 
@@ -931,16 +939,21 @@
 ; a failed read. Fetch retries a failed speculative run with just the
 ; requested cluster, since later sectors may fail while the requested
 ; cluster is still readable, and the rest of that request reads no
-; further ahead: each run up to a bad sector would fail in its turn.
+; further ahead: each run up to a bad sector would fail in its turn. A
+; run is of most sectors, and room bytes, at the most, and ends at a
+; multiple of most in the file, so that past a break in the file's
+; clusters the runs are in step again with a client reading as much at
+; a time, whose read then ends where a run does (ahead_of).
 (data Fetched (Fetched Fs Held bool) (FetchFailed Fs))
 
-(def fetch ((f Fs) (vi int) (ei VolRef) (first VolAt) (cb int) (ahead bool) (room int)) Fetched
+(def fetch ((f Fs) (vi int) (ei VolRef) (first VolAt) (cb int) (ahead bool) (room int) (most int)) Fetched
   (match first
     ((VolAt k c)
       (let (v (fs_vol f vi) n (fv_held v ei k)
             sector (fv_cluster_sector v (fs_start f vi) c)
             single (ReadRun first (vol_at_none) n)
-            limit (min room (mul (read_chunk) (vol_sector_size)))
+            most_bytes (mul most (vol_sector_size))
+            limit (min room (sub most_bytes (mod (mul k cb) most_bytes)))
             run (if (and ahead (lt n limit)) (read_run v ei first cb n limit) single))
         (match (fetch_run f vi sector first run ahead)
           ((Fetched f2 held on) (Fetched f2 held on))
@@ -960,12 +973,52 @@
           (Fetched (with_vol_store f vi s2)
                    (Held first last next (if (eq n (bytes_len bs)) bs (bytes_slice bs 0 n))) ahead))))))
 
+; Handle h, if the read just answered, of count bytes, leaves it worth
+; reading ahead for: one of a disk's file read in order, this not its
+; first read, with nothing it holds left to give; or else 0.
+(def ahead_of ((f Fs) (h int) (count int)) int
+  (match (map_get (.handles f) h)
+    ((None) 0)
+    ((Some x)
+      (match x
+        ((Handle p vi ei off mode held)
+          (if (and (gt count 0) (and (gt off count)
+                (and (lt (held_index held off (fv_csize (fs_vol f vi))) 0) (not (store_is_ram (vol_store f vi))))))
+              h
+              0))))))
+
+; f with what comes next of the file its ahead names read and held, for
+; the client's next read to find, if there is any and it fits. A failure
+; is left for that read to meet and tell of.
+(def read_ahead ((f Fs)) Fs
+  (let (h (.ahead f) f1 (.ahead f 0))
+    (match (map_get (.handles f1) h)
+      ((None) f1)
+      ((Some x)
+        (match x
+          ((Handle p vi ei off mode held)
+            (let (v (fs_vol f1 vi) cb (fv_csize v) k (div off cb))
+              (match (if (ge (held_index held off cb) 0) ((None VolSpan)) (fv_read_span v ei off 1 (read_hint held k)))
+                ((None) f1)
+                ((Some span)
+                  (match span
+                    ((VolSpan c at count)
+                      (let room (sub (held_limit) (held_total (map_values (.handles f1)) (sub 0 (held_bytes held))))
+                        (if (lt room cb)
+                            f1
+                            (match (fetch f1 vi ei (VolAt k c) cb true room (ahead_chunk))
+                              ((FetchFailed f2) f2)
+                              ((Fetched f2 held2 on)
+                                (.handles f2 (map_put (.handles f2) h (Handle p vi ei off mode held2))))))))))))))))))
+
 ; ----------------------------------------------------------------- write
 
 ; The bytes of b from i on written to handle h, pid's, read in place:
 ; from where it is, or for mode 3 at the file's end; all of them, or -6
 ; if the volume has no room. Planned only: written makes it, once it is
-; answered. -5 if one before it was answered and then failed.
+; answered, or held_back with those before it, which it goes on from if
+; they are this handle's. -5 if one before it was answered and then
+; failed.
 (def do_write ((f Fs) (pid int) (h int) (b bytes) (i int)) Answered
   (match (handle_of f pid h)
     ((None) (word f -5))
@@ -974,50 +1027,225 @@
         ((Handle p vi ei off mode held)
           (if (or (eq mode 1) (eq mode (mode_lost)))
               (word f -5)
-              (match (fv_entry (fs_vol f vi) ei)
-                ((VolNone) (word f -5))
-                ((VolDir name first) (word f -5))
-                ((VolFile name size first exec)
-                  (let at (if (eq mode 3) size (min off size))
-                    (match (fv_write (fs_vol f vi) ei at (sub (bytes_len b) i) (held_at held))
-                      ((FvNoSpace) (word f -6))
-                      ((FvWrote v2 spans fresh marked)
-                        (AnsweredWrite f (sub (bytes_len b) i) (Planned h at size b i v2 spans fresh marked)))))))))))))
+              (match (write_from f h (WriteFrom (fs_vol f vi) off (held_at held)))
+                ((WriteFrom v off2 hint)
+                  (match (fv_entry v ei)
+                    ((VolNone) (word f -5))
+                    ((VolDir name first) (word f -5))
+                    ((VolFile name size first exec)
+                      (let at (if (eq mode 3) size (min off2 size))
+                        (match (fv_write v ei at (sub (bytes_len b) i) hint)
+                          ((FvNoSpace) (word f -6))
+                          ((FvWrote v2 spans fresh marked)
+                            (AnsweredWrite f (sub (bytes_len b) i) (Planned h at size b i v2 spans fresh marked)))))))))))))))
 
-; f with the write p made: its handle as it was when p was planned, as
-; nothing is served between the two.
-(def written ((f Fs) (p Planned)) Fs
+; Where a handle's next write goes on from: the volume as the writes
+; before it leave it, the handle's place in the file, and a place in the
+; file's chain to walk on from.
+(data WriteFrom (WriteFrom (v Fv) (off int) (hint VolAt)))
+
+; w, or, if f holds back writes to handle h, or the disk is at one,
+; where the last of them leaves it.
+(def write_from ((f Fs) (h int) (w WriteFrom)) WriteFrom
+  (match (.late f)
+    ((Some l) (planned_end (.p l) (.n l) h w))
+    ((None)
+      (match (.flying f)
+        ((Some y) (planned_end (.p y) (.n y) h w))
+        ((None) w)))))
+
+; Where p, a write of n bytes, leaves handle h, or w if it is another's.
+(def planned_end ((p Planned) (n int) (h int) (w WriteFrom)) WriteFrom
+  (match p
+    ((Planned h1 at size b i v2 spans fresh marked)
+      (if (eq h h1)
+          (WriteFrom v2 (add at n) (fv_spans_end v2 spans at n))
+          w))))
+
+; Writes to one handle answered and not yet made, each going on from the
+; one before, to be made as one: as a card takes some milliseconds over
+; each request, however long. They are p, with its bytes left out, which
+; are parts, from their start, the last first, n in all; and the first came at since.
+(data Late (Late (p Planned) (parts (list bytes)) (n int) (since int)))
+
+; The most bytes held back, one request of the disk; and how long any
+; are, 50 ms, in which a client writing on sends as many.
+(def late_limit () int (mul (store_chunk) (vol_sector_size)))
+(def late_ns () int 50000000)
+
+; A write asked of the disk, its answer not yet taken: p, its bytes left
+; out, n of them, on volume vi, asked at since; and how it went, empty
+; for well, once that is known. Until it is confirmed the file is as it
+; was before it, in f, and only more writes to its handle are served,
+; held back in turn, so that a client sends the next of its file while
+; the card, which takes some 20 ms over 256 KB, is at the last.
+(data Flying (Flying (p Planned) (n int) (vi int) (since int) (why (Option (list int)))))
+
+; f after the write p, answered at now: held back, with those before it
+; it goes on from, until there is no room for another as long. One to a
+; RAM file system, which gains nothing by it, is made at once.
+(def held_back ((f Fs) (p Planned) (now int)) Fs
   (match (map_get (.handles f) (.h p))
     ((None) f)
     ((Some x)
-      (match p
-        ((Planned h at size b i v2 spans fresh marked) (written_to f h x at size b i v2 spans fresh marked))))))
+      (match x
+        ((Handle pid vi ei off mode held)
+          (if (store_is_ram (vol_store f vi))
+              (written f p)
+              (let (piece (bytes_slice (.b p) (.i p) (bytes_len (.b p)))
+                    k (bytes_len piece)
+                    l (match (.late f)
+                        ((None) (Late (.i (.b p (bytes_from_list "")) 0) (cons piece (nil bytes)) k now))
+                        ((Some l0) (late_more l0 p piece)))
+                    f2 (.late f (Some l)))
+                (if (gt (add (.n l) k) (late_limit)) (launched f2 now) f2))))))))
 
-; The spans written, the data and nothing else: the metadata that
-; changed, the marks of the clusters linked and the entry, if its size
-; or first cluster did, kept in memory in v2 and owed by handle h
-; (Pending), for its close to write after a flush, so that a run of
-; writes costs the disk only their data. The handle moved past the
-; bytes, holding the place of the cluster it wrote last, for the next
-; write to walk on from, and the file's readers holding none of its
-; bytes; they read v2, so they see the new size at once. If the disk
-; fails it, the file's metadata is as it was, and the handle is lost.
-(def written_to ((f Fs) (h int) (x Handle) (at int) (size int) (b bytes) (i int) (v2 Fv) (spans (list VolSpan)) (fresh (list int)) (marked (list int))) Fs
+; l with the write p, of the bytes piece, which goes on from it: the
+; volume as p leaves it, the file's old size as it was before l.
+(def late_more ((l Late) (p Planned) (piece bytes)) Late
+  (match l
+    ((Late p0 parts n since)
+      (match p0
+        ((Planned h at size b i v spans fresh marked)
+          (match p
+            ((Planned h1 at1 size1 b1 i1 v1 spans1 fresh1 marked1)
+              (Late (Planned h at size b i v1 (spans_joined spans spans1) (append fresh fresh1) (append marked marked1))
+                    (cons piece parts) (add n (bytes_len piece)) since))))))))
+
+; The spans a and then b, the last of a and the first of b made one if
+; they meet inside a cluster.
+(def spans_joined ((a (list VolSpan)) (b (list VolSpan))) (list VolSpan)
+  (if (or (is_empty a) (is_empty b))
+      (append a b)
+      (match (last a)
+        ((VolSpan c off k)
+          (match (head b)
+            ((VolSpan c2 off2 k2)
+              (if (and (eq c c2) (eq (add off k) off2))
+                  (append (take a (sub (length a) 1)) (cons (VolSpan c off (add k k2)) (tail b)))
+                  (append a b))))))))
+
+; f with the writes it holds back made, as one, and their outcome known;
+; as it was if it holds none.
+(def landed ((f Fs)) Fs (confirmed (launched f 0)))
+
+; f with the writes it holds back asked of the disk at now, as one, once
+; the write before them is confirmed, which loses them if it failed.
+(def launched ((f Fs) (now int)) Fs
+  (let g (confirmed f)
+    (match (.late g)
+      ((None) g)
+      ((Some l)
+        (sent_off (.late g ((None Late))) (.b (.p l) (bytes_concat (rev (.parts l)))) now)))))
+
+; Whether the request in b writes to the handle f holds back writes to,
+; or whose write the disk is at. Any other is served only once they are
+; made.
+(def writes_on ((f Fs) (b bytes)) bool
+  (let h (match (.late f)
+           ((Some l) (.h (.p l)))
+           ((None) (match (.flying f) ((Some y) (.h (.p y))) ((None) 0))))
+    (if (eq h 0)
+        false
+        (let (i (add (header_len) 4)
+              j (if (bytes_is_at b i "write ") 6 (bytes_is_at b i "writew ") 7 0))
+          (and (gt j 0) (eq (decimal_at b (add i j) 0) h))))))
+
+; f with the write p made, and its outcome known.
+(def written ((f Fs) (p Planned)) Fs (confirmed (sent_off f p 0)))
+
+; f with the write p asked of its disk at now, its data and nothing
+; else, and flying: its outcome waited for only by confirmed, if p is one
+; run of clusters, or else known already.
+(def sent_off ((f Fs) (p Planned) (now int)) Fs
+  (match (map_get (.handles f) (.h p))
+    ((None) f)
+    ((Some x)
+      (match x
+        ((Handle pid vi ei off mode held)
+          (match p
+            ((Planned h at size b i v2 spans fresh marked)
+              (match (vol_store_out f vi)
+                ((StoreOut s f1)
+                  (match (spans_begun s v2 (fs_start f1 vi) spans b i fresh at size)
+                    ((Begun s2 why)
+                      (.flying (with_vol_store f1 vi s2)
+                               (Some (Flying (Planned h at size (bytes_from_list "") 0 v2 spans fresh marked)
+                                             (sub (bytes_len b) i) vi now why))))))))))))))
+
+; The store after spans were written, or asked to be: how it went, empty
+; for well, or none if the disk has yet to answer.
+(data Begun (Begun Store (Option (list int))))
+
+; write_spans, but a disk asked for spans of one run is not waited for.
+(def spans_begun ((s Store) (v Fv) (start int) (spans (list VolSpan)) (b bytes) (i int) (fresh (list int)) (at int) (size int)) Begun
+  (if (one_run s v start spans)
+      (match (run_patch v start spans i fresh (lt (add at (spans_bytes spans 0)) size))
+        ((Patch sector count keep off j)
+          (let why (patch_begun s sector count keep off b i j)
+            (Begun s (if (is_empty why) ((None (list int))) (Some why))))))
+      (match (write_spans s v start spans b i fresh at size)
+        ((PutNot s2 why) (Begun s2 (Some why)))
+        ((Put s2) (Begun s2 (Some ""))))))
+
+; Whether s is a disk and spans one run on it, so one request.
+(def one_run ((s Store) (v Fv) (start int) (spans (list VolSpan))) bool
+  (match s
+    ((StoreMem m n r fl) false)
+    ((StoreRam m n p) false)
+    ((StoreDisk d buf)
+      (if (is_empty spans)
+          false
+          (match (head spans)
+            ((VolSpan c off k) (eq (run_spans v start (tail spans) c (add off k) 1) (length spans))))))))
+
+; f with the write the disk is at, if any, done, its answer waited for.
+; The metadata that changed, the marks of the clusters linked and the
+; entry, if its size or first cluster did, is kept in memory and owed by
+; its handle (Pending), for its close to write after a flush, so that a
+; run of writes costs the disk only their data. The handle is moved past
+; the bytes, holding the place of the cluster it wrote last, for the
+; next write to walk on from, and the file's readers hold none of its
+; bytes; they see the new size at once. If the disk failed it, the
+; file's metadata is as it was, the handle is lost, and so are the
+; writes held back to go on from it.
+(def confirmed ((f Fs)) Fs
+  (match (.flying f)
+    ((None) f)
+    ((Some y)
+      (match y
+        ((Flying p n vi since known)
+          (let (why (match known ((Some w) w) ((None) (store_write_ended (vol_store f vi))))
+                f1 (.flying f ((None Flying))))
+            (match (map_get (.handles f1) (.h p))
+              ((None) f1)
+              ((Some x) (if (is_empty why) (write_kept f1 p n x) (write_lost f1 p x why))))))))))
+
+; How the write asked of s's disk went: empty, or why it failed.
+(def store_write_ended ((s Store)) (list int)
+  (match s
+    ((StoreDisk d buf) (disk_write_ended d))
+    ((StoreMem m n r fl) "")
+    ((StoreRam m n p) "")))
+
+; f after p, a write of n bytes to the handle x, was made.
+(def write_kept ((f Fs) (p Planned) (n int) (x Handle)) Fs
   (match x
-    ((Handle p vi ei off mode held)
-      (let (n (sub (bytes_len b) i)
-            same (eq (fv_entry v2 ei) (fv_entry (fs_vol f vi) ei)))
-        (match (vol_store_out f vi)
-          ((StoreOut s f1)
-            (match (write_spans s v2 (fs_start f1 vi) spans b i fresh at size)
-              ((PutNot s2 why)
-                (let (said (warn_as "fs" (append "a write was lost: " why))
-                      f2 (unheld (with_vol_store f1 vi s2) vi ei false))
-                  (.handles f2 (map_put (.handles f2) h (Handle p vi ei off (mode_lost) (HeldNone))))))
-              ((Put s2)
-                (let f2 (pending_more (with_vol (unheld (with_vol_store f1 vi s2) vi ei false) vi v2) h vi marked
-                                      (if same (nil VolRef) (one ei)))
-                  (.handles f2 (map_put (.handles f2) h (Handle p vi ei (add at n) mode (HeldPlace (fv_spans_end v2 spans at n))))))))))))))
+    ((Handle pid vi ei off mode held)
+      (match p
+        ((Planned h at size b i v2 spans fresh marked)
+          (let (same (eq (fv_entry v2 ei) (fv_entry (fs_vol f vi) ei))
+                f2 (pending_more (with_vol (unheld f vi ei false) vi v2) h vi marked
+                                 (if same (nil VolRef) (one ei))))
+            (.handles f2 (map_put (.handles f2) h (Handle pid vi ei (add at n) mode (HeldPlace (fv_spans_end v2 spans at n)))))))))))
+
+; f after p, a write to the handle x, failed, as why says.
+(def write_lost ((f Fs) (p Planned) (x Handle) (why (list int))) Fs
+  (match x
+    ((Handle pid vi ei off mode held)
+      (let (said (warn_as "fs" (append "a write was lost: " why))
+            f2 (unheld (.late f ((None Late))) vi ei false))
+        (.handles f2 (map_put (.handles f2) (.h p) (Handle pid vi ei off (mode_lost) (HeldNone))))))))
 
 ; The store flushed once p's writes have been made; p, if they failed.
 (def flushed_after ((p Put)) Put
@@ -1061,12 +1289,21 @@
 (def spans_bytes ((spans (list VolSpan)) (n int)) int
   (if (is_empty spans) n (match (head spans) ((VolSpan c off k) (spans_bytes (tail spans) (add n k))))))
 
-; The run of spans, the bytes of b from i on, written in one patch from
-; the first's cluster: its first sector read first if the first span
+; The run of spans, the bytes of b from i on, written in one patch.
+(def write_run ((s Store) (v Fv) (start int) (run (list VolSpan)) (b bytes) (i int) (fresh (list int)) (more bool)) Put
+  (match (run_patch v start run i fresh more)
+    ((Patch sector count keep at j) (store_patch s sector count keep at b i j))))
+
+; Where a run's bytes go: count sectors from sector, those there kept
+; around them if keep, the bytes, up to j of what holds them, at at.
+(data Patch (Patch int int bool int int))
+
+; The patch of a run of spans, its bytes from i on, from the first's
+; cluster: its first sector is read first if the first span
 ; starts in one and its cluster is not fresh, or its last if the last
 ; ends in one, the file goes on past it (more), and its cluster is not
 ; fresh.
-(def write_run ((s Store) (v Fv) (start int) (run (list VolSpan)) (b bytes) (i int) (fresh (list int)) (more bool)) Put
+(def run_patch ((v Fv) (start int) (run (list VolSpan)) (i int) (fresh (list int)) (more bool)) Patch
   (match (head run)
     ((VolSpan c off k)
       (match (last run)
@@ -1078,25 +1315,35 @@
                 count (add (sub (div (sub end 1) ss) s0) 1)
                 keep (or (and (not (any_eq c fresh)) (not (eq (mod off ss) 0)))
                          (and (not (any_eq cl fresh)) (and more (not (eq (mod (add offl kl) ss) 0))))))
-            (store_patch s (add (fv_cluster_sector v start c) s0) count keep (sub off (mul s0 ss)) b i (add i bk))))))))
+            (Patch (add (fv_cluster_sector v start c) s0) count keep (sub off (mul s0 ss)) (add i bk))))))))
 
 ; count sectors from sector with the bytes of b from i up to j at at in
 ; them: what was there before kept around them if keep, and zeros if
 ; not. A disk's sectors are patched in its buffer, the piece copied there
 ; from b in place; memory's are spliced.
 (def store_patch ((s Store) (sector int) (count int) (keep bool) (at int) (b bytes) (i int) (j int)) Put
-  (let n (mul count (vol_sector_size))
-    (match s
-      ((StoreDisk d buf)
-        (let why (if keep (disk_read d buf sector count) "")
-          (if (not (is_empty why))
-              (PutNot s why)
-              (let (z (if keep 0 (let h (disk_zero buf 0 at) (disk_zero buf (add at (sub j i)) (sub n (add at (sub j i))))))
-                    p (disk_put_range buf at b i j)
-                    why2 (disk_write d buf sector count))
-                (if (is_empty why2) (Put s) (PutNot s why2))))))
-      ((StoreMem m sn r fl) (store_spliced s sector count keep at (bytes_slice b i j)))
-      ((StoreRam m sn p) (store_spliced s sector count keep at (bytes_slice b i j))))))
+  (match s
+    ((StoreDisk d buf)
+      (let (why (patch_begun s sector count keep at b i j)
+            why2 (if (is_empty why) (disk_write_ended d) why))
+        (if (is_empty why2) (Put s) (PutNot s why2))))
+    ((StoreMem m sn r fl) (store_spliced s sector count keep at (bytes_slice b i j)))
+    ((StoreRam m sn p) (store_spliced s sector count keep at (bytes_slice b i j)))))
+
+; store_patch on a disk, as far as asking for the write, whose answer is
+; still to be taken (store_write_ended): empty, or why it was not asked.
+(def patch_begun ((s Store) (sector int) (count int) (keep bool) (at int) (b bytes) (i int) (j int)) (list int)
+  (match s
+    ((StoreMem m sn r fl) "not a disk")
+    ((StoreRam m sn p) "not a disk")
+    ((StoreDisk d buf)
+      (let why (if keep (disk_read d buf sector count) "")
+        (if (not (is_empty why))
+            why
+            (let (end (add at (sub j i))
+                  z (if keep 0 (let h (disk_zero buf 0 at) (disk_zero buf end (sub (mul count (vol_sector_size)) end))))
+                  p (disk_put_range buf at b i j))
+              (disk_write_begun d buf sector count)))))))
 
 ; store_patch's in memory: the sectors read, with piece put in at at, and
 ; written back; or, with nothing to keep, piece with zeros around it.
@@ -1535,10 +1782,10 @@
 ; 0 and how many.
 (def vols_joined ((f Fs) (vols (list FsVol))) Answered
   (match f
-    ((Fs s port old hs next ws cp wins dirty)
+    ((Fs s port old hs next ws cp wins dirty late ahead flying)
       (let (vols2 (vols_array (append (array_to_list old) vols))
             m (mount_new port vols2 (labels_of vols (nil (list int)))))
-        (Answered (Fs s port vols2 hs next ws cp wins dirty) 0 (digits (length vols)))))))
+        (Answered (Fs s port vols2 hs next ws cp wins dirty late ahead flying) 0 (digits (length vols)))))))
 
 ; The labels of vols, after the reversed acc.
 (def labels_of ((vols (list FsVol)) (acc (list (list int)))) (list (list int))
@@ -1570,9 +1817,9 @@
 ; f, and the time now, as Timed says.
 (def now_ms ((f Fs)) Timed
   (match f
-    ((Fs s port vols hs next ws cp wins dirty)
+    ((Fs s port vols hs next ws cp wins dirty late ahead flying)
       (let cp2 (if (eq cp 0) (port_new) cp)
-        (Timed (Fs s port vols hs next ws cp2 wins dirty)
+        (Timed (Fs s port vols hs next ws cp2 wins dirty late ahead flying)
                (add (mul (clock_seconds cp2) 1000) (mod (div (clock_ns) 1000000) 1000)))))))
 
 ; What the clock says the time is, in seconds, its answer to rp; 0 if
@@ -1590,7 +1837,7 @@
 ; random, the clock's mixer's, salted with salt.
 (def fresh_uuid ((f Fs) (ms int) (salt int)) Uuid
   (match f
-    ((Fs s port vols hs next ws cp wins dirty)
+    ((Fs s port vols hs next ws cp wins dirty late ahead flying)
       (match (random_bytes cp 10)
         ((Ok noise) (uuid_v7 ms noise))
         ((Err why) (uuid_new ms salt))))))
@@ -1816,12 +2063,12 @@
 ; and its label, the volume made though it cannot be mounted.
 (def mounted_new ((f Fs) (fv FsVol)) Answered
   (match f
-    ((Fs s port vols hs next ws cp wins dirty)
+    ((Fs s port vols hs next ws cp wins dirty late ahead flying)
       (match fv
         ((FsVol di start u v)
           (let (vols2 (vols_array (append (array_to_list vols) (cons fv (nil FsVol))))
                 m (mount_new port vols2 (cons (fv_label v) (nil (list int)))))
-            (Answered (Fs s port vols2 hs next ws cp wins dirty) 0 (fv_label v))))))))
+            (Answered (Fs s port vols2 hs next ws cp wins dirty late ahead flying) 0 (fv_label v))))))))
 
 ; ---------------------------------------------------------------- rescan
 
@@ -1936,7 +2183,7 @@
 (def do_rescan ((f Fs)) Answered
   (match (rescan f)
     ((Rescanned a labels gone)
-      (let (port (match f ((Fs s port vols hs next ws cp wins dirty) port))
+      (let (port (match f ((Fs s port vols hs next ws cp wins dirty late ahead flying) port))
             u (unmount_gone port gone)
             m (mount_new port (.vols (after_answer a)) labels))
         a))))
@@ -1986,13 +2233,33 @@
     (match (turns_next t2)
       ((TurnNotice m t3) (serve_notice f t3 m))
       ((TurnRequest m t3) (serve (answered f m) t3))
-      ((TurnNone t3)
-        (match (port_receive_set)
-          ((SetRecvFailed) (complain "lost its ports"))
-          ((SetMessage p m)
-            (match m
-              ((RecvFailed) (serve f t3))
-              ((Message from b) (serve f (taken t3 from b))))))))))
+      ((TurnNone t3) (idle f t3)))))
+
+; The next message to come, on any of fs's ports, taken into t and served.
+(def waited_for ((f Fs) (t Turns)) int
+    (match (port_receive_set)
+      ((SetRecvFailed) (complain "lost its ports"))
+      ((SetMessage p m)
+        (match m
+          ((RecvFailed) (serve f t))
+          ((Message from b) (serve f (taken t from b)))))))
+
+; With nothing waiting but t: a file read ahead of its client; or the
+; writes held back asked for, or the one the disk is at confirmed, once
+; they have been long enough, and until then the alarm set to wake fs
+; for it; or the next message waited for.
+(def idle ((f Fs) (t Turns)) int
+  (if (gt (.ahead f) 0)
+      (serve (read_ahead (confirmed f)) t)
+      (let since (match (.late f)
+                   ((Some l) (.since l))
+                   ((None) (match (.flying f) ((Some y) (.since y)) ((None) -1))))
+        (if (lt since 0)
+            (waited_for f t)
+            (let (due (add since (late_ns)) now (clock_ns))
+              (if (or (ge now due) (not (eq (alarm_at (.port f) due) 0)))
+                  (serve (launched f now) t)
+                  (waited_for f t)))))))
 
 ; t with every message waiting on fs's ports taken, as
 ; port_try_receive_set gives them, oldest first, until none is.
@@ -2015,7 +2282,7 @@
 ; The notice m served, and then the rest, t.
 (def serve_notice ((f Fs) (t Turns) (m Message)) int
   (match (exit_of m)
-    ((Exited pid status) (serve (forget_pid f pid) (turns_drop t pid)))
+    ((Exited pid status) (serve (forget_pid (landed f) pid) (turns_drop t pid)))
     ((NotExit)
       (match m
         ((RecvFailed) (serve f t))
@@ -2029,10 +2296,20 @@
   (match m
     ((RecvFailed) f)
     ((Message from b)
-      (match (obey_msg f from b)
-        ((Answered f2 w bs) (let s (reply_sent b (bytes_from_list (fs_reply_bytes w bs))) f2))
-        ((AnsweredData f2 w d) (let s (reply_sent b (fs_reply_data w d)) f2))
-        ((AnsweredWrite f2 w p) (let s (reply_sent b (bytes_from_list (fs_reply_bytes w ""))) (written f2 p)))))))
+      (match (obey_msg (if (writes_on f b) f (landed f)) from b)
+        ((Answered f2 w bs) (let s (reply_sent b (bytes_from_list (fs_reply_bytes w bs))) (ahead_noted f2 b w)))
+        ((AnsweredData f2 w d) (let s (reply_sent b (fs_reply_data w d)) (ahead_noted f2 b w)))
+        ((AnsweredWrite f2 w p) (let s (reply_sent b (bytes_from_list (fs_reply_bytes w ""))) (held_back f2 p (clock_ns))))))))
+
+; f, the request in b answered with w, noting the handle to read ahead
+; for if b was a read that leaves one.
+(def ahead_noted ((f Fs) (b bytes) (w int)) Fs
+  (let (i (add (header_len) 4)
+        j (if (bytes_is_at b i "read ") 5 (bytes_is_at b i "readw ") 6 0))
+    (if (eq j 0)
+        f
+        (let h (ahead_of f (decimal_at b (add i j) 0) w)
+          (.ahead f h)))))
 
 ; reply sent to the reply port of the request whose message's bytes are
 ; b, if it names one: 0. A client gone or slow is no matter, as for any
@@ -2381,8 +2658,8 @@
         r (name_register_or_why port "fs"))
     (if (is_empty r)
         (match f
-          ((Fs s p vs hs next ws cp wins dirty)
-            (let f2 (Fs s port (vols_array (append kept vols)) hs next ws cp wins dirty)
+          ((Fs s p vs hs next ws cp wins dirty late ahead flying)
+            (let f2 (Fs s port (vols_array (append kept vols)) hs next ws cp wins dirty late ahead flying)
               (match (port_set (cons port others))
                 ((PortSetMade) (serve (late_disks f2 (disk_names)) (turns_new)))
                 ((PortSetNotYours) (complain "its ports are not its own"))

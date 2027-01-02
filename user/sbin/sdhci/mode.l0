@@ -1,8 +1,10 @@
-; mode.l0 -- choose and verify the SD bus mode at 3.3 V. Check the
-; selected read path against data collected by PIO at default settings.
+; mode.l0 -- choose and verify the SD bus mode at 3.3 V; uhs.l0 has the one
+; at 1.8 V. Check the selected read path against data collected by PIO at
+; default settings.
 
-; High Speed's target clock, in kHz.
+; High Speed's target clock, in kHz, and SDR50's.
 (def high_khz () int 50000)
+(def sdr50_khz () int 100000)
 
 ; Read the SCR or set four data lines, after CMD55.
 (def cmd_scr () SdCmd (SdCmd 51 0 (Resp48) true))
@@ -11,8 +13,9 @@
 ; CMD6 asks for or switches to function 1 of the timing group.
 (def cmd_speed ((select bool)) SdCmd (SdCmd 6 (if select 2164260849 16777201) (Resp48) true))
 
-; The timing at 3.3 V. The controller can divide to a lower actual clock.
-(data SdTiming (DefaultSpeed) (HighSpeed))
+; The timing: the first two at 3.3 V, and SDR50 at 1.8 V. The controller
+; can divide to a lower actual clock.
+(data SdTiming (DefaultSpeed) (HighSpeed) (Sdr50))
 
 ; The verified width and timing, with reasons for unavailable modes.
 (data CardBus (CardBus (lines int) (timing SdTiming) (why (list int))))
@@ -25,12 +28,16 @@
 
 ; The clock limit for the selected timing.
 (def timing_khz ((timing SdTiming)) int
-  (match timing ((DefaultSpeed) (data_khz)) ((HighSpeed) (high_khz))))
+  (match timing ((DefaultSpeed) (data_khz)) ((HighSpeed) (high_khz)) ((Sdr50) (sdr50_khz))))
 
-; Update the four-line, eight-line and High Speed bits, preserving DMA.
+; Whether the timing is faster than the default speed.
+(def timing_fast ((timing SdTiming)) bool (not (eq timing (DefaultSpeed))))
+
+; Update the four-line, eight-line and High Speed bits, preserving DMA;
+; SDR50 has the last too, as Linux sets it.
 (def bus_control ((ctrl int) (lines int) (timing SdTiming)) int
   (bit_or (bit_and ctrl 217)
-    (bit_or (if (eq lines 4) 2 0) (if (eq timing (HighSpeed)) 4 0))))
+    (bit_or (if (eq lines 4) 2 0) (if (timing_fast timing) 4 0))))
 
 ; The card's SCR is eight bytes. The 4-bit flag is bit 2 of byte 1.
 (def scr_wide ((scr bytes)) bool
@@ -140,6 +147,10 @@
     ((Err why) ((Err SelectedCard (list int)) why))
     ((Ok c) ((Ok SelectedCard (list int)) (SelectedCard c (default_bus why))))))
 
+; The most sectors a mode's check reads in one request: 64 KB, which the
+; first is read at Default Speed by words, slowly.
+(def probe_sectors () int 128)
+
 ; Scratch space for one request and the slot's read path.
 (data ModeProbe (ModeProbe (scratch IoRegion) (dma ReadDma)))
 
@@ -147,7 +158,7 @@
 (def with_probe ((r IoRegion) (mhz int) (s SelectedCard) (dma ReadDma)
                  (probe (fn (IoRegion ModeProbe int SelectedCard) (Result SelectedCard (list int)))))
   (Result SelectedCard (list int))
-  (let pages (pages_for (mul (min (disk_max_sectors) (.sectors (.card s))) 512))
+  (let pages (pages_for (mul (min (probe_sectors) (.sectors (.card s))) 512))
     (match (shm_alloc pages)
       ((ShmPages va) (probe_card r mhz s dma va pages probe))
       ((ShmNoRoom) (without_probe s))
@@ -186,7 +197,7 @@
               ((ReadPio reason) (moved r (Polled) c q 0 count true))
               ((ReadAdma mode table va bus buffer data_va addrs)
                 (match (read_adma r (Polled) c (.dma p) q 0 count)
-                  ((ReadDone) "")
+                  ((MoveDone) "")
                   ((SafeRetry reason) reason)
                   ((NeedsRecovery reason) reason))))
         b (if (is_empty why) (region_get_bytes q 0 (mul count 512)) (bytes_from_list ""))
@@ -248,7 +259,7 @@
 
 ; Whether a request read by DMA gives the bytes it does by words.
 (def dma_agrees ((r IoRegion) (p ModeProbe) (mhz int) (s SelectedCard)) (Result SelectedCard (list int))
-  (let count (min (disk_max_sectors) (.sectors (.card s)))
+  (let count (min (probe_sectors) (.sectors (.card s)))
     (match (probe_bulk r (.dma p (ReadPio "")) (.card s) count)
       ((Err why) ((Err SelectedCard (list int)) (append "the check by words failed: " why)))
       ((Ok b)
@@ -262,7 +273,7 @@
   (match (bus_reference r (.scratch p) (.card s))
     ((Err why) ((Err SelectedCard (list int)) (append "cannot verify the default bus: " why)))
     ((Ok ref)
-      (let count (min (disk_max_sectors) (.sectors (.card s)))
+      (let count (min (probe_sectors) (.sectors (.card s)))
         (match (probe_bulk r (.dma p (ReadPio "")) (.card s) count)
           ((Err why) (reset_checked r (.scratch p) mhz ref (append "bulk reference failed: " why)))
           ((Ok b) (select_width r p mhz s (ModeReference ref count b))))))))
@@ -329,16 +340,16 @@
         ((Ok SelectedCard (list int)) (.bus s (CardBus 4 (DefaultSpeed) note)))
         (reset_checked r (.scratch p) mhz (.single ref) (append note ", four-line recovery failed")))))
 
-; A transfer error drops High Speed first, otherwise drops four lines.
+; A transfer error drops High Speed or SDR50 first, otherwise drops four lines.
 (def recover_width ((bus CardBus)) bool
-  (and (eq (.timing bus) (HighSpeed)) (eq (.lines bus) 4)))
+  (and (timing_fast (.timing bus)) (eq (.lines bus) 4)))
 
 ; A fresh default-mode reference accounts for writes since initialization.
 (def recover_wide ((r IoRegion) (p ModeProbe) (mhz int) (s SelectedCard)) (Result SelectedCard (list int))
   (match (bus_reference r (.scratch p) (.card s))
     ((Err why) ((Err SelectedCard (list int)) why))
     ((Ok ref)
-      (let count (min (disk_max_sectors) (.sectors (.card s)))
+      (let count (min (probe_sectors) (.sectors (.card s)))
         (match (probe_bulk r (.dma p (ReadPio "")) (.card s) count)
           ((Err why) (reset_checked r (.scratch p) mhz ref (append "bulk recovery reference failed: " why)))
           ((Ok b) (restore_width r p mhz s (ModeReference ref count b))))))))
@@ -353,11 +364,14 @@
   (and (eq (.cid a) (.cid b)) (and (eq (.sectors a) (.sectors b)) (eq (.high a) (.high b)))))
 
 ; A full host reset quiesces DMA before CMD0 resets the card. Publish only
-; the returned mode, and never reselect High Speed during error recovery.
+; the returned mode, and never reselect High Speed or SDR50 during error
+; recovery; card_up gives the card its 3.3 V back.
 (def recover_bus ((r IoRegion) (mhz int) (c Card) (bus CardBus) (dma ReadDma)) (Result SelectedCard (list int))
   (let (wide (recover_width bus)
         why (if (eq (.timing bus) (HighSpeed))
                 (.why (bus_note bus "High Speed disabled after a transfer error"))
+                (eq (.timing bus) (Sdr50))
+                (.why (bus_note bus "SDR50 disabled after a transfer error"))
                 (eq (.lines bus) 4)
                 (.why (bus_note bus "four lines disabled after a transfer error"))
                 (.why bus)))

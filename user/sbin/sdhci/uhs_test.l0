@@ -1,0 +1,96 @@
+; uhs_test.l0 -- tests of uhs.l0's commands, answers and pins, worked out
+; from the SD specification's tables; the switch itself is tried on QEMU
+; by tests/sdhci.sh.
+
+; word, count times.
+(def repeated ((count int) (word (list int))) (list int)
+  (if (le count 0) (nil int) (append word (repeated (sub count 1) word))))
+
+; CMD6's status with byte 13, what group 1 offers, and byte 16, what was
+; chosen.
+(def uhs_status ((offered int) (chosen int)) bytes
+  (bytes_from_list (append (repeated 13 "\x00")
+    (cons offered (append "\x00\x00" (cons chosen (repeated 47 "\x00")))))))
+
+; SDR50 is function 2: bit 2 of what is offered, and 2 once chosen; 15 is
+; the card's refusal.
+(def test_sdr50_answers () int
+  (add (check_true "offered" (switch_supports_sdr50 (uhs_status 4 0)))
+    (add (check_bool "High Speed only" (switch_supports_sdr50 (uhs_status 3 0)) false)
+      (check_str "chosen, refused, High Speed"
+        (unwords (cons (bool_word (switch_selected_sdr50 (uhs_status 4 242)))
+          (cons (bool_word (switch_selected_sdr50 (uhs_status 4 255)))
+            (cons (bool_word (switch_selected_sdr50 (uhs_status 4 1))) (nil (list int))))))
+        "yes no no"))))
+
+; b, as a word.
+(def bool_word ((b bool)) (list int) (if b "yes" "no"))
+
+; A status cut short offers nothing and has chosen nothing.
+(def test_sdr50_short_answer () int
+  (let short (bytes_from_list "\x00\x00")
+    (add (check_bool "offered" (switch_supports_sdr50 short) false)
+         (check_bool "chosen" (switch_selected_sdr50 short) false))))
+
+; The pins' levels and directions as hex words: pin 3 chooses 1.8 V, and
+; pin 4 is the card's power.
+(def test_pin_set () int
+  (add (check_str "1.8 V on" (hex_digits (pin_set 16 (pin_sd_1v8) true) 8) "00000018")
+    (add (check_str "power off, the rest kept" (hex_digits (pin_set 4294967295 (pin_sd_power) false) 8) "ffffffef")
+         (check_str "off already" (hex_digits (pin_set 16 (pin_sd_1v8) false) 8) "00000010"))))
+
+; 1.8 V is tried only with both pins outputs and the card's power on.
+(def test_pins_usable () int
+  (add (check_true "as the Pi's firmware leaves them" (pins_usable (SupplyPins 16 0)))
+    (add (check_bool "either an input" (or (pins_usable (SupplyPins 16 8)) (pins_usable (SupplyPins 16 16))) false)
+         (check_bool "power off, or no pins" (or (pins_usable (SupplyPins 0 0)) (pins_usable (NoSupplyPins "none"))) false))))
+
+; A card left at 1.8 V is known by pin 3.
+(def test_pins_at_1v8 () int
+  (add (check_true "left at 1.8 V" (pins_at_1v8 (SupplyPins 24 0)))
+       (check_bool "at 3.3 V, or no pins" (or (pins_at_1v8 (SupplyPins 16 0)) (pins_at_1v8 (NoSupplyPins "none"))) false)))
+
+; The word as the Pi's firmware leaves it, 0, and with the limit on.
+(def test_max_50mhz_off () int
+  (add (check_str "from 0" (hex_digits (max_50mhz_off 0) 8) "80000000")
+       (check_str "the limit taken off, the rest kept" (hex_digits (max_50mhz_off 7) 8) "80000006")))
+
+; SDR50 is 100 MHz from the Pi's 200, on four lines with the High Speed
+; bit, and is named in the slot's line.
+(def test_sdr50_bus () int
+  (add (check_int "clock" (sd_clock_khz 200 (timing_khz (Sdr50))) 100000)
+    (add (check_int "control, ADMA's bits kept" (bus_control 24 4 (Sdr50)) 30)
+         (check_str "line" (bus_text 200 (CardBus 4 (Sdr50) "")) "4 lines, 100000 kHz, SDR50 at 1.8 V"))))
+
+; What tuning came to is said with both registers.
+(def test_tuning_line () int
+  (add (check_str "tuned" (tuning_line "" 138 33488896) "tuned, control 2 0x008a, present 0x01ff0000")
+       (check_str "not" (tuning_line "no tuning block came" 10 0) "not tuned, no tuning block came, control 2 0x000a, present 0x00000000")))
+
+; An error at SDR50 gives it up, but not four lines.
+(def test_sdr50_recovery_width () int
+  (check_true "four lines kept" (recover_width (CardBus 4 (Sdr50) ""))))
+
+; Asked for with no pins to undo it, nothing is touched: the placeholder
+; region would fail if it were.
+(def test_uhs_refused () int
+  (let a (uhs_reply (served_slot) (NoSupplyPins "none"))
+    (check_str "reply" (.reply a) "error: the card's supply pins are not there to switch")))
+
+; A slot whose region is a placeholder.
+(def served_slot () SdSlot
+  (SdSlot (IoRegion 0) "disk0" (Card 1 true 4096 "a") (Polled) 200 (CardBus 4 (HighSpeed) "") (ReadPio "") false true true))
+
+; What was selected is kept only for the same card.
+(def test_same_or_gone () int
+  (let (c (Card 1 true 4096 "a")
+        bus (CardBus 4 (Sdr50) ""))
+    (add (check_true "the same" (is_ok (same_or_gone c ((Ok SelectedCard (list int)) (SelectedCard (Card 2 true 4096 "a") bus)))))
+         (check_bool "another" (is_ok (same_or_gone c ((Ok SelectedCard (list int)) (SelectedCard (Card 1 true 4096 "b") bus)))) false))))
+
+; Whether r is a card selected.
+(def is_ok ((r (Result SelectedCard (list int)))) bool (match r ((Ok s) true) ((Err why) false)))
+
+; The option asks for it.
+(def test_uhs_option () int
+  (check_true "uhs" (eq (read_options (split_spaces "uhs") (default_options)) (Some (SdOptions true false false true)))))
