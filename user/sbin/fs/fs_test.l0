@@ -94,7 +94,7 @@
 ; count sectors of f's store from sector.
 (def sectors ((f Fs) (sector int) (count int)) (list int)
   (match f
-    ((Fs s port vols hs next ws cp wins dirty)
+    ((Fs s port vols hs next ws cp wins dirty late ahead flying)
       (match (store_read_all (array_get s 0) sector count) ((Got s2 bs) (bytes_to_list bs)) ((GotNot s2 why) why)))))
 
 ; ---------------------------------------------------- refusals and opens
@@ -157,7 +157,7 @@
 ; the client's exit to give back, and a second notice for 9 replaces it.
 (def test_window_kept () int
   (match (window_kept (window_kept (two) 9 (FsWin 3892379648 16)) 9 (FsWin 3892445184 16))
-    ((Fs s port vols hs next ws cp wins dirty)
+    ((Fs s port vols hs next ws cp wins dirty late ahead flying)
       (check_str "the second" (match (map_get wins 9) ((Some w) (match w ((FsWin va n) (hex_digits va 8)))) ((None) "none")) "e8020000"))))
 
 ; readw and writew of a client with no window, as one whose server never
@@ -168,7 +168,7 @@
 
 ; f with client 5's window recorded, as a notice would.
 (def windowed_two () Fs
-  (match (two) ((Fs s port vols hs next ws cp wins dirty) (Fs s port vols hs next ws cp (map_put wins 5 (FsWin 3892379648 16)) dirty))))
+  (match (two) ((Fs s port vols hs next ws cp wins dirty late ahead flying) (Fs s port vols hs next ws cp (map_put wins 5 (FsWin 3892379648 16)) dirty late ahead flying))))
 
 ; Under an operating system the window cannot be opened, so a write
 ; through it is refused; one past it, or of nothing, before that.
@@ -723,6 +723,165 @@
 (def read_back ((f Fs) (path (list int))) (list int)
   (let a (obey f 5 (append "open 1 " path))
     (read_all (after_answer a) (answer_word a) (nil int))))
+
+; ------------------------------------------------ writes held back
+
+; f after the request body of pid 5, in a message's bytes as it arrives,
+; as serve answers it: a write to the
+; handle whose writes are held back held with them, and anything else
+; served once they are made.
+(def serve_one ((f Fs) (body (list int))) Fs
+  (let (b (bytes_concat (cons (bytes_from_list (zeros (add (header_len) 4))) (cons (bytes_from_list body) (nil bytes))))
+        g (if (writes_on f b) f (landed f)))
+    (match (obey_msg g 5 b)
+      ((Answered f2 w bs) (ahead_noted f2 b w))
+      ((AnsweredData f2 w d) (ahead_noted f2 b w))
+      ((AnsweredWrite f2 w p) (held_back f2 p 0)))))
+
+; f after n writes of k bytes of the pattern to handle 1, served so.
+(def held_writes ((f Fs) (k int) (n int)) Fs
+  (if (eq n 0) f (held_writes (serve_one f (append "write 1 " (pattern k))) k (sub n 1))))
+
+; n patterns of k bytes, onto acc.
+(def patterns ((k int) (n int) (acc (list int))) (list int)
+  (if (eq n 0) acc (patterns k (sub n 1) (append (pattern k) acc))))
+
+; Four writes of 64 KB are held until the fourth, and then made as one
+; request; the file reads back as written and the disk holds it.
+(def test_held_one_request () int
+  (let (f (.fs (run (two) (reqs1 "open 2 /Volumes/data/big")))
+        g (held_writes f 65536 3)
+        h (held_writes g 65536 1))
+    (add (check_int "three held" (sub (requests g) (requests f)) 0)
+         (add (check_int "the fourth" (sub (requests h) (requests f)) 1)
+              (check_true "kept" (and (eq (read_back (landed h) "/Volumes/data/big") (patterns 65536 4 (nil int)))
+                                      (meta_kept (serve_one h "close 1") 0)))))))
+
+; Writes that end inside a sector and a cluster are joined too, with
+; nothing read back from the disk between them.
+(def test_held_pieces () int
+  (let (f (.fs (run (two) (reqs1 "open 2 /Volumes/data/big")))
+        g (landed (held_writes f 3001 20)))
+    (add (check_int "one request" (sub (requests g) (requests f)) 1)
+         (check_true "kept" (and (eq (read_back g "/Volumes/data/big") (patterns 3001 20 (nil int)))
+                                 (meta_kept (serve_one g "close 1") 0))))))
+
+; A read by another handle sees what was held back before it.
+(def test_held_then_read () int
+  (let (f (held_writes (.fs (run (two) (reqs1 "open 2 /Volumes/data/a"))) 700 2)
+        g (serve_one f "open 1 /Volumes/data/a"))
+    (check_true "seen" (eq (read_all g 2 (nil int)) (patterns 700 2 (nil int))))))
+
+; Held writes that the disk then fails are lost together: the handle
+; takes no more, and the file is as it was before the first of them.
+(def test_held_lost () int
+  (let f (landed (serve_one (serve_one (lost_file) "write 2 d") "write 2 e"))
+    (check_str "then refused" (.text (run f (reqs3 "write 2 f" "close 2" "stat /Volumes/data/lost"))) "-5:|-5:|0:file 3 -")))
+
+; While the disk is at one write, more to its handle are held, and go on
+; from where it leaves the file; the file is as it was until then.
+(def test_held_while_flying () int
+  (let (f (.fs (run (two) (reqs1 "open 2 /Volumes/data/big")))
+        g (held_writes f 65536 4)
+        h (held_writes g 3001 2))
+    (add (check_str "flying, then held" (append (flying_text g) (append " " (flying_text h))) "262144+0 262144+6002")
+         (add (check_int "no more requests" (sub (requests h) (requests g)) 0)
+              (check_true "kept" (and (eq (read_back (landed h) "/Volumes/data/big") (append (patterns 65536 4 (nil int)) (patterns 3001 2 (nil int))))
+                                      (meta_kept (serve_one h "close 1") 0)))))))
+
+; The bytes of the write f's disk is at, and of those held back.
+(def flying_text ((f Fs)) (list int)
+  (append (digits (match (.flying f) ((Some y) (.n y)) ((None) 0)))
+          (append "+" (digits (match (.late f) ((Some l) (.n l)) ((None) 0))))))
+
+; A write that turns out to have failed loses those held back after it.
+(def test_flying_lost () int
+  (let (f (held_writes (held_writes (.fs (run (two) (reqs1 "open 2 /Volumes/data/big"))) 65536 4) 700 2)
+        g (landed (flying_failed f)))
+    (add (check_str "nothing left" (flying_text g) "0+0")
+         (check_str "refused, and empty" (.text (run g (reqs3 "write 1 f" "close 1" "stat /Volumes/data/big"))) "-5:|-5:|0:file 0 -"))))
+
+; f as if the disk had failed the write it is at.
+(def flying_failed ((f Fs)) Fs
+  (match (.flying f)
+    ((None) f)
+    ((Some y) (let y2 (.why y (Some "a bad sector")) (.flying f (Some y2))))))
+
+; Random appends to two files in turn, held back, as random_runs makes
+; them one by one.
+(def test_held_random () int
+  (check_int "mismatches" (held_runs 23 40 0) 0))
+
+(def held_runs ((seed int) (left int) (bad int)) int
+  (if (eq left 0)
+      bad
+      (held_runs (rand_next (rand_next seed)) (sub left 1)
+        (if (held_run (.fs (run (two) (reqs2 "open 3 /Volumes/data/a" "open 3 /Volumes/data/b"))) (rand_next seed) 8 (nil int) (nil int))
+            bad
+            (add bad 1)))))
+
+; n appends from seed to handle 1 or 2, checked as random_run does.
+(def held_run ((f Fs) (seed int) (n int) (a (list int)) (b (list int))) bool
+  (if (eq n 0)
+      (let g (landed f)
+        (and (and (eq (read_back g "/Volumes/data/a") a) (eq (read_back g "/Volumes/data/b") b))
+             (meta_kept (serve_one (serve_one g "close 1") "close 2") 0)))
+      (let (s1 (rand_next seed)
+            s2 (rand_next s1)
+            which (if (eq (rand_below s1 4) 0) 1 0)
+            more (pattern (add 1 (rand_below s2 3000)))
+            g (serve_one f (append "write " (append (digits (add which 1)) (append " " more)))))
+        (if (eq which 0)
+            (held_run g s2 (sub n 1) (append a more) b)
+            (held_run g s2 (sub n 1) a (append b more))))))
+
+; ------------------------------------------------------- reading ahead
+
+; A file read in order, 64 KB at a time: the first read asks for nothing
+; ahead, the second does, and what is read ahead is one request, which
+; then answers the third with none.
+(def test_read_ahead () int
+  (let (f0 (.fs (run (two) (reqs1 "open 2 /Volumes/data/big")))
+        f (serve_one (serve_one (landed (held_writes f0 65536 4)) "close 1") "open 1 /Volumes/data/big")
+        one (wide_read f)
+        two_ (wide_read (.fs one))
+        g (read_ahead (.fs two_))
+        three (wide_read g))
+    (add (check_str "asked" (append (digits (.ahead (.fs one))) (append " " (digits (.ahead (.fs two_))))) "0 2")
+         (add (check_str "requests" (append (digits (sub (requests g) (requests (.fs two_)))) (append " " (digits (sub (requests (.fs three)) (requests g))))) "1 0")
+              (check_true "the bytes" (eq (.body three) (bytes_from_list (pattern 65536))))))))
+
+; 64 KB read from handle 2, and the server after, with what it would
+; read ahead.
+(def wide_read ((f Fs)) AheadRead (read_as 2 f))
+
+; The same from handle h.
+(def read_as ((h int) (f Fs)) AheadRead
+  (match (read_upto f 5 h 65536)
+    ((Answered g w bs) (AheadRead g (bytes_from_list "")))
+    ((AnsweredData g w b) (let a (ahead_of g h w) (AheadRead (.ahead g a) b)))
+    ((AnsweredWrite g w p) (AheadRead g (bytes_from_list "")))))
+
+; A file whose first cluster lies apart from the rest, as a used disk's
+; may: its runs are in step with 64 KB reads again after the break, so
+; the second read asks for more ahead, which the third finds.
+(def test_read_ahead_broken () int
+  (let (f0 (.fs (run (two) (reqs2 "open 2 /Volumes/data/big" "open 2 /Volumes/data/other")))
+        f1 (landed (serve_one (serve_one f0 (append "write 1 " (pattern 4096))) (append "write 2 " (pattern 4096))))
+        f (serve_one (serve_one (landed (held_writes f1 65536 4)) "close 1") "open 1 /Volumes/data/big")
+        two_ (read_as 3 (.fs (read_as 3 f)))
+        g (read_ahead (.fs two_))
+        three (read_as 3 g))
+    (add (check_int "asked" (.ahead (.fs two_)) 3)
+         (add (check_int "then none" (sub (requests (.fs three)) (requests g)) 0)
+              (check_int "all of it" (bytes_len (.body three)) 65536)))))
+
+; At the file's end there is nothing to read ahead.
+(def test_read_ahead_end () int
+  (let (f0 (.fs (run (two) (reqs1 "open 2 /Volumes/data/big")))
+        f (serve_one (serve_one (landed (held_writes f0 65536 2)) "close 1") "open 1 /Volumes/data/big")
+        g (.fs (wide_read (.fs (wide_read f)))))
+    (check_int "no request" (sub (requests (read_ahead g)) (requests g)) 0)))
 
 ; ------------------------------------------------------ rename, remove
 

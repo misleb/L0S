@@ -250,8 +250,8 @@ Each case of `tests/e2e/` is a directory:
   as the port a driver waits on (`usb`, `dmesg`);
 - `filter`, a `sed -E` script standard output goes through before it is
   compared, for columns that differ every boot: the cases that show `ps`
-  make its CPU and %CPU a `~` each, and `cpu_usage` names the ranges it
-  checks;
+  make its CPU and %CPU a `~` each, `cpu_usage` names the ranges it
+  checks, and `virtio-gpu` the frames its window may have been told;
 - `status`, if not 0;
 - `stderr`, a line standard error must hold;
 - `typed`, keys to type at the serial line;
@@ -351,8 +351,9 @@ Ctrl-C as a person would:
   refused `uart`, a driver;
 - `cpu_usage`, on four CPUs (`cpus`), runs three `spin`s and `echo`,
   pings it 100 times, and after 4 s `ps` shows each spin at 90% or more
-  of a CPU from 1 to 3, and `echo` last on CPU 0, the kernel's, where
-  messages pass; `uptime` a load average above 0 and CPUs 1 to 3 each
+  of a CPU from 1 to 3, and `echo` last on any, as the kernel hands a
+  process that passes messages to another CPU when a second one has CPU
+  0; `uptime` a load average above 0 and CPUs 1 to 3 each
   90% busy or more;
 - `names`, on one CPU, with the display, input, font and compositor
   started: `ps` and `names` agree that `wm` serves `compositor` and
@@ -371,7 +372,10 @@ Ctrl-C as a person would:
   scale 2, 1920×1080;
 - `virtio-gpu` starts the display driver, the input drivers, `wm`, and
   one `vt`, and checks with `run windows` that its window opened where
-  the first one goes, in front;
+  the first one goes, in front, and was told 2 to 4 frames, its two
+  buffers shown by turns: `vt` draws the shell's banner, title and prompt
+  as they come, and together what comes while it waits for a frame, so
+  how many it takes differs from boot to boot;
 - `tty` checks that a program's standard input, output and error are its
   shell's terminal: `cat`'s complaint about a missing file, and `hello`'s
   question, answered;
@@ -701,18 +705,20 @@ step, composed by the host:
 It keeps the screen at scale 2 in `build/hidpi-2x.ppm`, to look at.
 
 [tests/sdhci.sh](../tests/sdhci.sh) drives the SD card's driver in each of
-its modes, on QEMU's `sdhci-pci` with cards that
+its modes, and refused 1.8 V, on QEMU's `sdhci-pci` with cards that
 [tests/sdhci/qemu.py](../tests/sdhci/qemu.py) makes: one line and four,
 High Speed and not, by ADMA2's 32-bit and 64-bit descriptors and by
 words, on controllers that lack one or the other. In each, eight runs of
 sectors and five files read back the same, QEMU's trace shows every mode
 checked by reads before it is kept, a card served `ro` ends as it began,
-and one sector written is the only one. Beside it
+and one sector written, by ADMA2's 32-bit and 64-bit descriptors and by
+words, is the only one, read back before it is answered if it went by
+ADMA2. Beside it
 [read-bench](../tests/sdhci/read-bench.l0), a program of the test's own,
 times reads and sums what it read, and refuses a card not served `ro`.
 [write-bench](../tests/sdhci/write-bench.l0) writes: files of 1 byte to
 9.8 MB on a FAT32 volume, one replaced, one added to and one removed, and
-runs of 1 to 128 sectors outside it, each read back and then put back as
+runs of 1 to 512 sectors outside it, each read back and then put back as
 it was. Started again on the same card it reads what the first start
 left, whose sums `check_written.py` works out by itself, for a card in
 another machine too.

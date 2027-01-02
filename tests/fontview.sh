@@ -180,7 +180,17 @@ echo "ok - fontview: Source Code Pro at 64, its i and m each in a cell of 32, th
 # font's stats, asked at the serial line: the strikes Fonts asked for and
 # font made for it, at 12, held by Fonts alone, the one live process that
 # asked; and the pages they take, of how many arenas'.
-printf 'run fonts\n' >&3
+# Asked again until both are there, up to 30 s, as Fonts may still be
+# asking for the last when its big letters are on the screen.
+end=$((SECONDS + 30))
+until [ $SECONDS -ge $end ]; do
+  from=$(($(wc -c < "$out") + 1))
+  printf 'run fonts\n' >&3
+  prompt=$((SECONDS + 5))
+  until [ $SECONDS -ge $prompt ] || tail -c +$from "$out" | grep -aq 'l0s> '; do sleep 0.1; done
+  [ "$(tail -c +$from "$out" | grep -acE '^(code|sans) 12 ')" = 2 ] && break
+  sleep 0.2
+done
 waits_for "^code 12 +[0-9]+ bytes +held by 1$"
 waits_for "^sans 12 +[0-9]+ bytes +held by 1$"
 waits_for "^strikes built: [0-9]+, pages used: [0-9]+ of [0-9]+$"

@@ -1,0 +1,288 @@
+; uhs.l0 -- the card's signalling at 1.8 V and its SDR50 mode, 100 MHz on
+; four lines. A card that took 1.8 V keeps it until it loses power, so
+; every way out of a failed attempt is through its supply, off and on
+; again, and back to what mode.l0 chooses at 3.3 V.
+
+; Host Control 2: the speed mode in its low 3 bits, 2 for SDR50; 1.8 V
+; signalling; tuning under way; and the clock it found in use.
+(def reg_host_control2 () int 62)
+(def host2_sdr50 () int 2)
+(def host2_1v8 () int 8)
+(def host2_tuning () int 64)
+(def host2_tuned () int 128)
+
+; Present State's levels of the four data lines: a card holds them low
+; (present_dat0) until it is ready to switch.
+(def present_dat_lines () int 15728640)
+
+; ACMD41 asking for 1.8 V too, S18R; whether the OCR it gives takes it,
+; S18A, the same bit; CMD11, which starts the switch; CMD19, a tuning
+; block; and CMD6 asking about or choosing SDR50, function 2.
+(def cmd_op_cond_1v8 () SdCmd (SdCmd 41 1107263488 (Resp48Bare) false)) ; 0x41FF8000
+(def ocr_1v8 ((ocr int)) bool (not (eq (bit_and ocr 16777216) 0)))
+(def cmd_voltage () SdCmd (SdCmd 11 0 (Resp48) false))
+(def cmd_tuning () SdCmd (SdCmd 19 0 (Resp48) true))
+(def cmd_sdr50 ((select bool)) SdCmd (SdCmd 6 (if select 2164260850 16777202) (Resp48) true))
+
+; Whether CMD6's status offers SDR50, and whether it says it was chosen.
+(def switch_supports_sdr50 ((status bytes)) bool
+  (and (eq (bytes_len status) 64) (not (eq (bit_and (bytes_get status 13) 4) 0))))
+(def switch_selected_sdr50 ((status bytes)) bool
+  (and (eq (bytes_len status) 64) (eq (bit_and (bytes_get status 16) 15) 2)))
+
+; ----------------------------------------------------------------- supplies
+
+; The levels word w with pin n high or low.
+(def pin_set ((w int) (n int) (high bool)) int
+  (let bit (bit_shl 1 n)
+    (if high (bit_or w bit) (bit_and w (bit_xor 4294967295 bit)))))
+
+; Whether the pins as read are as switching needs them: the supply's and
+; the signalling's both outputs, and the supply on.
+(def pins_usable ((p SupplyPins)) bool
+  (match p
+    ((NoSupplyPins why) false)
+    ((SupplyPins levels inputs)
+      (and (eq (bit_and inputs (pin_set (pin_set 0 (pin_sd_1v8) true) (pin_sd_power) true)) 0)
+           (not (eq (bit_and levels (pin_set 0 (pin_sd_power) true)) 0))))))
+
+; Whether the pins choose 1.8 V.
+(def pins_at_1v8 ((p SupplyPins)) bool
+  (match p ((NoSupplyPins why) false) ((SupplyPins levels inputs) (eq (bit_and (bit_shr levels (pin_sd_1v8)) 1) 1))))
+
+; The cfg block's 50 MHz word w saying not to keep to it: its enable, bit
+; 0, clear, and bit 31 set, so that the word is heeded and not the
+; board's straps.
+(def max_50mhz_off ((w int)) int (bit_or (bit_and w 2147483646) 2147483648))
+
+; Pin n driven high or low: whether it then reads so. A board without the
+; pins, QEMU's, has no supply to switch, and is taken to have done it.
+(def pin_driven ((n int) (high bool)) bool
+  (match (open_region (gio_aon_base) (gio_aon_bytes))
+    ((IoRegionFailed fault why) true)
+    ((IoRegionOpened g)
+      (let (w (region_set32 g (gio_data) (pin_set (region_get32 g (gio_data)) n high))
+            now (bit_and (bit_shr (region_get32 g (gio_data)) n) 1)
+            c (close_region g))
+        (eq now (if high 1 0))))))
+
+; The card's power off for 50 ms and on again, signalling at 3.3 V, its
+; clock stopped meanwhile: whether the pins followed. The controller is
+; still to be reset and the card brought up.
+(def power_cycled ((r IoRegion)) bool
+  (let (k (region_set16 r (reg_clock) 0)
+        p (region_set8 r (reg_power) 0)
+        off (pin_driven (pin_sd_power) false)
+        h (region_set16 r (reg_host_control2) 0)
+        low (pin_driven (pin_sd_1v8) false)
+        z (sleep_ns 50000000)
+        on (pin_driven (pin_sd_power) true)
+        z2 (sleep_ns 20000000))
+    (and off (and low on))))
+
+; The card given back to 3.3 V if the controller signals at 1.8 V, which
+; its reset would forget and the card would not.
+(def at_3v3 ((r IoRegion)) bool
+  (if (eq (bit_and (region_get16 r (reg_host_control2)) (host2_1v8)) 0) true (power_cycled r)))
+
+; ------------------------------------------------------------- the attempt
+
+; The card brought to SDR50, each step checked, its sectors then read as
+; they were at 3.3 V; or why not, its power then cycled.
+(def select_uhs ((r IoRegion) (mhz int) (dma ReadDma)) (Result SelectedCard (list int))
+  (match (reset_bus r mhz "")
+    ((Err why) ((Err SelectedCard (list int)) why))
+    ((Ok s)
+      (match (with_probe r mhz s dma uhs_probed)
+        ((Err why) (let z (power_cycled r) ((Err SelectedCard (list int)) why)))
+        ((Ok s2)
+          (if (eq (.timing (.bus s2)) (Sdr50))
+              ((Ok SelectedCard (list int)) s2)
+              ((Err SelectedCard (list int)) (.why (.bus s2)))))))))
+
+; select_uhs, with the Pi's 50 MHz limit taken off for it, and put back if
+; it fails. Only its controller has the limit, and only its board the
+; pins, so where there are none nothing is touched.
+(def select_uhs_unlimited ((r IoRegion) (mhz int) (dma ReadDma)) (Result SelectedCard (list int))
+  (match (supply_pins)
+    ((NoSupplyPins why) (select_uhs r mhz dma))
+    ((SupplyPins levels inputs)
+      (let (max (region_get32 r (cfg_max_50mhz))
+            w (region_set32 r (cfg_max_50mhz) (max_50mhz_off max)))
+        (match (select_uhs r mhz dma)
+          ((Ok s) ((Ok SelectedCard (list int)) s))
+          ((Err why)
+            (let back (region_set32 r (cfg_max_50mhz) max)
+              ((Err SelectedCard (list int)) why))))))))
+
+; The references read at Default Speed, by words, and then the switch.
+(def uhs_probed ((r IoRegion) (p ModeProbe) (mhz int) (s SelectedCard)) (Result SelectedCard (list int))
+  (match (bus_reference r (.scratch p) (.card s))
+    ((Err why) ((Err SelectedCard (list int)) why))
+    ((Ok ref)
+      (let count (min (probe_sectors) (.sectors (.card s)))
+        (match (probe_bulk r (.dma p (ReadPio "")) (.card s) count)
+          ((Err why) ((Err SelectedCard (list int)) why))
+          ((Ok b)
+            (match (card_up_1v8 r mhz)
+              ((Err why) ((Err SelectedCard (list int)) why))
+              ((Ok c)
+                (let why (if (same_card c (.card s)) (sdr50_chosen r p mhz c) "the card changed")
+                  (if (not (is_empty why)) ((Err SelectedCard (list int)) why)
+                      (and (mode_matches r p c (ModeReference ref count b)) (bulk_repeats r p c b count (uhs_repeats)))
+                      ((Ok SelectedCard (list int)) (SelectedCard c (CardBus 4 (Sdr50) "")))
+                      ((Err SelectedCard (list int)) "the sector checks failed at SDR50")))))))))))
+
+; How many more times 64 KB is read at SDR50 and compared before the mode
+; is kept, some 2 ms each: 4 MB in all, as its clock leaves less margin.
+(def uhs_repeats () int 64)
+
+; Whether count sectors read n times more are b each time.
+(def bulk_repeats ((r IoRegion) (p ModeProbe) (c Card) (b bytes) (count int) (n int)) bool
+  (if (le n 0)
+      true
+      (match (probe_bulk r p c count)
+        ((Err why) false)
+        ((Ok got) (if (eq got b) (bulk_repeats r p c b count (sub n 1)) false)))))
+
+; The card idle again, asked for 1.8 V, switched to it, and brought up to
+; be used at the default speed.
+(def card_up_1v8 ((r IoRegion) (mhz int)) (Result Card (list int))
+  (if (not (clocked r (init_khz) mhz))
+      ((Err Card (list int)) "the controller's clock is not stable")
+      (match (sent r (Polled) (cmd_go_idle))
+        ((CmdFailed why) ((Err Card (list int)) (append "CMD0: " why)))
+        ((CmdDone a b c d)
+          (let v2 (match (sent r (Polled) (cmd_if_cond)) ((CmdDone e f g h) (if_cond_echoed e)) ((CmdFailed why) false))
+            (match (made_ready r (cmd_op_cond_1v8) 1000)
+              ((Err why) ((Err Card (list int)) why))
+              ((Ok ocr)
+                (if (not (ocr_1v8 ocr))
+                    ((Err Card (list int)) "the card offers no 1.8 V")
+                    (let why (voltage_switched r mhz)
+                      (if (not (is_empty why))
+                          ((Err Card (list int)) why)
+                          (match (addressed r (and v2 (ocr_high ocr)))
+                            ((Err why2) ((Err Card (list int)) why2))
+                            ((Ok card)
+                              (if (clocked r (data_khz) mhz)
+                                  ((Ok Card (list int)) card)
+                                  ((Err Card (list int)) "the controller's clock is not stable"))))))))))))))
+
+; CMD11, and both ends moved to 1.8 V with the clock stopped: empty, or
+; why not. The card holds its lines low until the clock is back at the
+; new voltage, and then lets them go.
+(def voltage_switched ((r IoRegion) (mhz int)) (list int)
+  (match (sent r (Polled) (cmd_voltage))
+    ((CmdFailed why) (append "CMD11: " why))
+    ((CmdDone a b c d)
+      (if (not (r1_ok a))
+          "the card refused CMD11"
+          (let (z (sleep_ns 1000000)
+                low (eq (bit_and (region_get32 r (reg_present)) (present_dat0)) 0)
+                k (region_set16 r (reg_clock) 0))
+            (if (not low)
+                "the card did not start the switch to 1.8 V"
+                (not (pin_driven (pin_sd_1v8) true))
+                "the 1.8 V pin did not follow"
+                (let (h (region_set16 r (reg_host_control2) (host2_1v8))
+                      z2 (sleep_ns 10000000)
+                      held (not (eq (bit_and (region_get16 r (reg_host_control2)) (host2_1v8)) 0))
+                      on (clocked r (init_khz) mhz)
+                      z3 (sleep_ns 2000000)
+                      up (eq (bit_and (region_get32 r (reg_present)) (present_dat_lines)) (present_dat_lines)))
+                  (if (not held) "the controller did not stay at 1.8 V"
+                      (not on) "the controller's clock is not stable"
+                      (not up) "the card did not finish the switch to 1.8 V"
+                      ""))))))))
+
+; Four lines and SDR50 chosen at the card, the controller then set to
+; match, its clock at 100 MHz and tuned if it asks to be: empty, or why
+; not.
+(def sdr50_chosen ((r IoRegion) (p ModeProbe) (mhz int) (c Card)) (list int)
+  (if (not (widen_card r c))
+      "no four lines at 1.8 V"
+      (match (probe_block r (.scratch p) (cmd_sdr50 false) 64)
+        ((Err why) (append "SDR50 query: " why))
+        ((Ok offered)
+          (if (not (switch_supports_sdr50 offered))
+              "the card offers no SDR50"
+              (match (probe_block r (.scratch p) (cmd_sdr50 true) 64)
+                ((Err why) (append "SDR50 switch: " why))
+                ((Ok status)
+                  (if (not (switch_selected_sdr50 status))
+                      "the card did not choose SDR50"
+                      (host_sdr50 r mhz)))))))))
+
+; The controller's side of SDR50. One that cannot be tuned reads by its
+; fixed clock, as Linux has it do; the sectors read after say whether
+; that is good enough.
+(def host_sdr50 ((r IoRegion) (mhz int)) (list int)
+  (let (z (sleep_ns 1000000)
+        k (region_set16 r (reg_clock) 0)
+        c (region_set8 r (reg_host_control) (bus_control (region_get8 r (reg_host_control)) 4 (Sdr50)))
+        h (region_set16 r (reg_host_control2) (bit_or (host2_1v8) (host2_sdr50))))
+    (if (not (clocked r (timing_khz (Sdr50)) mhz)) "the controller's clock is not stable"
+        (eq (bit_and (region_get32 r (reg_caps1)) 8192) 0) ""
+        (let (why (tuned r 40)
+              w (debug_as "sdhci" (tuning_line why (region_get16 r (reg_host_control2)) (region_get32 r (reg_present))))
+              z2 (if (is_empty why) (lines_freed r) (untuned r)))
+          ""))))
+
+; What tuning came to, for the log: Host Control 2 and Present State after.
+(def tuning_line ((why (list int)) (host2 int) (present int)) (list int)
+  (append (if (is_empty why) "tuned" (append "not tuned, " why))
+    (append ", control 2 0x" (append (hex_digits host2 4) (append ", present 0x" (hex_digits present 8))))))
+
+; The data lines let go after tuning, by a reset of them if the controller
+; has not in some 20 ms: 0.
+(def lines_freed ((r IoRegion)) int
+  (if (free_within r (present_dat_inhibit) 20) 0
+      (let z (was_reset r (reset_lines)) 0)))
+
+; Tuning given up: its bits cleared, the lines reset, and the card told to
+; stop, should it still be sending a block: 0.
+(def untuned ((r IoRegion)) int
+  (let (h (region_set16 r (reg_host_control2) (bit_or (host2_1v8) (host2_sdr50)))
+        z (was_reset r (reset_lines))
+        s (sent r (Polled) (cmd_stop))
+        z2 (was_reset r (reset_lines)))
+    0))
+
+; The controller tuned to the card's data: a tuning block asked for until
+; it says it is done, tries times at most: empty, or why not.
+(def tuned ((r IoRegion) (tries int)) (list int)
+  (let (h (region_set16 r (reg_host_control2) (bit_or (region_get16 r (reg_host_control2)) (host2_tuning)))
+        ctrl (region_set8 r (reg_host_control) (dma_control (region_get8 r (reg_host_control)) ((None AdmaMode))))
+        s (region_set16 r (reg_block_size) 64)
+        n (region_set16 r (reg_block_count) 1)
+        m (region_set16 r (reg_transfer_mode) 16))
+    (tuning_blocks r tries)))
+
+; tuned's loop.
+(def tuning_blocks ((r IoRegion) (tries int)) (list int)
+  (if (le tries 0)
+      "the controller found no clock to read by"
+      (let why (tuning_block r)
+        (if (not (is_empty why))
+            why
+            (let h (region_get16 r (reg_host_control2))
+              (if (not (eq (bit_and h (host2_tuning)) 0)) (tuning_blocks r (sub tries 1))
+                  (eq (bit_and h (host2_tuned)) 0) "tuning failed"
+                  ""))))))
+
+; One tuning block asked for and taken by the controller, which keeps it:
+; empty, or why not. While it tunes it says only that the block is there,
+; never that the command was done (SDHCI 3.0, 2.2.12), so this cannot be
+; sent's; it comes at once or, in 150 ms, not at all. Nor does it wait
+; for the data lines to be free, as the Pi 5's controller says they are
+; not from one block to the next, and Linux does not ask.
+(def tuning_block ((r IoRegion)) (list int)
+  (if (not (free_within r (present_cmd_inhibit) 1000))
+      "the card's command line stays busy"
+      (let (s (region_set32 r (reg_status) 4294967295)
+            a (region_set32 r (reg_argument) 0)
+            c (region_set16 r (reg_command) (command_word (cmd_tuning)))
+            st (status_polled r (status_read_ready) 150)
+            k (region_set32 r (reg_status) 4294967295))
+        (if (failed st) "no tuning block came" ""))))

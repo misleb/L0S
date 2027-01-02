@@ -31,7 +31,7 @@ its writes itself.
 | Request | Does |
 |---|---|
 | `NAME info` | `disk SECTORS 512`: the disk's size in sectors, and a sector's in bytes; `disk SECTORS 512 ro` for a read-only disk |
-| `NAME read SECTOR COUNT VA` | COUNT sectors from SECTOR, 1 to 128, put into the client's pages shared with the driver at VA |
+| `NAME read SECTOR COUNT VA` | COUNT sectors from SECTOR, 1 to 512, put into the client's pages shared with the driver at VA |
 | `NAME write SECTOR COUNT VA` | the same, taken from those pages and written to the disk |
 | `NAME flush` | `ok` once every write answered before it is on the disk itself, not only in its cache; at once for a disk with no cache, which writes through |
 
@@ -68,36 +68,40 @@ and compares them with a multi-block read through the selected ADMA2
 or PIO path after each change. A
 failed change resets the host and card and verifies the last usable
 mode before serving. On one line, where no change was kept, it compares
-one request by ADMA2 with the same by PIO, and reads by PIO if they
+one request by ADMA2 with the same by PIO, and uses PIO alone if they
 differ. The optional `slow` argument keeps one line at up
 to 25 MHz. The startup line gives the width, actual divided clock,
 timing and read path, with reasons for skipped modes and PIO reads.
 
-Reads use ADMA2 when the controller and the allocated pages support it.
+Reads and writes use ADMA2 when the controller and the allocated pages support it.
 The driver gives the controller the frame address of each private page.
 The descriptors use the 32-bit or 64-bit format advertised for pre-v4
 host mode. The driver cleans the table and receive pages before launch.
 It invalidates the receive pages after completion and copies the bytes
-to the client's pages. On a transfer error the driver resets the host
+to the client's pages. For a write it copies the client's bytes into the
+same pages and cleans them before launch. Until a write of more than one
+page has been found right, it reads each write by ADMA2 back before
+answering, and compares: one that differs is made again by PIO, and the
+driver stays on PIO. On a transfer error the driver resets the host
 and card to one line and Default Speed and confirms the card is ready.
-Recovery drops High Speed first, reapplying four lines only if it can
+Recovery gives up SDR50 and 1.8 V first, then High Speed, reapplying four lines only if it can
 verify them again. An error at four-line Default Speed drops to one
 line. A card whose CID is not the one brought up at boot, another put in
 its place, is not served. The driver stays at the recovered mode. A failed DMA read can
 retry by PIO after recovery. If recovery fails, the driver retains any
 DMA pages and stops serving the slot.
 
-Writes and PIO reads move blocks through the controller's buffer a word
-at a time. While requests are served, each wait for a command, the
+By PIO, blocks move through the controller's buffer a word at a time. While requests are served, each wait for a command, the
 buffer or a transfer's end has a two-second software deadline. After a
 write's transfer ends, the answer to its Auto CMD12 and then CMD13 say
 whether the card put the blocks down. The write is answered once they
-do, and as failed if they cannot be read. A failed write is reported to the caller without retrying. Recovery stops an unfinished data transfer with CMD12 and
+do, and as failed if they cannot be read. A failed write is reported to the caller without retrying, and after one
+by ADMA2 the driver stays on PIO. Recovery stops an unfinished data transfer with CMD12 and
 waits up to two seconds for CMD13 to report ready in Transfer State
 with DAT0 high before resetting the host and card. If readiness
 cannot be confirmed, the slot goes offline without sending CMD0.
 The driver opens the client's shared pages for each request.
-The optional `pio` argument forces PIO reads. The optional `ro` argument
+The optional `pio` argument forces PIO, reads and writes. The optional `ro` argument
 adds `ro` to the disk info reply and rejects writes before issuing a
 write command. A standard card is addressed by byte. A high-capacity
 card is addressed by block. A multi-block command ends with Auto CMD12.
@@ -285,12 +289,27 @@ protocol ([FAT32 volumes](fat32.md#fat32-volumes)), which the shell's
 
 ## Limits
 
-- **The SD card runs at 3.3 V**, so at 50 MHz on four data lines at
-  most, 25 MB/s, and not in the faster modes 1.8 V allows. A file of
+- **The SD card is at 3.3 V unless `uhs` is asked**, so at 50 MHz on
+  four data lines at most, 25 MB/s. Started with `uhs`, as the Pi 5's
+  desktop starts it and the slideshow does not, or asked `NAME uhs`, `sdhci` tries
+  1.8 V and SDR50, 100 MHz ([uhs.l0](../user/sbin/sdhci/uhs.l0)): CMD11,
+  the slot's signalling pin and the controller switched, the controller
+  tuned, or left at its fixed clock if it cannot be, and 64 KB read 65 times and compared with what was read at 3.3
+  V. If any of it fails, or a transfer does later, the card's power is
+  taken off for 50 ms and it is brought up at 3.3 V again. It is
+  asked only where the Pi 5's two supply pins read as they should. On a
+  Pi 5, asked so, the card is read at 45 MB/s where it was at 23, a file
+  at 36.5 where it was at 21, and written at 16 to 22; an attempt that
+  failed at tuning had it served at 3.3 V again within 1.4 s. A
+  Pi restarted with its card at 1.8 V came up with it at 3.3 V, and one
+  started with `uhs` served its card at SDR50 0.58 s after the kernel began. QEMU's
+  card takes no 1.8 V, so only the refusal is tested. Faster modes, SDR104 and DDR50, are not tried. A file of
   9.8 MB on a FAT32 volume of 4 KB clusters was read at 17 to 18 MB/s on
-  a Pi 5 and written at 8.9 (`write-bench`, 2026-12-23); on one line at
-  25 MHz, as before, photographs were read at 2.5 to 2.8. Writes move
-  every word through the controller's buffer, no DMA. `sdhci` polls while
+  a Pi 5 and written at 8.9, by PIO (`write-bench`, 2026-12-23); on one line at
+  25 MHz, as before, photographs were read at 2.5 to 2.8. By ADMA2, and
+  in writes of up to 256 KB, a file is written there at 13.7 to 15.2 and
+  read at 20, for a tenth of the driver's CPU time by PIO. Neither way out of a failed one has been needed
+  on a board. `sdhci` polls while
   it brings a card up, and a card is found only at boot. At most 16
   disks, `disk0` to `disk15`, are named; a disk's name is its driver's
   place in the order they register, so a driver that registers late gets
@@ -322,13 +341,18 @@ protocol ([FAT32 volumes](fat32.md#fat32-volumes)), which the shell's
   in and out of with L0's `region_get_bytes` and `region_set_bytes`, as
   it does its disk's buffer. In both L0FS and FAT32, reads that continue
   at the handle's cursor, including the first read from offset zero, can
-  fetch consecutive disk clusters in runs up to 32 KB, reading only
-  sectors that contain file data. All handles together keep up to 1 MiB
+  fetch consecutive disk clusters in runs up to 32 KB, each ending at a
+  multiple of 32 KB in the file, reading only
+  sectors that contain file data. Once a disk's file has been read in
+  order past its first read, and nothing else waits, `fs` reads the next
+  run, up to the file's next multiple of 64 KB, before it is asked for,
+  if the read before ended where a run did and there is room to hold it.
+  All handles together keep up to 1 MiB
   of file data. When room runs low, a read uses shorter runs or reads a
   cluster at a time, keeping only its chain position if the cluster
   cannot be held. A
   file's writes are written as data alone, its clusters one after
-  another on the disk joined into requests of up to 64 KB, and the
+  another on the disk joined into requests of up to 256 KB, and the
   metadata they change, the file's size and chain, is kept in `fs`'s
   memory until the file is closed, or its client exits, when the disk is
   flushed and then the metadata written. So a crash while a file is
@@ -336,9 +360,14 @@ protocol ([FAT32 volumes](fat32.md#fat32-volumes)), which the shell's
   nothing pointing at it, which a reader of the file sees in the
   meantime from `fs`'s memory. A write is answered once it has room and
   before the disk has its data, so that its client gets on with the next
-  meanwhile; `fs` serves nothing else until the disk has it. If the disk
-  then fails it, `fs` logs why, the file stays as it was before that
-  write, and every later write to the handle and its close are answered
+  meanwhile. On a disk, writes to one handle that follow one another are
+  held back, for 50 ms from the first or until there are 256 KB, and made
+  as one, as a card takes some milliseconds over each request. While the
+  disk is at them, `fs` goes on taking that handle's next writes, and
+  holds them back in turn; any other
+  request is served only once all of them are made. If the disk
+  then fails them, `fs` logs why, the file stays as it was before the
+  first of them, and every later write to the handle and its close are answered
   -5, so a client that looks at its close learns of it. A crash during
   the close, on a volume whose metadata is more than a cluster, between
   the table's sector and the directory's, leaves the two disagreeing, and
@@ -357,7 +386,7 @@ protocol ([FAT32 volumes](fat32.md#fat32-volumes)), which the shell's
   entropy device's, but on a board with no virtio-rng a mixer's, seeded
   from the clock, which can be guessed.
 - **The disk is one virtio-blk, one request at a time.** `virtio-blk`
-  drives the first disk on the board and moves at most 128 sectors a
+  drives the first disk on the board and asks it for at most 128 sectors a
   request. It gives a request 30 seconds; one that takes longer fails,
   and the disk is then taken to have stopped answering, so every later
   request fails too, until the board is started again, since the

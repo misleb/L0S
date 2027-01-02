@@ -33,7 +33,7 @@ waits. It serves **the nic protocol**
 |---|---|
 | `info` | `nic MAC`: the card's Ethernet address, as `52:54:00:12:34:56` |
 | `link` | `link up` or `link down`: whether the card has a link; QEMU's always does |
-| `stats` | `rx N tx N dropped N`: frames taken and sent, and those lost |
+| `stats` | `rx N tx N dropped N`: frames taken and sent, and those lost; `gem` counts those its hardware lost too, looking every half second, and says in the log at debug why |
 | `listen` | `ok`; then every frame taken comes to the reply port as a notice, `frm` and the frame, 14 to 1514 bytes, and each change of the link as `lnk up` or `lnk down` |
 | `send FRAME` | the frame, without its check sequence, put on the wire, padded to 60 bytes; answered only if the request names a reply port, with `ok` once the driver has taken it to send |
 | `share` | `shared RX RXPAGES TX TXPAGES`: as `listen`, but frames lie in the driver's pages, which the sender now has at RX, to read, and at TX, to write, in slots of 2048 bytes. Its notices are `frs`, then each frame's place in RX and its length, and `txd`, then places in TX, each number a u32 |
@@ -154,6 +154,10 @@ Every second full segment is acknowledged, not each. One that comes alone,
 in order, with room in the window for two more, waits up to 20 ms for the
 next, or for data that carries the acknowledgement; a shorter one, one out
 of order, and one after which the window is low are acknowledged at once.
+A peer whose SYN takes selective acknowledgements (RFC 2018) is told in
+them which blocks past a gap `inet` holds, four at most, so that it sends
+again only what is missing, and at once, not when its timer runs out. An
+acknowledgement that carries data has no such blocks.
 
 A connection `inet` cannot make a ring for, as when shared memory runs
 out, or under `l0 test`, says 0 for its address and sends its data in
@@ -1019,9 +1023,12 @@ for.
 
 On a Pi 5, wired to a Linux machine, plain TCP comes at 24 MB/s to a
 program that throws it away and goes at 17.5, and a ping takes under
-0.25 ms. A file by `sftp` goes from the board at 13 MB/s out of memory
-and 5.8 to 8 off the card, and comes at 22 to 26 into memory and 5.6 to
-7.8 onto the card, which a program on the board writes at 9 to 11.8.
+0.25 ms. A file by `sftp` goes from the board at 12 MB/s out of
+memory and 10.3 to 10.7 off the card, and comes into memory at 21 and
+onto the card at 9 to 11 (with the card at 1.8 V, 11.2 to 12.5 off it
+and 9.8 to 11.1 onto it), its receive buffer overrunning now and then as the card is
+written. A program on the
+board writes a file to the card at 13.7 to 15.2 MB/s and reads it at 20.
 
 On a board where `gem` does not come up, check, beside `gem`'s line, which names its address and the PHY's ID (0x600d84a2
 for this PHY's revision 2):
@@ -1040,7 +1047,9 @@ for this PHY's revision 2):
   does not set up), as a card's bootloader, which never used the port,
   may leave them, or the RGMII delays are doubled or missing
 - the AXI pipelining register, AMP at 0x54 (`cdns,ar2r-max-pipe`,
-  `cdns,use-aw2b-fill`), which Raspberry Pi's macb adds, unconfirmed
+  `cdns,aw2w-max-pipe`, `cdns,use-aw2b-fill`), as Linux sets it: 8 reads
+  and 8 writes at once. `dmesg`'s "the GEM lost frames: N overran" says
+  memory took the frames too slowly
 - that DCFG1 gives the bus's width, and DCFG6 the queues there are
 
 ## Limits
@@ -1082,13 +1091,14 @@ for this PHY's revision 2):
   connection's ring is 64 KB and a region of `inet`'s and of its
   owner's, of which a process may open 64: `inet`'s 32 connections fit,
   and an owner that keeps many connections, or drops them without
-  `tcp_rx_free`, runs out. At most 16 segments that arrive out of order are
+  `tcp_rx_free`, runs out. At most 64 segments that arrive out of order are
   held, within the window; one more is dropped, and asked for again once
   those before it come. The retransmission timeout
   is 1 second, doubled each time, whatever the round trip is. What an
   owner sends is copied three times, into its sending pages, out of them,
-  and into the driver's. There is no congestion control, no
-  selective acknowledgement, window scaling, timestamps, urgent data,
+  and into the driver's. A peer's selective acknowledgements are not
+  read, so what `inet` sends again is all that is not acknowledged. There
+  is no congestion control, no window scaling, timestamps, urgent data,
   nor simultaneous open; the segment size is the peer's SYN's, cut only
   by an ICMP too big, and never raised again for the connection (no
   RFC 4821 probing, so a router that sends no too big still loses a

@@ -7,8 +7,8 @@
   (check_str "sectors of 512" (info_of (card)) "disk 524288 512"))
 
 (def test_refusals () int
-  (add (check_str "none" (move_refusal (card) 0 0) "1 to 128 sectors at a time")
-       (add (check_str "too many" (move_refusal (card) 0 129) "1 to 128 sectors at a time")
+  (add (check_str "none" (move_refusal (card) 0 0) "1 to 512 sectors at a time")
+       (add (check_str "too many" (move_refusal (card) 0 513) "1 to 512 sectors at a time")
             (add (check_str "past the end" (move_refusal (card) 524287 2) "past the end of the disk")
                  (check_str "the last" (move_refusal (card) 524287 1) "")))))
 
@@ -47,6 +47,13 @@
 (def test_no_sdio1 () int
   (check_int "no failure" (from_pi5 (default_options)) 0))
 
+; The supplies' line: power on and 3.3 V, both driven; and with no pins.
+(def test_supply_line () int
+  (add (check_str "pins" (supply_line (SupplyPins 16 2) 8199 0 1)
+         "sdio1 supplies: power 1 out, 1.8 V select 0 out, caps1 0x00002007, current 0x00000000, max 50 MHz 0x00000001")
+       (check_str "none" (supply_line (NoSupplyPins "no device") 0 0 0)
+         "sdio1 supplies: no pins, no device, caps1 0x00000000, current 0x00000000, max 50 MHz 0x00000000")))
+
 ; sdio1's line: the firmware's words in hex, eight digits each.
 (def test_sdio1_line () int
   (check_str "the controller" (sdio1_line 4098 51200 33488896 0 2)
@@ -59,14 +66,14 @@
 ; The board test options may all be combined in any order.
 (def test_test_options () int
   (let options (read_options (split_spaces "pio slow ro") (default_options))
-    (check_true "independent switches" (eq options (Some (SdOptions false true true))))))
+    (check_true "independent switches" (eq options (Some (SdOptions false true true false))))))
 
 ; Each switch changes only its own setting.
 (def test_individual_options () int
   (let defaults (default_options)
-    (add (check_true "slow" (eq (read_options (split_spaces "slow") defaults) (Some (SdOptions true false true))))
-      (add (check_true "pio" (eq (read_options (split_spaces "pio") defaults) (Some (SdOptions false false false))))
-        (check_true "ro" (eq (read_options (split_spaces "ro") defaults) (Some (SdOptions true true false))))))))
+    (add (check_true "slow" (eq (read_options (split_spaces "slow") defaults) (Some (SdOptions true false true false))))
+      (add (check_true "pio" (eq (read_options (split_spaces "pio") defaults) (Some (SdOptions false false false false))))
+        (check_true "ro" (eq (read_options (split_spaces "ro") defaults) (Some (SdOptions true true false false))))))))
 
 ; Unknown words are refused even after a recognized option.
 (def test_unknown_option () int
@@ -75,7 +82,7 @@
 ; A slot for request and fallback tests. Its region handles are placeholders.
 (def sample_slot () SdSlot
   (SdSlot (IoRegion 0) "disk0" (card) (Polled) 200 (CardBus 4 (HighSpeed) "")
-    (ReadAdma (Adma32) (IoRegion 0) 4096 8192 (IoRegion 0) 8192 (array_new 1 12288)) false true))
+    (ReadAdma (Adma32) (IoRegion 0) 4096 8192 (IoRegion 0) 8192 (array_new 1 12288)) false true false))
 
 ; The simulated reset and readback restored four lines at Default Speed.
 (def recovery_wide ((r IoRegion) (mhz int) (c Card) (bus CardBus)) (Result SelectedCard (list int))
@@ -181,3 +188,35 @@
     (add (check_true "already ready" (eq action (WriteReady)))
       (add (check_int "reset" (.rca (.card (.slot reply))) 2)
         (check_str "original write failure" (.reply reply) "error: write failed")))))
+
+; No pages to give back in a test.
+(def release_nothing ((dma ReadDma)) int 0)
+
+; A failed write by DMA is reported, not made again, and the slot goes on
+; by PIO with the card as the reset left it.
+(def test_failed_dma_write () int
+  (let reply (failed_dma_write (sample_slot) "ADMA2 completion timed out" true recovery_wide release_nothing)
+    (add (check_str "original failure" (.reply reply) "error: ADMA2 completion timed out")
+      (add (check_int "reset RCA" (.rca (.card (.slot reply))) 1)
+        (check_str "by PIO" (dma_text (.read_dma (.slot reply))) "PIO (ADMA2 completion timed out)")))))
+
+; A card not seen quiet is not reset, and the pages the controller may
+; still read stay the slot's.
+(def test_failed_dma_write_busy () int
+  (let (before (sample_slot)
+        reply (failed_dma_write before "write failed" false recovery_wide release_nothing))
+    (add (check_bool "offline" (.online (.slot reply)) false)
+      (add (check_int "no reset" (.rca (.card (.slot reply))) (.rca (.card before)))
+        (check_true "pages kept" (eq (.read_dma (.slot reply)) (.read_dma before)))))))
+
+; A recovery that fails keeps the pages too.
+(def test_failed_dma_write_unrecovered () int
+  (let (before (sample_slot)
+        reply (failed_dma_write before "write failed" true recovery_failed release_nothing))
+    (add (check_bool "offline" (.online (.slot reply)) false)
+      (check_true "pages kept" (eq (.read_dma (.slot reply)) (.read_dma before))))))
+
+; A page is 8 sectors: 9 take two, and so two descriptors.
+(def test_proves_write () int
+  (add (check_bool "one page" (proves_write 8) false)
+    (check_bool "two" (proves_write 9) true)))

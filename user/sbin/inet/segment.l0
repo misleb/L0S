@@ -1,17 +1,18 @@
 ; segment.l0 -- TCP's segments as bytes, built and read, for inet (RFC 9293):
 ; the header of ports, sequence and acknowledgement numbers, flags and
-; window, with the one option inet speaks, the maximum segment size, and the
-; checksum over IPv4's pseudo-header (RFC 791, section 3.1; RFC 1071), and
-; the arithmetic on sequence numbers, which wrap at 2^32. Pure, like
-; packet.l0, whose be16, be32 and checksum it uses.
+; window, with the options inet speaks, the maximum segment size and the
+; receiving side of selective acknowledgement (RFC 2018), and the checksum
+; over IPv4's pseudo-header (RFC 791, section 3.1; RFC 1071), and the
+; arithmetic on sequence numbers, which wrap at 2^32. Pure, like packet.l0,
+; whose be16, be32 and checksum it uses.
 
 ; ------------------------------------------------------------------ the form
 
 ; What an IPv4 datagram carrying TCP says it carries.
 (def proto_tcp () int 6)
 
-; A header with no options, and with the maximum segment size option, the
-; only one inet sends, on a segment that opens a connection.
+; A header with no options, and with the maximum segment size option, which
+; inet sends on a segment that opens a connection.
 (def tcp_header_len () int 20)
 (def tcp_header_mss_len () int 24)
 
@@ -21,6 +22,14 @@
 (def tcp_rst () int 4)
 (def tcp_psh () int 8)
 (def tcp_ack () int 16)
+
+; One flag more, past that byte's eight: the segment, a SYN, has the
+; SACK-permitted option, so its sender takes selective acknowledgements.
+(def tcp_sack_ok () int 256)
+
+; The most blocks an acknowledgement's SACK option holds: four, which with
+; two no operations before them take 36 of the 40 bytes options may.
+(def tcp_sack_max () int 4)
 
 ; A segment: the source and destination ports, the sequence number of its
 ; first byte (or of its SYN or FIN), the sequence number it acknowledges
@@ -60,17 +69,28 @@
 
 ; ----------------------------------------------------------------- building
 
-; The header's options: the maximum segment size, if the segment gives one.
-(def tcp_options ((mss int)) (list int)
-  (if (eq mss 0) (nil int) (cons 2 (cons 4 (be16 mss)))))
+; The header's options, a multiple of four bytes, the spare ones no
+; operations: the maximum segment size, if the segment gives one; that
+; selective acknowledgements are taken, if its flags say so; and the SACK
+; option of the edges sacks, if there are any.
+(def tcp_options ((mss int) (flags int) (sacks (list int))) (list int)
+  (append (if (eq mss 0) (nil int) (cons 2 (cons 4 (be16 mss))))
+    (append (if (eq (bit_and flags (tcp_sack_ok)) 0) (nil int) (cons 1 (cons 1 (cons 4 (cons 2 (nil int))))))
+            (if (is_empty sacks) (nil int)
+                (cons 1 (cons 1 (cons 5 (cons (add 2 (mul 4 (length sacks))) (be32_each sacks)))))))))
 
-; The header of segment s with the checksum field sum.
-(def tcp_header ((s Seg) (sum int)) (list int)
+; Each of xs as four bytes, the highest first.
+(def be32_each ((xs (list int))) (list int)
+  (if (is_empty xs) (nil int) (append (be32 (head xs)) (be32_each (tail xs)))))
+
+; The header of segment s with the checksum field sum, and the SACK option
+; of the edges sacks.
+(def tcp_header ((s Seg) (sum int) (sacks (list int))) (list int)
   (match s
     ((Seg sport dport seq ack flags window mss body)
-      (let opts (tcp_options mss)
+      (let opts (tcp_options mss flags sacks)
         (append (be16 sport) (append (be16 dport) (append (be32 seq) (append (be32 ack)
-          (cons (shl_nibble (div (add (tcp_header_len) (length opts)) 4)) (cons flags
+          (cons (shl_nibble (div (add (tcp_header_len) (length opts)) 4)) (cons (bit_and flags 255)
             (append (be16 window) (append (be16 sum) (append (be16 0) opts)))))))))))))
 
 ; A data offset in the high four bits of a byte.
@@ -78,30 +98,51 @@
 
 ; The segment from src to dst, with its checksum, in pieces: its header,
 ; and its data as it is, if it has any.
-(def tcp_bytes ((src int) (dst int) (s Seg)) (list bytes)
+(def tcp_bytes ((src int) (dst int) (s Seg)) (list bytes) (tcp_sack_bytes src dst s (nil int)))
+
+; tcp_bytes, with the SACK option of the edges sacks: each block's first
+; sequence number and the one after its last. Only a segment with no data
+; has room for it in every frame, so one with data goes without.
+(def tcp_sack_bytes ((src int) (dst int) (s Seg) (sacks (list int))) (list bytes)
   (let (body (.body s)
         n (bytes_len body)
-        zero (tcp_header s 0)
+        ss (if (eq n 0) sacks (nil int))
+        zero (tcp_header s 0 ss)
         sum (sum16_bytes body 0 n (sum16 zero (tcp_pseudo_sum src dst (add (length zero) n)))))
-    (cons (bytes_from_list (tcp_header s (checksum_of sum)))
+    (cons (bytes_from_list (tcp_header s (checksum_of sum) ss))
           (if (eq n 0) (nil bytes) (cons body (nil bytes))))))
 
 ; ------------------------------------------------------------------ reading
 
-; The maximum segment size the options in bytes i up to j of b give, or 0
-; if they give none. An option is a kind, and unless it is 0 (the end) or 1
-; (no operation), a length counting its two bytes.
-(def tcp_mss_of ((b bytes) (i int) (j int)) int
+; Where the option of kind want, len bytes long, is among those in bytes i
+; up to j of b, or -1 if it is not there whole. An option is a kind, and
+; unless it is 0 (the end) or 1 (no operation), a length counting its two
+; bytes.
+(def tcp_option_at ((b bytes) (i int) (j int) (want int) (len int)) int
   (if (ge i j)
-      0
+      -1
       (let kind (bytes_get b i)
-        (if (eq kind 0) 0
-            (eq kind 1) (tcp_mss_of b (add i 1) j)
-            (ge (add i 1) j) 0
-            (let len (bytes_get b (add i 1))
-              (if (lt len 2) 0
-                  (and (eq kind 2) (eq len 4)) (if (le (add i 4) j) (be16_at b (add i 2)) 0)
-                  (tcp_mss_of b (add i len) j)))))))
+        (if (eq kind 0) -1
+            (eq kind 1) (tcp_option_at b (add i 1) j want len)
+            (ge (add i 1) j) -1
+            (let n (bytes_get b (add i 1))
+              (if (lt n 2) -1
+                  (and (eq kind want) (eq n len)) (if (le (add i n) j) i -1)
+                  (tcp_option_at b (add i n) j want len)))))))
+
+; The maximum segment size the options in bytes i up to j of b give, or 0
+; if they give none.
+(def tcp_mss_of ((b bytes) (i int) (j int)) int
+  (let at (tcp_option_at b i j 2 4) (if (lt at 0) 0 (be16_at b (add at 2)))))
+
+; The flags of the header in b from i, hl bytes long, with tcp_sack_ok if
+; it is a SYN's and has the option.
+(def tcp_flags_of ((b bytes) (i int) (hl int)) int
+  (let flags (bytes_get b (add i 13))
+    (if (and (not (eq (bit_and flags (tcp_syn)) 0))
+             (ge (tcp_option_at b (add i (tcp_header_len)) (add i hl) 4 2) 0))
+        (bit_or flags (tcp_sack_ok))
+        flags)))
 
 ; The segment the bytes of b from i up to j hold, sent from src to dst,
 ; read in place; or none if it is too short, says its header is longer
@@ -113,7 +154,7 @@
         (let hl (mul 4 (bit_shr (bytes_get b (add i 12)) 4))
           (if (or (lt hl (tcp_header_len)) (gt hl n)) ((None Seg))
               (not (eq (checksum_of (sum16_bytes b i j (tcp_pseudo_sum src dst n))) 0)) ((None Seg))
-              (Some (Seg (be16_at b i) (be16_at b (add i 2)) (be32_at b (add i 4)) (be32_at b (add i 8)) (bytes_get b (add i 13))
+              (Some (Seg (be16_at b i) (be16_at b (add i 2)) (be32_at b (add i 4)) (be32_at b (add i 8)) (tcp_flags_of b i hl)
                          (be16_at b (add i 14)) (tcp_mss_of b (add i (tcp_header_len)) (add i hl)) (bytes_cut b (add i hl) j))))))))
 
 ; ------------------------------------------------------ sequence numbers
