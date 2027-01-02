@@ -747,6 +747,18 @@ and where the display doubles the show; that a title's ink is smoothed and
 inside its line, and no refusal is cut short; and the player's own letters
 before the strike comes, when `font` is not there and when it refuses.
 
+Nor does it show the slideshows screen, so what the player draws of it is
+tested on the host. `showface_test.l0` has a show's title and cover from
+each place they may be. `shelf_test.l0` has where everything goes for 0, 1,
+12, 13 and 1,000 shows. `strip_test.l0` paints rows on an array: covers of
+every shape, each bad one, and titles of any length in any width.
+`shelves_test.l0` plays the player's part against a display and a file
+server pretended, the box moving at random and faster than rows are
+painted: every row must be painted once it rests, none in a buffer the
+display has or shown before it is painted, and nothing may wait for what
+never comes. It pins how far the rows go from frame to frame, for one move,
+several and a key held down.
+
 virtio-gpu plays no clips, so the player's are tested on the host.
 `films_test.l0` plays whole shows of the player's own state, clock and
 scenes against the clips a driver keeps, the real `hevc_clip.l0`, with a
