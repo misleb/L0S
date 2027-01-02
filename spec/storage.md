@@ -291,7 +291,7 @@ protocol ([FAT32 volumes](fat32.md#fat32-volumes)), which the shell's
 
 - **The SD card is at 3.3 V unless `uhs` is asked**, so at 50 MHz on
   four data lines at most, 25 MB/s. Started with `uhs`, as the Pi 5's
-  desktop starts it and the slideshow does not, or asked `NAME uhs`, `sdhci` tries
+  desktop and its slideshow start it, or asked `NAME uhs`, `sdhci` tries
   1.8 V and SDR50, 100 MHz ([uhs.l0](../user/sbin/sdhci/uhs.l0)): CMD11,
   the slot's signalling pin and the controller switched, the controller
   tuned, or left at its fixed clock if it cannot be, and 64 KB read 65 times and compared with what was read at 3.3
@@ -302,7 +302,10 @@ protocol ([FAT32 volumes](fat32.md#fat32-volumes)), which the shell's
   at 36.5 where it was at 21, and written at 16 to 22; an attempt that
   failed at tuning had it served at 3.3 V again within 1.4 s. A
   Pi restarted with its card at 1.8 V came up with it at 3.3 V, and one
-  started with `uhs` served its card at SDR50 0.58 s after the kernel began. QEMU's
+  started with `uhs` served its card at SDR50 0.58 s after the kernel began. On another
+  Pi 5, with a card of 63 GB, the slideshow player reads a photograph of
+  26.2 MB in 1.26 s where it took 1.92, and one of 9.3 MB in 0.51 where it
+  took 0.65: 18 to 21 MB/s, its CRCs and its copying among them. QEMU's
   card takes no 1.8 V, so only the refusal is tested. Faster modes, SDR104 and DDR50, are not tried. A file of
   9.8 MB on a FAT32 volume of 4 KB clusters was read at 17 to 18 MB/s on
   a Pi 5 and written at 8.9, by PIO (`write-bench`, 2026-12-23); on one line at
