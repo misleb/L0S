@@ -1,0 +1,81 @@
+; vitals.l0 -- what the readout says, once a second: how warm the board is,
+; by the firmware's own word on the mailbox menu.l0 uses; how busy its CPUs
+; were since the last time; how much of its memory is in use; and how many
+; frames the show has missed. What cannot be had is left out.
+
+; When it is next to be read, -1 for not at all; what the kernel said of the
+; CPUs last; and the mailbox.
+(data Vitals (Vitals (at int) (cpu (Option CpuUsage)) (fw Fw)))
+(def vitals_new () Vitals (Vitals -1 ((None CpuUsage)) (fw_none)))
+
+; How often it is read.
+(def vitals_ns () int 1000000000)
+
+; What was read, and v after it.
+(data VitalsRead (VitalsRead (v Vitals) (rows (list Row))))
+
+; v read at now, lost frames missed so far. A firmware that does not answer
+; is asked no more, as that took a second or two.
+(def vitals_read ((v Vitals) (now int) (lost int)) VitalsRead
+  (let (fw (fw_need (.fw v)) warm (warmth fw) cpu (cpu_usage))
+    (VitalsRead (Vitals (add now (vitals_ns)) cpu (if (lt warm 0) (fw_silent fw) fw))
+      (vitals_rows warm (.cpu v) cpu (mem_info) lost))))
+
+; fw, which gave no temperature, not to be asked again. Its page is kept:
+; the firmware may still write to it.
+(def fw_silent ((fw Fw)) Fw (match fw ((FwNone) fw) ((FwShut why) fw) ((FwOpen mb) (FwShut "no temperature"))))
+
+; The firmware's tag for the temperature, 0x00030006, of sensor 0, in
+; thousandths of a degree.
+(def tag_temperature () int 196614)
+
+; The temperature by fw, in thousandths of a degree C, or -1.
+(def warmth ((fw Fw)) int
+  (match fw
+    ((FwNone) -1)
+    ((FwShut why) -1)
+    ((FwOpen mb) (let ws (fw_request (tag_temperature) (cons 0 (cons 0 (nil int)))) (warmth_of (mailbox_ask mb ws (length ws)))))))
+(def warmth_of ((r (Option (list int)))) int
+  (match r ((None) -1) ((Some ws) (if (and (gt (length ws) 6) (property_answered ws)) (nth ws 6) -1))))
+
+; The readout's lines: warm thousandths of a degree, -1 for not known; the
+; CPUs from a to b; the memory; and the frames missed.
+(def vitals_rows ((warm int) (a (Option CpuUsage)) (b (Option CpuUsage)) (m (Option MemInfo)) (lost int)) (list Row)
+  (let (r0 (cons (row_plain "" "Frames missed" (digits lost)) (nil Row))
+        r1 (match m ((None) r0) ((Some i) (match i ((MemInfo all given) (cons (row_plain "" "Memory in use" (append (pages_size given) (append " of " (pages_size all)))) r0)))))
+        r2 (match b ((None) r1) ((Some y) (cons (row_plain "" "CPUs busy" (match a ((None) "") ((Some x) (append (digits (busy_hundredths x y)) "%")))) r1))))
+    (if (lt warm 0) r2 (cons (row_plain "" "Temperature" (warm_text warm)) r2))))
+(def pages_size ((n int)) (list int) (format_size (mul n (page_size))))
+
+; n thousandths of a degree C, in C and in F, each to the nearest tenth, as
+; 41.7 C, 107.1 F.
+(def warm_text ((n int)) (list int)
+  (append (tenths_text n) (append " C, " (append (tenths_text (add (div (mul n 9) 5) 32000)) " F"))))
+(def tenths_text ((n int)) (list int)
+  (let t (div (add n 50) 100) (append (digits (div t 10)) (append "." (digits (mod t 10))))))
+
+; How busy all the CPUs were from a to b, of 100: CPU 0 whenever it did not
+; wait, as the kernel runs there, and each other while it ran a process.
+(def busy_hundredths ((a CpuUsage) (b CpuUsage)) int
+  (match a
+    ((CpuUsage up0 w0 x0 y0 z0 busy0)
+      (match b
+        ((CpuUsage up1 w1 x1 y1 z1 busy1)
+          (let (all (sub up1 up0) n (length busy1) total (mul all (max 1 n))
+                used (add (sub all (sub w1 w0)) (sub (sum_past_first busy1) (sum_past_first busy0))))
+            (if (le all 0) 0 (max 0 (min 100 (div (add (mul 100 used) (div total 2)) total))))))))))
+
+; The sum of xs without its first.
+(def sum_past_first ((xs (list int))) int (if (is_empty xs) 0 (sum_onto (tail xs) 0)))
+(def sum_onto ((xs (list int)) (acc int)) int (if (is_empty xs) acc (sum_onto (tail xs) (add acc (head xs)))))
+
+; Lines as wide as the readout's may be.
+(def vitals_sample () (list Row)
+  (cons (row_plain "" "Temperature" "100.0 C, 212.0 F") (cons (row_plain "" "CPUs busy" "100%") (cons (row_plain "" "Memory in use" "999.9 MB of 99.9 GB") (cons (row_plain "" "Frames missed" "99999") (nil Row))))))
+
+; v's mailbox given back, as the show ends: 0.
+(def vitals_back ((v Vitals)) int
+  (match (.fw v)
+    ((FwNone) 0)
+    ((FwShut why) 0)
+    ((FwOpen mb) (match mb ((Mailbox q m va pa) (let z (close_region q) (let f (shm_region_free va 1 m) 0)))))))

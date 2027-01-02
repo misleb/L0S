@@ -1,0 +1,227 @@
+; strip.l0 -- a row of the slideshows screen painted: its covers, each
+; filling its place or whole in it, darkened towards its foot, and its
+; title there in white. Pure: on a canvas over an array as on a buffer.
+; It is painted a piece at a time, so that no key waits for a whole row.
+
+; A show as it is painted: its title, and its cover, a picture and the
+; bytes of its file, if it has one that was read.
+(data Card (Card (title (list int)) (pic (Option Cover))))
+(data Cover (Cover (pic Picture) (b bytes)))
+
+; What titles are drawn in: the line height, the face, and font's name for
+; it; or, with no strike, menutext.l0's letters, each of whose dots is dot
+; pixels, or nothing is drawn if that is 0.
+(data Print (Print (h int) (face (Option UiFace)) (name (list int)) (dot int)))
+
+; What titles are printed in on a strip whose covers are th high: for ink
+; 2, l's strike; for 1, menutext.l0's letters; for 0, nothing.
+(def print_in ((l Letters) (ink int) (th int)) Print
+  (Print (.h l) (if (eq ink 2) (letters_drawn l) ((None UiFace))) (.face l) (if (eq ink 0) 0 (max 1 (div th 72)))))
+
+; ------------------------------------------------------------------ covers
+
+; The cover the file b holds, whole, its planes' CRCs right; or why it is
+; none.
+(def cover_of ((t (array int)) (b bytes)) (Result Cover (list int))
+  (if (lt (bytes_len b) (picture_need b)) ((Err Cover (list int)) "the file ends within its header")
+      (match (picture_of b 0)
+        ((Err why) ((Err Cover (list int)) why))
+        ((Ok p)
+          (let (a (mul (.row (.a p)) (.rows (.a p))) c (if (.yuv p) (mul (.row (.b p)) (.rows (.b p))) 0) at (.head p))
+            (if (or (gt (.w p) (small_w_most)) (gt (.h p) (small_h_most))) ((Err Cover (list int)) (append (picture_size p) " is larger than 768x432"))
+                (not (eq (bytes_len b) (add at (add a c)))) ((Err Cover (list int)) "the file's length is not its picture's")
+                (not (eq (cover_crc t b at (add at a)) (.crc (.a p)))) ((Err Cover (list int)) "the first plane's CRC is wrong")
+                (and (.yuv p) (not (eq (cover_crc t b (add at a) (add at (add a c))) (.crc (.b p))))) ((Err Cover (list int)) "the second plane's CRC is wrong")
+                ((Ok Cover (list int)) (Cover p b))))))))
+
+; The CRC of b's bytes from i up to j, by table t.
+(def cover_crc ((t (array int)) (b bytes) (i int) (j int)) int (bit_xor (crc32_from t b i j 4294967295) 4294967295))
+
+; How a picture goes in its place: where in it, and how large; and the part
+; of the picture shown there, all in whole pixels.
+(data Fit (Fit (x int) (y int) (w int) (h int) (sx int) (sy int) (sw int) (sh int)))
+
+; A picture pw by ph in a place w by h: one wider than tall fills it, what
+; is too much cut away evenly at its sides, or a little above and more
+; below, as heads are near the top; a tall one is whole, in the middle.
+(def fit_of ((pw int) (ph int) (w int) (h int)) Fit
+  (if (gt ph pw)
+      (let (fw (if (gt (mul pw h) (mul ph w)) w (max 1 (div (mul pw h) ph)))
+            fh (if (gt (mul pw h) (mul ph w)) (max 1 (div (mul ph w) pw)) h))
+        (Fit (div (sub w fw) 2) (div (sub h fh) 2) fw fh 0 0 pw ph))
+      (let (sw (max 1 (min pw (div (mul ph w) h))) sh (max 1 (min ph (div (mul pw h) w))))
+        (Fit 0 0 w h (div (sub pw sw) 2) (div (mul (sub ph sh) 15) 100) sw sh))))
+
+; How much of a picture's light is kept at row y of a place h high with a
+; title, of 256: all of it down to two fifths, then less, softly, to a
+; quarter at its foot.
+(def band_keep ((y int) (h int)) int
+  (let u (div (mul (sub (mul y 5) (mul h 2)) 1024) (mul h 3))
+    (if (le u 0) 256 (sub 256 (div (mul 192 (div (mul (mul u u) (sub 3072 (mul 2 u))) 1048576)) 1024)))))
+
+; A place to read between two pixels of n: the first, the next one, and how
+; far on, of 256, for the middle of pixel i of out of them, from at on.
+(data Mid (Mid (a int) (b int) (f int)))
+(def mid_of ((i int) (out int) (at int) (n int) (last int)) Mid
+  (let (v (max 0 (sub (div (mul (add (mul 2 i) 1) (mul n 128)) out) 128)) a (add at (div v 256)))
+    (Mid (min a last) (min (add a 1) last) (mod v 256))))
+
+; Byte values p and q, and the one f 256ths of the way from p to q.
+(def between ((p int) (q int) (f int)) int (bit_shr (add (mul p (sub 256 f)) (add (mul q f) 128)) 8))
+
+; The color of cover c at across x and down y, keep 256ths as bright.
+(def cover_at ((c Cover) (x Mid) (y Mid) (keep int)) int
+  (let (p (.pic c) b (.b c) h (.head p) w (.w p))
+    (if (.yuv p)
+        (let (r0 (add h (mul (.a y) w)) r1 (add h (mul (.b y) w))
+              l (between (between (bytes_get b (add r0 (.a x))) (bytes_get b (add r0 (.b x))) (.f x))
+                         (between (bytes_get b (add r1 (.a x))) (bytes_get b (add r1 (.b x))) (.f x)) (.f y))
+              i (add (add h (mul w (.h p))) (add (mul (div (.a y) 2) (.row (.b p))) (mul 2 (div (.a x) 2))))
+              u (sub (bytes_get b i) 128) v (sub (bytes_get b (add i 1)) 128))
+          (dimmed (rgb_byte l (mul v 103206)) (rgb_byte l (sub 0 (add (mul u 12276) (mul v 30679)))) (rgb_byte l (mul u 121609)) keep))
+        (let (r0 (add h (mul (.a y) (mul w 4))) r1 (add h (mul (.b y) (mul w 4))) xa (mul 4 (.a x)) xb (mul 4 (.b x)))
+          (dimmed (four_mid b r0 r1 (add xa 2) (add xb 2) (.f x) (.f y)) (four_mid b r0 r1 (add xa 1) (add xb 1) (.f x) (.f y))
+                  (four_mid b r0 r1 xa xb (.f x) (.f y)) keep)))))
+
+; The byte among four of b: those at xa and xb in the rows at r0 and r1.
+(def four_mid ((b bytes) (r0 int) (r1 int) (xa int) (xb int) (fx int) (fy int)) int
+  (between (between (bytes_get b (add r0 xa)) (bytes_get b (add r0 xb)) fx)
+           (between (bytes_get b (add r1 xa)) (bytes_get b (add r1 xb)) fx) fy))
+
+; Red, green and blue as one color, each keep 256ths as bright.
+(def dimmed ((r int) (g int) (b int) (keep int)) int
+  (bit_or (bit_shl (bit_shr (mul r keep) 8) 16) (bit_or (bit_shl (bit_shr (mul g keep) 8) 8) (bit_shr (mul b keep) 8))))
+
+; Rows y up to end of the place r painted: cover c's as f says, darkened at
+; its foot if it has a title.
+(def cover_rows ((c Canvas) (r Rect) (v Cover) (f Fit) (titled bool) (y int) (end int)) Canvas
+  (if (ge y end) c
+      (let (i (sub y (.y f)))
+        (cover_rows
+          (if (or (lt i 0) (ge i (.h f))) c
+              (cover_row c v f (add (.x r) (.x f)) (add (.y r) y) (mid_of i (.h f) (.sy f) (.sh f) (sub (.h (.pic v)) 1)) (if titled (band_keep y (.h r)) 256) 0))
+          r v f titled (add y 1) end))))
+
+; One of its rows, from its pixel i on, the first at x, y.
+(def cover_row ((c Canvas) (v Cover) (f Fit) (x int) (y int) (down Mid) (keep int) (i int)) Canvas
+  (if (ge i (.w f)) c
+      (cover_row (put c (add x i) y (cover_at v (mid_of i (.w f) (.sx f) (.sw f) (sub (.w (.pic v)) 1)) down keep)) v f x y down keep (add i 1))))
+
+; The same rows of a show with no cover, or whose cover is still to come:
+; plain, and darker where a title is.
+(def plain_rows ((c Canvas) (r Rect) (titled bool) (y int) (end int)) Canvas
+  (if (ge y end) c
+      (let (keep (if titled (band_keep y (.h r)) 256))
+        (plain_rows (fill_rect c (.x r) (add (.y r) y) (.w r) 1 (dimmed 38 38 42 keep)) r titled (add y 1) end))))
+
+; ------------------------------------------------------------------ titles
+
+; How wide t is, as p prints it.
+(def print_w ((p Print) (t (list int))) int
+  (match (.face p)
+    ((Some f) (ui_text_w t (UiFontAt (.name p) (.h p)) false 1))
+    ((None) (mul (mul 6 (.dot p)) (length t)))))
+
+; How high a line of it is.
+(def print_line ((p Print)) int (match (.face p) ((Some f) (.h p)) ((None) (mul 10 (.dot p)))))
+
+; Title t in lines no wider than w: one if it fits; or two, broken at the
+; space that leaves the wider as narrow as can be. What is too wide still
+; is cut short, with dots.
+(def title_lines ((p Print) (t (list int)) (w int)) (list (list int))
+  (if (is_empty t) (nil (list int))
+      (le (print_w p t) w) (cons t (nil (list int)))
+      (let (ws (split_spaces t) k (title_break p ws 1 (length ws) 1 -1))
+        (if (or (is_empty ws) (is_empty (tail ws))) (cons (title_cut p t w) (nil (list int)))
+            (let (a (unwords (take ws k)) b (unwords (drop ws k)))
+              (if (le (max (print_w p a) (print_w p b)) w) (cons a (cons b (nil (list int))))
+                  (let n (title_full p ws 1 (length ws) w)
+                    (cons (title_cut p (unwords (take ws n)) w) (cons (title_cut p (unwords (drop ws n)) w) (nil (list int)))))))))))
+
+; How many of the n words ws go on the first line, k tried and on, best so
+; far with the wider line at wide, -1 for none.
+(def title_break ((p Print) (ws (list (list int))) (k int) (n int) (best int) (wide int)) int
+  (if (ge k n) best
+      (let m (max (print_w p (unwords (take ws k))) (print_w p (unwords (drop ws k))))
+        (if (or (lt wide 0) (lt m wide)) (title_break p ws (add k 1) n k m) (title_break p ws (add k 1) n best wide)))))
+
+; As many of the n words ws as fit in w, at least one and not all, k do.
+(def title_full ((p Print) (ws (list (list int))) (k int) (n int) (w int)) int
+  (if (ge (add k 1) n) k
+      (gt (print_w p (unwords (take ws (add k 1)))) w) k
+      (title_full p ws (add k 1) n w)))
+
+; t, or as much of it as fits in w with dots after it, and no space or mark
+; before them.
+(def title_cut ((p Print) (t (list int)) (w int)) (list int)
+  (if (le (print_w p t) w) t (title_dots p (rev t) w)))
+(def title_dots ((p Print) (r (list int)) (w int)) (list int)
+  (if (is_empty r) "..."
+      (any_eq (head r) " .,:;-") (title_dots p (tail r) w)
+      (let t (rev (append "..." r)) (if (le (print_w p t) w) t (title_dots p (tail r) w)))))
+
+; Title t over the foot of the place r: white, edged and shadowed in black.
+(def title_painted ((c Canvas) (p Print) (r Rect) (t (list int))) Canvas
+  (if (eq (.dot p) 0) c (title_drawn c p r t)))
+(def title_drawn ((c Canvas) (p Print) (r Rect) (t (list int))) Canvas
+  (let (pad (div (mul (.w r) 14) 384) ls (title_lines p t (sub (.w r) (mul 2 pad))) n (length ls))
+    (title_rows c p (Rect (add (.x r) pad) (sub (sub (add (.y r) (.h r)) (div pad 2)) (mul n (print_line p))) (sub (.w r) (mul 2 pad)) (print_line p)) ls)))
+(def title_rows ((c Canvas) (p Print) (r Rect) (ls (list (list int)))) Canvas
+  (if (is_empty ls) c (title_rows (title_edged c p r (head ls)) p (.y r (add (.y r) (.h r))) (tail ls))))
+
+; One line of it in the middle of r.
+(def title_edged ((c Canvas) (p Print) (r Rect) (t (list int))) Canvas
+  (let (e (max 1 (div (print_line p) 24)) x (.x r) y (.y r)
+        a (print_at c p (.y (.x r (add x (mul 2 e))) (add y (mul 2 e))) t 0)
+        b (print_at a p (.x r (sub x e)) t 0)
+        d (print_at b p (.x r (add x e)) t 0)
+        f (print_at d p (.y r (sub y e)) t 0)
+        g (print_at f p (.y r (add y e)) t 0))
+    (print_at g p r t 16777215)))
+
+; t in the middle of r, in color.
+(def print_at ((c Canvas) (p Print) (r Rect) (t (list int)) (color int)) Canvas
+  (match (.face p)
+    ((Some f) (ui_paint c f (Rect 0 0 (canvas_w c) (canvas_h c)) (cons (UiPText r t (UiCenter) color (UiFontAt (.name p) (.h p)) false 1) (nil UiPaint))))
+    ((None) (dots_at c (.dot p) t (add (.x r) (div (sub (.w r) (print_w p t)) 2)) (.y r) color))))
+
+; t in menutext.l0's letters, each dot s pixels, its top left at x, y.
+(def dots_at ((c Canvas) (s int) (t (list int)) (x int) (y int) (color int)) Canvas
+  (if (is_empty t) c (dots_at (dots_rows c s (glyph_rows (head t)) x y color) s (tail t) (add x (mul 6 s)) y color)))
+(def dots_rows ((c Canvas) (s int) (rows (list int)) (x int) (y int) (color int)) Canvas
+  (if (is_empty rows) c (dots_rows (dots_row c s (head rows) x y color 0) s (tail rows) x (add y s) color)))
+(def dots_row ((c Canvas) (s int) (row int) (x int) (y int) (color int) (bit int)) Canvas
+  (if (ge bit 5) c
+      (dots_row (if (glyph_on row bit) (fill_rect c (add x (mul bit s)) y s s color) c) s row x y color (add bit 1))))
+
+; ------------------------------------------------------------------ strips
+
+; How many rows of pixels are painted in one piece, few enough that one fits
+; between two frames of a scroll; how many pieces th rows are; and how many
+; a strip of n covers is: those that clear it, and for each cover its own
+; and one for its title.
+(def piece_rows () int 24)
+(def piece_count ((th int)) int (ceil_div th (piece_rows)))
+(def strip_pieces ((s Shelf) (n int)) int (add (piece_count (.step_y s)) (mul n (add 1 (piece_count (.height s))))))
+
+; Piece k of a strip of shelf s, which is in the strip's own pixels, painted
+; on c: black, and then each of cards, the row's shows, from the left.
+(def strip_piece ((c Canvas) (s Shelf) (p Print) (cards (list Card)) (k int)) Canvas
+  (if (lt k (piece_count (.step_y s))) (let y0 (mul k (piece_rows)) (fill_rect c 0 y0 (canvas_w c) (min (piece_rows) (sub (canvas_h c) y0)) 0))
+      (let (each (add 1 (piece_count (.height s))) k1 (sub k (piece_count (.step_y s))) i (div k1 each) j (mod k1 each)
+            d (nth cards i)
+            r (Rect (add (.x s) (mul i (.step_x s))) (shelf_pad s) (.width s) (.height s))
+            y (mul j (piece_rows)) end (min (.height s) (add y (piece_rows))) titled (not (is_empty (.title d))))
+        (if (eq j (sub each 1)) (title_painted c p r (.title d))
+            (match (.pic d)
+              ((None) (plain_rows c r titled y end))
+              ((Some v) (cover_rows c r v (fit_of (.w (.pic v)) (.h (.pic v)) (.width s) (.height s)) titled y end)))))))
+
+; ---------------------------------------------------------------- triangles
+
+; A triangle h rows high and twice as wide, painted on c, black around it:
+; a faint gray, its point up, or down.
+(def more_painted ((c Canvas) (h int) (down bool) (y int)) Canvas
+  (if (ge y h) c
+      (let n (if down (sub h y) (add y 1))
+        (more_painted (fill_rect (fill_rect c 0 y (mul 2 h) 1 0) (sub h n) y (mul 2 n) 1 (dimmed 130 130 130 256)) h down (add y 1)))))

@@ -376,7 +376,7 @@ PARTS   := $(UUIDLIB) $(CRC32) $(GPTLIB) $(MBRLIB)
 # A slideshow's files, for showoff (spec/slideshow.md): raw images, and
 # the JSON that says which are shown, for how long, and how.
 RAWIMAGE   := $(CRC32) user/lib/format/rawimage.l0
-SHOWBUNDLE := $(JSON) user/lib/format/showbundle.l0 user/lib/format/showclip.l0 user/lib/format/showextras.l0
+SHOWBUNDLE := $(JSON) user/lib/format/showbundle.l0 user/lib/format/showclip.l0 user/lib/format/showextras.l0 user/lib/format/showface.l0
 # The Raspberry Pi 5's HEVC decoder, its pure parts (roadmap 0083): a
 # slice's CABAC state, a clip's settings as its registers' words, its two
 # phases scheduled, a clip's record, a frame's command list, who holds
@@ -412,8 +412,10 @@ BOOTLOADER  := $(MAILBOX) $(PIEEPROMLIB) user/lib/sys/bootloader.l0
 # and strikes, which its text is drawn from; and its client windows,
 # which need the compositor's protocol too, and an app's many windows on
 # one port, uiapp.l0, which every window is opened through, and the loop
-# they take their messages and time their steps by, uiloop.l0.
-UI_CORE   := $(STRIKE) $(FONTLIB) user/lib/ui/theme.l0 user/lib/ui/icons.l0 user/lib/ui/face.l0 user/lib/ui/metrics.l0 user/lib/ui/paint.l0 user/lib/ui/widget.l0 \
+# they take their messages and time their steps by, uiloop.l0. UI_PAINT
+# is the painting alone, for a program that draws text and has no widgets.
+UI_PAINT  := $(STRIKE) $(FONTLIB) user/lib/ui/theme.l0 user/lib/ui/icons.l0 user/lib/ui/face.l0 user/lib/ui/metrics.l0 user/lib/ui/paint.l0
+UI_CORE   := $(UI_PAINT) user/lib/ui/widget.l0 \
              user/lib/ui/grid.l0 user/lib/ui/panes.l0 user/lib/ui/entry.l0 user/lib/ui/draw_cmd.l0 \
              user/lib/ui/nav.l0 user/lib/ui/icon_view.l0 user/lib/ui/menu.l0 user/lib/ui/lines.l0 user/lib/ui/page.l0 \
              user/lib/ui/controls.l0 user/lib/ui/list.l0
@@ -481,9 +483,10 @@ LIBS_boot       := $(PATHS) $(STARTUP)
 LIBS_startup    := $(PATHS) $(STARTUP_SVCS)
 LIBS_install    := $(RELEASE) $(BOOTLOADER)
 LIBS_draw       := $(RENDER) $(WMLIB) $(UI_CORE)
-LIBS_showoff    := $(RECT) $(DISPLAY) $(FSLIB) $(UUIDLIB) $(MAILBOX) $(RAWIMAGE) $(SHOWBUNDLE) $(HEVC) $(CLIPPLAY) $(WMLIB)
-# Its tests alone have the clips a driver keeps, to play whole shows on.
-TEST_LIBS_showoff := $(filter-out $(RECT),$(RENDER)) $(DISPLAY_SERVER) $(CLIPS)
+LIBS_showoff    := $(RENDER) $(UI_PAINT) $(DISPLAY) $(FSLIB) $(UUIDLIB) $(MAILBOX) $(RAWIMAGE) $(SHOWBUNDLE) $(HEVC) $(CLIPPLAY) $(WMLIB)
+# Its tests alone have the clips a driver keeps, to play whole shows on,
+# and make a strike, as the font service does.
+TEST_LIBS_showoff := $(TTF) user/lib/gfx/glyphs.l0 $(DISPLAY_SERVER) $(CLIPS)
 LIBS_testcard   := $(RENDER) $(DISPLAY) $(WMLIB)
 LIBS_windows    := $(RECT) $(WMLIB)
 LIBS_snip       := $(RECT) $(WMLIB) $(CLOCK) $(PATHS) $(CRC32) $(PNG)
@@ -801,6 +804,7 @@ $(call l0_test,$(BASE) $(RAWIMAGE) user/lib/format/rawimage_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showbundle_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showclip_test.l0)
 $(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showextras_test.l0)
+$(call l0_test,$(BASE) $(SHOWBUNDLE) user/lib/format/showface_test.l0)
 $(foreach t,cabac setup sched record hold job,$(call l0_test,$(BASE) $(HEVC) user/lib/media/hevc_$(t)_test.l0))
 $(call l0_test,$(ULIB) $(RENDER) $(DISPLAY_SERVER) $(HEVC) $(CLIPS) user/lib/media/hevc_clip_test.l0)
 $(call l0_test,$(ULIB) $(RECT) $(DISPLAY) $(HEVC) $(CLIPPLAY) user/lib/media/clipplay_test.l0)
