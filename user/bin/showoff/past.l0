@@ -1,0 +1,165 @@
+; past.l0 -- what the slideshows screen keeps of each show: how often it
+; was played, which was played last, and whether it is a favorite; and the
+; order and the category the shows are in there. Pure: the file it is kept
+; in as text, and the order made of it. Nothing of it is in any show.
+
+; A show's past: how often it was played; where it is among the last played,
+; the last of all the highest, 0 for never; and whether it is a favorite.
+(data Past (Past (plays int) (last int) (fav bool)))
+
+; How the shows are sorted: what by, one of the numbers below; whether the
+; other way round; and the category shown, empty for all of them.
+(data Sorting (Sorting (by int) (back bool) (cat (list int))))
+(def by_catalog () int 0)
+(def by_name () int 1)
+(def by_last () int 2)
+(def by_plays () int 3)
+(def by_favorite () int 4)
+
+; All that is kept: each show's past by its ID, and how they are sorted.
+(data Memo (Memo (past (Map (list int) Past)) (sorting Sorting)))
+
+; Nothing kept: no show played, and every one as the catalog has it.
+(def memo_new () Memo (Memo ((MapEmpty (list int) Past)) (Sorting (by_catalog) false "")))
+
+; Show id's past.
+(def past_of ((m Memo) (id (list int))) Past
+  (match (map_get (.past m) id) ((Some p) p) ((None) (Past 0 0 false))))
+
+; m with show id a favorite if it was none, and none if it was.
+(def past_turned ((m Memo) (id (list int))) Memo
+  (let p (past_of m id) (.past m (map_put (.past m) id (.fav p (not (.fav p)))))))
+
+; m with show id played once more, the last of all.
+(def past_played ((m Memo) (id (list int))) Memo
+  (let (p (past_of m id) n (min (sub (past_most) 1) (past_latest (map_values (.past m)) 0)))
+    (.past m (map_put (.past m) id (.last (.plays p (min (past_most) (add (.plays p) 1))) (add n 1))))))
+(def past_latest ((ps (list Past)) (n int)) int
+  (if (is_empty ps) n (past_latest (tail ps) (max n (.last (head ps))))))
+
+; How long a show is up before it counts as played.
+(def played_ns () int 60000000000)
+
+; ------------------------------------------------------------------- the file
+
+; The most bytes of it that are read, the most shows kept, and the most a
+; number in it may be.
+(def memo_most () int 262144)
+(def past_shows_most () int 2000)
+(def past_most () int 999999999)
+
+; What the file calls each order.
+(def by_words () (list (list int)) (split_spaces "catalog name last-played most-played favorites"))
+
+; m as the file has it: what it is, how the shows are sorted, and a line for
+; each show that has a past, by ID.
+(def memo_file ((m Memo)) (list int)
+  (let (s (.sorting m)
+        by (append "sort " (append (nth (by_words) (.by s)) (if (.back s) " back\n" "\n")))
+        cat (if (is_empty (.cat s)) "" (append "category " (append (.cat s) "\n"))))
+    (concat (cons "showoff-history 1\n" (cons by (cons cat (past_lines m (sort (map_keys (.past m))))))))))
+(def past_lines ((m Memo) (ids (list (list int)))) (list (list int))
+  (if (is_empty ids) (nil (list int)) (cons (past_line (head ids) (past_of m (head ids))) (past_lines m (tail ids)))))
+(def past_line ((id (list int)) (p Past)) (list int)
+  (append "show " (append id (append " " (append (digits (.plays p)) (append " " (append (digits (.last p)) (if (.fav p) " favorite\n" "\n"))))))))
+
+; What file t keeps. A line that is not understood changes nothing, and a
+; file that is not one of these keeps nothing.
+(def memo_of ((t (list int))) Memo
+  (let ls (lines (bare_lines t (nil int)))
+    (if (is_empty ls) (memo_new) (not (eq (head ls) "showoff-history 1")) (memo_new) (memo_read (tail ls) (memo_new)))))
+(def memo_read ((ls (list (list int))) (m Memo)) Memo
+  (if (is_empty ls) m (memo_read (tail ls) (memo_line m (head ls) (split_spaces (head ls))))))
+
+; m with what line l says, whose words are ws.
+(def memo_line ((m Memo) (l (list int)) (ws (list (list int)))) Memo
+  (let (n (length ws) what (if (is_empty ws) "" (head ws)))
+    (if (and (eq what "sort") (or (eq n 2) (eq n 3)))
+        (let i (place_of (nth ws 1) (by_words) 0)
+          (if (or (lt i 0) (and (eq n 3) (not (eq (nth ws 2) "back")))) m (.sorting m (.back (.by (.sorting m) i) (eq n 3)))))
+        (and (eq what "category") (gt n 1)) (.sorting m (.cat (.sorting m) (drop l 9)))
+        (and (eq what "show") (or (eq n 4) (eq n 5))) (memo_show m (tail ws))
+        m)))
+
+; m with the past ws say a show has: its ID, two numbers, and perhaps that
+; it is a favorite.
+(def memo_show ((m Memo) (ws (list (list int)))) Memo
+  (let (id (head ws) plays (past_number (nth ws 1)) last (past_number (nth ws 2)) fav (eq (length ws) 4))
+    (if (or (not (bundle_id_ok id)) (or (lt plays 0) (lt last 0))) m
+        (or (and fav (not (eq (nth ws 3) "favorite"))) (ge (map_size (.past m)) (past_shows_most))) m
+        (.past m (map_put (.past m) id (Past plays last fav))))))
+
+; The number w is, or -1 for none that the file may have.
+(def past_number ((w (list int))) int
+  (if (gt (length w) 9) -1 (match (word_number w) ((Some n) n) ((None) -1))))
+
+; ------------------------------------------------------------------ the order
+
+; A show's place as sort puts it: by a number, then a name, then where it is
+; in the catalog.
+(data Rank (Rank (key int) (name (list int)) (i int)))
+
+; cat's shows as m sorts them, those of its category alone, each by its
+; place in the catalog. Shows that are alike are in the catalog's order
+; either way round. A category no show has is all of them.
+(def shows_order ((cat Catalog) (m Memo)) (array int)
+  (let (s (.sorting m) rs (sort (shows_ranks cat m (category_now cat s) (.shows cat) 0 (nil Rank))))
+    (array_from (if (.back s) (ranks_back rs (nil int)) (ranks_shows rs)) 0)))
+(def ranks_shows ((rs (list Rank))) (list int) (if (is_empty rs) (nil int) (cons (.i (head rs)) (ranks_shows (tail rs)))))
+(def ranks_back ((rs (list Rank)) (acc (list int))) (list int)
+  (if (is_empty rs) acc (ranks_back (tail rs) (cons (sub 0 (.i (head rs))) acc))))
+
+; The ranks of ids, cat's shows from i on, that are of category only. The
+; other way round a show's place is less than 0, as all are turned at the
+; end.
+(def shows_ranks ((cat Catalog) (m Memo) (only (list int)) (ids (list (list int))) (i int) (acc (list Rank))) (list Rank)
+  (if (is_empty ids) acc
+      (shows_ranks cat m only (tail ids) (add i 1)
+        (if (or (is_empty only) (any_eq only (array_get (.categories cat) i)))
+            (cons (show_rank m (head ids) (.title (array_get (.faces cat) i)) i) acc) acc))))
+(def show_rank ((m Memo) (id (list int)) (title (list int)) (i int)) Rank
+  (let (by (.by (.sorting m)) p (past_of m id) at (if (.back (.sorting m)) (sub 0 i) i))
+    (if (eq by (by_name)) (Rank 0 (lowered (if (is_empty title) id title)) at)
+        (eq by (by_last)) (Rank (sub 0 (.last p)) "" at)
+        (eq by (by_plays)) (Rank (sub 0 (.plays p)) "" at)
+        (eq by (by_favorite)) (Rank (if (.fav p) 0 1) "" at)
+        (Rank i "" at))))
+
+; s with its capitals as small letters.
+(def lowered ((s (list int))) (list int)
+  (if (is_empty s) s (cons (if (and (ge (head s) 65) (le (head s) 90)) (add (head s) 32) (head s)) (lowered (tail s)))))
+
+; The place of show i, by the catalog, in order; the first if it is not there.
+(def order_place ((order (array int)) (i int) (k int)) int
+  (if (ge k (array_len order)) 0 (eq (array_get order k) i) k (order_place order i (add k 1))))
+
+; ------------------------------------------------------------- the categories
+
+; Every category cat's shows have, each once, by name.
+(def categories_of ((cat Catalog)) (list (list int))
+  (names_once (sort (names_ranked (categories_all cat 0 (nil (list int)))))))
+(def categories_all ((cat Catalog) (i int) (acc (list (list int)))) (list (list int))
+  (if (ge i (array_len (.categories cat))) acc (categories_all cat (add i 1) (rev_onto (array_get (.categories cat) i) acc))))
+(data Named (Named (low (list int)) (name (list int))))
+(def names_ranked ((ns (list (list int)))) (list Named)
+  (if (is_empty ns) (nil Named) (cons (Named (lowered (head ns)) (head ns)) (names_ranked (tail ns)))))
+(def names_once ((ns (list Named))) (list (list int))
+  (if (is_empty ns) (nil (list int))
+      (and (not (is_empty (tail ns))) (eq (head ns) (head (tail ns)))) (names_once (tail ns))
+      (cons (.name (head ns)) (names_once (tail ns)))))
+
+; The fewest shows any category of cat's has, or all there are. A show that
+; names one twice is in it once.
+(def shows_fewest ((cat Catalog)) int
+  (fewest_of (map_values (categories_counted cat 0 ((MapEmpty (list int) int)))) (length (.shows cat))))
+(def fewest_of ((ns (list int)) (n int)) int (if (is_empty ns) n (fewest_of (tail ns) (min n (head ns)))))
+(def categories_counted ((cat Catalog) (i int) (m (Map (list int) int))) (Map (list int) int)
+  (if (ge i (array_len (.categories cat))) m
+      (categories_counted cat (add i 1) (names_counted (names_once (sort (names_ranked (array_get (.categories cat) i)))) m))))
+(def names_counted ((ns (list (list int))) (m (Map (list int) int))) (Map (list int) int)
+  (if (is_empty ns) m
+      (let n (match (map_get m (head ns)) ((Some k) k) ((None) 0)) (names_counted (tail ns) (map_put m (head ns) (add n 1))))))
+
+; The category s shows of cat's: none, for all, if no show has it any more.
+(def category_now ((cat Catalog) (s Sorting)) (list int)
+  (if (or (is_empty (.cat s)) (not (any_eq (.cat s) (categories_all cat 0 (nil (list int)))))) "" (.cat s)))

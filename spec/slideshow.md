@@ -48,7 +48,7 @@ the image are.
 | `format`, `version` | `"showoff-catalog"`, 1 |
 | `screen` | `width` and `height`, the pixels every image is fitted to; the display's mode must be the same |
 | `selected` | the ID of the show that plays unless another is chosen |
-| `shows` | at most 1,000 of `{"id": ID, "show": PATH}`; the one played must be there once, by its own path. Each may have a `title`, and a `thumb`, an asset, for a show whose manifest has no title or cover ([below](#a-shows-title-and-cover)) |
+| `shows` | at most 1,000 of `{"id": ID, "show": PATH}`; the one played must be there once, by its own path. Each may have a `title`, and a `thumb`, an asset, for a show whose manifest has no title or cover ([below](#a-shows-title-and-cover)); and `categories`, names, of which the first eight count, that the slideshows screen can show it by |
 | `grid` | optional, the slideshows screen. `{}`, or any object without `pages`: the player draws it. With `pages`, it is those pictures: `columns` and `rows` (1 to 32), `x`, `y`, `width` and `height` of the first tile, `stepX` and `stepY` from one to the next, and `pages`, the assets drawn behind them, one for each `columns * rows` shows |
 
 With pages, a grid's tiles must have 8 clear pixels round each, for the box that marks
@@ -272,10 +272,12 @@ and in the show's own `show.json`:
 - A **small picture** is a raw image, NV12 or packed, as large as fits 768
   by 432 in the photograph's own shape: the whole photograph, or a video's
   still, without its caption. In NV12 it is at most half a megabyte. Every
-  slide should have one; the cover is the only one shown now.
-- One **wider than tall, or square,** fills its place, which is 16 by 9:
-  what is too much is cut evenly at the sides, or 15 parts in 100 of it
-  above and the rest below. A **tall** one is shown whole.
+  slide should have one: besides the cover, they are what the show's
+  [preview](#the-slideshows-screens-bar-heart-and-preview) is made of.
+- One **near its place's shape,** 16 by 9, fills it if seven tenths of it
+  or more are then seen, as of 4 by 3 and 5 by 4: what is too much is cut
+  evenly at the sides, or 15 parts in 100 of it above and the rest below.
+  Any other, **tall, square or very wide,** is shown whole.
 - A **title** is UTF-8, its first 120 characters kept, and drawn in the
   characters 32 to 126: a letter loses its accent, a curly quote or a dash
   is typed, and any other character is `?`. It is over the cover's foot, in
@@ -308,7 +310,7 @@ the show is taken.
 ```
 showoff DIR [slides=N] [zero=MS] [serial=no] [end=restart|off]
         [pans=whole|compare] [browse=no] [show=ID] [start=selected]
-        [settings=/PATH]
+        [settings=/PATH] [history=/PATH]
 ```
 
 | Word | Meaning |
@@ -323,6 +325,7 @@ showoff DIR [slides=N] [zero=MS] [serial=no] [end=restart|off]
 | `show=ID` | play that show at once |
 | `start=selected` | open the slideshows screen as if Enter were pressed on the selected show |
 | `settings=/PATH` | keep what is set in a show in that file, and begin as it says |
+| `history=/PATH` | keep the plays, the favorites and the order of the slideshows screen in that file, and begin as it says |
 
 It asks the driver what it can do ([The display](display.md)). With
 `stack` and `alpha`, slides fade and push and have captions; with `yuv`
@@ -336,8 +339,8 @@ the **slideshows screen**: the shows' covers, or a page of the grid, with a
 gold box on one. Enter plays the show boxed, and Esc from it comes back.
 Otherwise the selected show plays.
 
-**Drawn by the player**, the screen is rows of four covers in the catalog's
-order, each with its title over its darkened foot. Three rows fit. With
+**Drawn by the player**, the screen is rows of four covers, in the catalog's
+order until [another is chosen](#the-slideshows-screens-bar-heart-and-preview), each with its title over its darkened foot. Three rows fit. With
 more, the top of the next row shows at the bottom edge, and a small gray
 triangle there, or at the top edge, says there are more that way. Right from
 a row's end goes on to the next row, and down from above an empty place goes
@@ -391,19 +394,23 @@ notices, and no byte is written to one that is not the player's.
 | Space, a remote's OK or Play/Pause | pause, and go on | OK, Play/Pause: play | OK: choose |
 | Esc, a remote's Back | the slideshows screen, if it opened the show (so does a remote's Home), or the menu | the menu | close it |
 | Q, or F11 from the desktop | end | end | end |
-| 1 | captions shown, or left out | | |
-| 2, 3 | slides shorter, longer | | |
+| 1 | captions shown, or left out | the heart turned (so does F) | |
+| 2 | slides shorter | the preview begun, or ended (so does P) | |
+| 3 | slides longer | | |
 | 0 | the settings menu, or none | | |
 
 With the settings menu up, Up, Down, Left, Right, Enter and a remote's OK are
-that menu's, and Esc or Back closes it.
+that menu's, and Esc or Back closes it. On the slideshows screen drawn by the
+player, Up from the first row brings the bar, and then every key but Q is
+the bar's.
 
 The serial line takes the same as words, a line each: `next`, `prev`,
 `pause`, `quit`, `up`, `down`, `left`, `right`, `enter`, `esc`,
 `captions` (the key 1), `shorter` (2), `longer` (3), `settings` (0), which
 opens the settings menu or closes it, and `reset`, everything as made; and
 `transitions`, `length`, `pans`, `shuffle`, `repeat` and `readout`, each of
-which takes that setting's next choice, the first after the last. The menu is Back to Raspberry Pi
+which takes that setting's next choice, the first after the last. On the
+slideshows screen `favorite` is the key 1 and `preview` the key 2. The menu is Back to Raspberry Pi
 OS, which asks the Pi's firmware to boot its other system once and restarts, or, from the desktop, Back to the
 Desktop, which ends the player; Restart; and Power off. Where the driver
 serves no `stack` there is no menu, and Esc ends the player.
@@ -541,6 +548,69 @@ those missed, reckoned at 60 a second, and
 - `result: PASS`, status 0; `result: FAIL`, 1, a start that failed
   included; `result: BLOCKED-SAFE`, 3, the driver having told no frame for
   2 s, the screen then left as it is.
+
+### The slideshows screen's bar, heart and preview
+
+These are on the screen drawn by the player, and not on one of pages.
+
+**The bar** (`bar.l0`) lies over the top of the rows, dark and seen through:
+`Sort by:` and the order in a box, a button with an arrow for which way
+round, and `Category:` and the category in a box. Up from the first row
+brings it, and the box round a cover is then gone; the box of the bar the
+keys are on has a white edge. Left and Right go between the three. Enter, or
+a remote's OK, turns the order round, or opens a box's list, where Up and
+Down go round, Enter takes the line it is on, and Left, Esc or Back closes
+it. With no list open, Down, Esc or Back puts the bar away. The rows change
+beneath it at once, from the top, and the box is then on the first show. A
+row whose shows are others keeps its former ones on the screen until its own
+are painted, and Enter waits for that.
+
+| Sort by | The shows | The other way round |
+|---|---|---|
+| Catalog order | as the catalog has them | the last first |
+| Name | by title, capitals and small letters alike | Z first |
+| Last played | the last played first, those never played at the end | those never played first |
+| Most played | the most often first | the least often first |
+| Favorites | the favorites first | the others first |
+
+Shows that are alike are in the catalog's order either way round. By name a
+show goes by its catalog's `title`, or its ID. The
+categories are those the catalog's shows have, by name, after `All`, so each
+has a show; where no show has any, the bar has no such box.
+
+**The heart and the eye** (`marks.l0`) are in the top right corner of the
+cover the box is on, and of no other: the heart an outline, or filled red
+for a favorite; the eye only where the show has two small pictures or more.
+A heart turned moves no show until the rows are next sorted.
+
+**The preview** (`peek.l0`) shows the slides' small pictures in the cover's
+place, each for a second, cut to, round and round: each is read while the
+one before is up, so one that takes longer comes late. A slide with none is
+passed over, and so is one that cannot be read; where none can, the preview
+ends. It ends as the box moves, Enter plays the show, the menu or the bar
+opens, or the key is pressed again. Meanwhile the show is not read ahead.
+
+**What is kept** (`past.l0`), in the file the word `history=` names and in no
+show: a line that says what it is, `showoff-history 1`; `sort last-played
+back`, the order, and `back` if the other way round; `category NAME`; and for
+each show that was played or is a favorite `show ID PLAYS LAST favorite`, LAST
+being 1 for the first show played, higher for each after it, and 0 for none:
+a board need not know the time. A show
+counts as played a minute after Enter, loading and pauses included, and a
+preview never does. The player reads the file as it starts. A line it does
+not understand changes nothing, and neither does a file that is missing or
+something else; one that is there and cannot be read, or is longer than 256
+KB, is left alone, and nothing is kept until the player starts again. A show
+no longer in the catalog keeps its line, and a category no show has is `All`.
+It is written a second after a change, while nothing on the screen moves,
+before a show plays, after one that counted, and as the player ends; beside
+itself, as `.new`, and given the name once it is whole. Without the word it
+all works and is forgotten.
+
+Where a driver lists no `alpha` the heart, the eye and the see-through are
+left out. Where the display refuses the rows with any of these over them,
+that is said, and the rows go on with none of them until the player starts
+again.
 
 ### Clips played
 
@@ -708,6 +778,11 @@ a change to the player with no board, not for seeing a show.
 
 - **A show's first photograph is read again** each time the box comes back
   to it, and only one show's is kept.
+- **A show that was cut off by the power** is not counted, however long it
+  was up, and neither is one played without the slideshows screen, by
+  `show=`, `browse=no` or from a screen that could not open.
+- **The bar, the heart and the preview** have been seen on a Pi 5 at
+  3840×2160 alone, and no emulator shows them.
 - **The slideshows screen drawn by the player** has been seen on a Pi 5
   at 3840×2160 alone, with 13 shows, which scroll by one row; no emulator shows
   it. Its titles have only the

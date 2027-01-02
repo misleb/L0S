@@ -763,7 +763,14 @@ server pretended, the box moving at random and faster than rows are
 painted: every row must be painted once it rests, none in a buffer the
 display has or shown before it is painted, and nothing may wait for what
 never comes. It pins how far the rows go from frame to frame, for one move,
-several and a key held down.
+several and a key held down. There the shows are also sorted again, all or
+some of them, at any moment: no row may be missing meanwhile, and each must
+have its own shows in the end. `past_test.l0` has the history's file, whole
+and damaged, and each order both ways. `bar_test.l0` has the bar's keys and
+its painting, `over_test.l0` what lies over what, `marks_test.l0` the heart
+and the eye as drawn, and `peek_test.l0` a preview step by step, its files
+missing too. `browse_test.l0` presses the keys on a screen of ten shows, and
+writes and reads the history.
 
 virtio-gpu plays no clips, so the player's are tested on the host.
 `films_test.l0` plays whole shows of the player's own state, clock and
